@@ -4,7 +4,7 @@
 use candle_core::{DType, Device, IndexOp, Result, Tensor};
 use naiwa_attn::{alloc_kv_cache, GdnSeqStash, GdnSeqState};
 
-use crate::kv_offload::{KvOffloadCache, KvOffloadConfig};
+use crate::kv_offload::{qwen4_kv_geometry, KvOffloadCache, KvOffloadConfig};
 use crate::qwen4_exp::config::{LayerType, PleConfig, Qwen4ExpConfig};
 
 /// Per-sequence PLE state (conv history + token history).
@@ -185,14 +185,10 @@ impl HybridCache {
         };
 
         let kv_offload = match kv_offload_cfg {
-            Some(ocfg) => Some(KvOffloadCache::new(
-                cfg,
-                has_mtp,
-                block_size,
-                ocfg,
-                dtype,
-                device,
-            )?),
+            Some(ocfg) => {
+                let geom = qwen4_kv_geometry(cfg, has_mtp, block_size);
+                Some(KvOffloadCache::new(&geom, ocfg, dtype, device)?)
+            }
             None => None,
         };
 
@@ -322,7 +318,8 @@ impl HybridCache {
             .count();
 
         let kv_total = if let Some(ocfg) = kv_offload_cfg {
-            ocfg.estimate_kv_vram_bytes(cfg, has_mtp, num_blocks, block_size, max_seqs, dtype)
+            let geom = qwen4_kv_geometry(cfg, has_mtp, block_size);
+            ocfg.estimate_kv_vram_bytes(&geom, num_blocks, max_seqs, dtype)
         } else {
             // Paged K + V caches: 2 * num_blocks * block_size * kv_heads * head_dim * elem
             let kv_per_layer =

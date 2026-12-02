@@ -70,7 +70,9 @@ pub async fn run_serve(
         kv_offload_cfg.is_some(),
     );
     if let Some(ocfg) = kv_offload_cfg {
-        let gpu_slots = ocfg.gpu_slots_per_layer(loaded.model.config(), mtp_cfg.is_some(), loaded.dtype);
+        let geom =
+            naiwa_models::qwen4_kv_geometry(loaded.model.config(), mtp_cfg.is_some(), block_size);
+        let gpu_slots = ocfg.gpu_slots_per_layer(&geom, loaded.dtype);
         info!(
             num_blocks,
             block_size,

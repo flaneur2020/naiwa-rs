@@ -1387,6 +1387,7 @@ dependencies = [
  "cudaforge",
  "half",
  "libc",
+ "naiwa-attn",
  "naiwa-quant",
  "parking_lot",
  "serde_json",

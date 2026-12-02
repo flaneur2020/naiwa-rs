@@ -10,8 +10,8 @@ pub use cache::{
     HybridCache, HybridPrefixSnapshot, PleSeqState, PleVerifyStash, RecurrentVerifyStash,
 };
 pub use kv_offload::{
-    KvOffloadCache, KvOffloadConfig, KvOffloadStats, KvOffloadStatsSnapshot, DEFAULT_GPU_KV_MB,
-    DEFAULT_MAX_STAGE_PAGES,
+    qwen4_kv_geometry, KvGeometry, KvOffloadCache, KvOffloadConfig, KvOffloadStats,
+    KvOffloadStatsSnapshot, DEFAULT_GPU_KV_MB, DEFAULT_MAX_STAGE_PAGES,
 };
 pub use probe::{set_boundary_probe, BoundaryHook};
 pub use qwen4_exp::{

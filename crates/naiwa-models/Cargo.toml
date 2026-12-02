@@ -12,6 +12,7 @@ candle-core.workspace = true
 candle-nn.workspace = true
 half.workspace = true
 naiwa-attn.workspace = true
+naiwa-offload = { workspace = true, optional = true }
 naiwa-quant.workspace = true
 rayon.workspace = true
 serde.workspace = true
@@ -26,4 +27,11 @@ tokenizers.workspace = true
 
 [features]
 default = []
-cuda = ["candle-core/cuda", "candle-nn/cuda", "naiwa-quant/cuda", "naiwa-attn/cuda"]
+cuda = [
+    "candle-core/cuda",
+    "candle-nn/cuda",
+    "naiwa-quant/cuda",
+    "naiwa-attn/cuda",
+    "dep:naiwa-offload",
+    "naiwa-offload/cuda",
+]
