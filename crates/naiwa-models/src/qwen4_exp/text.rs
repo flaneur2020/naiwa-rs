@@ -16,7 +16,7 @@ use crate::qwen4_exp::{
     moe::SparseMoeBlock,
     mtp::{MtpForwardInput, MtpForwardOutput, Qwen4ExpMtpHead},
     ple::PleLayer,
-    qsa::{QsaAttention, QsaMode, QsaStep},
+    qsa::{KvBackend, QsaAttention, QsaMode, QsaStep},
 };
 
 pub(crate) enum Mixer {
@@ -180,17 +180,32 @@ impl Qwen4ExpModel {
         #[cfg(feature = "cuda")]
         if self.device.is_cuda() {
             let block_size = cache.block_size();
-            for (i, layer) in self.layers.iter().enumerate() {
+            let max_seqs = cache.max_seqs();
+            let is_offload = cache.kv_offload().is_some();
+            let initial_pages = if is_offload {
+                1024
+            } else {
+                cache.num_blocks() * block_size / self.cfg.qsa.compress_ratio
+            };
+            for layer in &self.layers {
                 if let Mixer::Attention(attn) = &layer.mixer {
-                    if let Some((kc, _)) = cache.kv_layer(i) {
-                        attn.warm_aux_cache(kc, block_size, self.dtype)?;
-                    }
+                    attn.warm_aux_cache(
+                        initial_pages,
+                        max_seqs,
+                        self.dtype,
+                        &self.device,
+                        is_offload,
+                    )?;
                 }
             }
             if let Some(mtp) = &self.mtp {
-                if let Some((kc, _)) = cache.kv_layer(mtp.kv_layer_idx()) {
-                    mtp.attn.warm_aux_cache(kc, block_size, self.dtype)?;
-                }
+                mtp.attn.warm_aux_cache(
+                    initial_pages,
+                    max_seqs,
+                    self.dtype,
+                    &self.device,
+                    is_offload,
+                )?;
             }
             // Tiny dummy tensor ops pre-load Candle PTX modules & cuBLAS handles without touching
             // any model weights, KV cache, or `naiwa-offload` state.
@@ -271,10 +286,26 @@ impl Qwen4ExpModel {
             None
         };
 
+        #[cfg(feature = "cuda")]
+        let cache_slots_dev = if self.device.is_cuda() && !input.cache_slots.is_empty() {
+            let slots_i32: Vec<i32> = input.cache_slots.iter().map(|&s| s as i32).collect();
+            Some(Tensor::from_vec(
+                slots_i32,
+                (input.cache_slots.len(),),
+                &self.device,
+            )?)
+        } else {
+            None
+        };
+
         let qsa_step = QsaStep {
             mode,
             #[cfg(feature = "cuda")]
             layout: layout.as_ref(),
+            #[cfg(feature = "cuda")]
+            cache_slots_dev: cache_slots_dev.as_ref(),
+            #[cfg(feature = "cuda")]
+            max_seqs: cache.max_seqs(),
             #[cfg(not(feature = "cuda"))]
             _marker: std::marker::PhantomData,
         };
@@ -333,10 +364,21 @@ impl Qwen4ExpModel {
 
             let out = match &layer.mixer {
                 Mixer::Attention(attn) => {
-                    let kv = cache.kv_layer(i).ok_or_else(|| {
-                        candle_core::Error::Msg(format!("HybridCache missing KV cache for layer {i}"))
-                    })?;
-                    attn.forward(&h, &cos_sin, kv, input.paged_meta, &qsa_step)?
+                    let backend = if let Some(offload) = cache.kv_offload() {
+                        KvBackend::Offloaded {
+                            cache: offload,
+                            layer_idx: i,
+                            block_size: cache.block_size(),
+                        }
+                    } else {
+                        let kv = cache.kv_layer(i).ok_or_else(|| {
+                            candle_core::Error::Msg(format!(
+                                "HybridCache missing KV cache for layer {i}"
+                            ))
+                        })?;
+                        KvBackend::Standard(kv)
+                    };
+                    attn.forward(&h, &cos_sin, backend, input.paged_meta, &qsa_step)?
                 }
                 Mixer::Linear(gdn) => {
                     let layer_slots = cache.gdn_layer_mut(i).ok_or_else(|| {
@@ -441,13 +483,18 @@ impl Qwen4ExpModel {
         let mut qsa_aux_layers = Vec::new();
         for (i, layer) in self.layers.iter().enumerate() {
             if let Mixer::Attention(attn) = &layer.mixer {
-                if let Some((raw, bk)) = attn.snapshot_aux_blocks(used_blocks, cache.block_size())? {
+                if let Some((raw, bk)) =
+                    attn.snapshot_aux_blocks(slot, used_blocks, cache.block_size())?
+                {
                     qsa_aux_layers.push((i, raw, bk));
                 }
             }
         }
         if let Some(mtp) = &self.mtp {
-            if let Some((raw, bk)) = mtp.attn.snapshot_aux_blocks(used_blocks, cache.block_size())? {
+            if let Some((raw, bk)) =
+                mtp.attn
+                    .snapshot_aux_blocks(slot, used_blocks, cache.block_size())?
+            {
                 qsa_aux_layers.push((mtp.kv_layer_idx(), raw, bk));
             }
         }
@@ -495,12 +542,17 @@ impl Qwen4ExpModel {
         for (layer_idx, raw_cpu, bk_cpu) in &snap.qsa_aux_layers {
             if let Some(layer) = self.layers.get(*layer_idx) {
                 if let Mixer::Attention(attn) = &layer.mixer {
-                    attn.restore_aux_blocks(dst_blocks, cache.block_size(), raw_cpu, bk_cpu)?;
+                    attn.restore_aux_blocks(slot, dst_blocks, cache.block_size(), raw_cpu, bk_cpu)?;
                 }
             } else if let Some(mtp) = &self.mtp {
                 if *layer_idx == mtp.kv_layer_idx() {
-                    mtp.attn
-                        .restore_aux_blocks(dst_blocks, cache.block_size(), raw_cpu, bk_cpu)?;
+                    mtp.attn.restore_aux_blocks(
+                        slot,
+                        dst_blocks,
+                        cache.block_size(),
+                        raw_cpu,
+                        bk_cpu,
+                    )?;
                 }
             }
         }
@@ -517,10 +569,19 @@ impl Qwen4ExpModel {
             .mtp
             .as_ref()
             .ok_or_else(|| candle_core::Error::msg("MTP head is not loaded"))?;
-        let kv = cache.kv_layer(mtp.kv_layer_idx()).ok_or_else(|| {
-            candle_core::Error::msg("HybridCache missing KV cache for MTP head")
-        })?;
-        mtp.forward(input, kv)
+        let backend = if let Some(offload) = cache.kv_offload() {
+            KvBackend::Offloaded {
+                cache: offload,
+                layer_idx: mtp.kv_layer_idx(),
+                block_size: cache.block_size(),
+            }
+        } else {
+            let kv = cache.kv_layer(mtp.kv_layer_idx()).ok_or_else(|| {
+                candle_core::Error::msg("HybridCache missing KV cache for MTP head")
+            })?;
+            KvBackend::Standard(kv)
+        };
+        mtp.forward(input, backend, cache.max_seqs())
     }
 
     /// Bit-exact rollback of GDN + PLE recurrent states after partial MTP speculative rejection.

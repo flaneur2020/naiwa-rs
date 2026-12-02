@@ -7,7 +7,9 @@ pub mod mtp;
 pub mod sampler;
 pub mod tokenizer;
 
-pub use block_manager::{compute_num_blocks, BlockManager, DEFAULT_BLOCK_SIZE};
+pub use block_manager::{
+    compute_num_blocks, compute_num_blocks_with_offload, BlockManager, DEFAULT_BLOCK_SIZE,
+};
 pub use engine::{
     EngineConfig, EngineHandle, EngineMetrics, FinishReason, GenerationRequest, StreamEvent,
     DEFAULT_MAX_DECODE_STEPS_BEFORE_PREFILL, DEFAULT_MAX_NUM_BATCHED_TOKENS,

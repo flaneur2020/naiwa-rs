@@ -10,7 +10,7 @@ use crate::qwen4_exp::{
     config::QsaConfig,
     hyper::GatedResidual,
     moe::SparseMoeBlock,
-    qsa::{QsaAttention, QsaMode, QsaStep},
+    qsa::{KvBackend, QsaAttention, QsaMode, QsaStep},
 };
 
 /// Input to one MTP drafter step (either prompt warm-up or chained single-token draft).
@@ -21,6 +21,8 @@ pub struct MtpForwardInput<'a> {
     pub target_hidden: &'a Tensor,
     /// `[batch, rows]` 1D text positions.
     pub position_ids: &'a Tensor,
+    /// Sequence cache slot IDs in [`HybridCache`] for O(1) QSA `aux_ring` indexing.
+    pub cache_slots: &'a [usize],
     /// Paged attention metadata for the MTP layer's KV cache.
     pub paged_meta: &'a PagedAttnMeta,
     /// Per-sequence `(start, len)` spans on flattened token axis, and post-step `kv_lens`
@@ -63,7 +65,8 @@ impl Qwen4ExpMtpHead {
     pub(crate) fn forward(
         &self,
         input: &MtpForwardInput<'_>,
-        kv_cache: &(Tensor, Tensor),
+        backend: KvBackend<'_>,
+        max_seqs: usize,
     ) -> Result<MtpForwardOutput> {
         let (batch, rows, _) = input.input_embeds.dims3()?;
         let norm_emb = candle_nn::ops::rms_norm(
@@ -116,17 +119,31 @@ impl Qwen4ExpMtpHead {
             Some(naiwa_attn::qwen4_exp::TokenLayout::rectangular(batch, rows))
         };
 
+        #[cfg(feature = "cuda")]
+        let cache_slots_dev = if res.device().is_cuda() && !input.cache_slots.is_empty() {
+            let slots_i32: Vec<i32> = input.cache_slots.iter().map(|&s| s as i32).collect();
+            Some(Tensor::from_vec(slots_i32, (input.cache_slots.len(),), res.device())?)
+        } else {
+            None
+        };
+        #[cfg(not(feature = "cuda"))]
+        let _ = max_seqs;
+
         let step = QsaStep {
             mode,
             #[cfg(feature = "cuda")]
             layout: layout.as_ref(),
+            #[cfg(feature = "cuda")]
+            cache_slots_dev: cache_slots_dev.as_ref(),
+            #[cfg(feature = "cuda")]
+            max_seqs,
             #[cfg(not(feature = "cuda"))]
             _marker: std::marker::PhantomData,
         };
 
         let xn = self.attn_hc.norm(&res)?;
         let (h, inject) = self.attn_hc.mix_and_inject(&xn)?;
-        let out = self.attn.forward(&h, &cos_sin, kv_cache, input.paged_meta, &step)?;
+        let out = self.attn.forward(&h, &cos_sin, backend, input.paged_meta, &step)?;
         let (res, xn) = self
             .attn_hc
             .combine(&res, &out, &inject, Some(&self.mlp_hc))?;

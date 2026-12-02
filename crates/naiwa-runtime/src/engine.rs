@@ -12,7 +12,10 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use candle_core::Tensor;
-use naiwa_models::{ForwardInput, ForwardKind, HybridCache, HybridPrefixSnapshot, Qwen4ExpModel};
+use naiwa_models::{
+    ForwardInput, ForwardKind, HybridCache, HybridPrefixSnapshot, KvOffloadConfig, KvOffloadStats,
+    KvOffloadStatsSnapshot, Qwen4ExpModel,
+};
 use tokio::sync::mpsc;
 
 use crate::block_manager::{BlockManager, DEFAULT_BLOCK_SIZE};
@@ -41,6 +44,8 @@ pub struct EngineConfig {
     pub prefix_cache_n: usize,
     /// Optional live prompt-chunk ceiling updated by `naiwa-offload::PrefillStreams`.
     pub prompt_step_ceiling: Option<Arc<AtomicUsize>>,
+    /// Optional host-RAM sparse KV offload configuration (`--kv-offload`).
+    pub kv_offload: Option<KvOffloadConfig>,
 }
 
 impl Default for EngineConfig {
@@ -56,6 +61,7 @@ impl Default for EngineConfig {
             mtp: None,
             prefix_cache_n: 0,
             prompt_step_ceiling: None,
+            kv_offload: None,
         }
     }
 }
@@ -116,6 +122,7 @@ pub struct EngineMetrics {
     pub kv_blocks_used: AtomicU64,
     pub kv_blocks_total: AtomicU64,
     pub mtp: MtpStats,
+    pub kv_offload: Option<Arc<KvOffloadStats>>,
 }
 
 impl EngineMetrics {
@@ -130,7 +137,7 @@ impl EngineMetrics {
         let mtp_steps = self.mtp.steps.load(Ordering::Relaxed);
         let mtp_draft = self.mtp.drafted_tokens.load(Ordering::Relaxed);
         let mtp_acc = self.mtp.accepted_tokens.load(Ordering::Relaxed);
-        format!(
+        let mut s = format!(
             "# HELP naiwa_requests_total Total inference requests received\n\
              # TYPE naiwa_requests_total counter\n\
              naiwa_requests_total {reqs}\n\
@@ -158,7 +165,26 @@ impl EngineMetrics {
              # HELP naiwa_mtp_accepted_tokens_total Total MTP accepted draft tokens\n\
              # TYPE naiwa_mtp_accepted_tokens_total counter\n\
              naiwa_mtp_accepted_tokens_total {mtp_acc}\n"
-        )
+        );
+        if let Some(kv) = &self.kv_offload {
+            let snap = kv.snapshot();
+            s.push_str(&format!(
+                "# HELP naiwa_kv_offload_hits_total GPU-resident QSA block hits\n\
+                 # TYPE naiwa_kv_offload_hits_total counter\n\
+                 naiwa_kv_offload_hits_total {}\n\
+                 # HELP naiwa_kv_offload_misses_total Unique host-RAM QSA block misses streamed over PCIe\n\
+                 # TYPE naiwa_kv_offload_misses_total counter\n\
+                 naiwa_kv_offload_misses_total {}\n\
+                 # HELP naiwa_kv_offload_staged_bytes_total PCIe H2D bytes streamed for KV misses\n\
+                 # TYPE naiwa_kv_offload_staged_bytes_total counter\n\
+                 naiwa_kv_offload_staged_bytes_total {}\n\
+                 # HELP naiwa_kv_offload_promotions_total Host-to-GPU 2-hit KV page promotions\n\
+                 # TYPE naiwa_kv_offload_promotions_total counter\n\
+                 naiwa_kv_offload_promotions_total {}\n",
+                snap.hits, snap.misses, snap.staged_bytes, snap.promotions
+            ));
+        }
+        s
     }
 }
 
@@ -193,7 +219,7 @@ impl EngineHandle {
         }
         let max_model_len = model.config().max_position_embeddings;
         let mtp_lanes = cfg.mtp.as_ref().map_or(1, |m| (m.n_predict + 1).max(2));
-        let cache = HybridCache::new_with_mtp_lanes(
+        let cache = HybridCache::new_with_options(
             model.config(),
             has_mtp,
             mtp_lanes,
@@ -202,6 +228,7 @@ impl EngineHandle {
             cfg.max_seqs,
             model.dtype(),
             model.device(),
+            cfg.kv_offload,
         )
         .context("failed to allocate HybridCache")?;
         model
@@ -209,7 +236,11 @@ impl EngineHandle {
             .context("failed to pre-allocate QSA aux caches")?;
         let block_manager = BlockManager::new(cfg.num_blocks, cfg.block_size);
 
-        let metrics = Arc::new(EngineMetrics::default());
+        let kv_offload_stats = cache.kv_offload().map(|o| Arc::clone(o.stats()));
+        let metrics = Arc::new(EngineMetrics {
+            kv_offload: kv_offload_stats,
+            ..EngineMetrics::default()
+        });
         metrics
             .kv_blocks_total
             .store(cfg.num_blocks as u64, Ordering::Relaxed);
@@ -258,6 +289,10 @@ impl EngineHandle {
 
     pub fn metrics(&self) -> &Arc<EngineMetrics> {
         &self.metrics
+    }
+
+    pub fn kv_offload_stats(&self) -> Option<KvOffloadStatsSnapshot> {
+        self.metrics.kv_offload.as_ref().map(|s| s.snapshot())
     }
 
     pub fn max_model_len(&self) -> usize {
@@ -454,12 +489,22 @@ impl EngineWorker {
         }
     }
 
+    fn free_seq_blocks(&mut self, block_table: &mut Vec<u32>) {
+        let freed = self.bm.free_all_collecting(block_table);
+        self.cache.invalidate_blocks(&freed);
+    }
+
+    fn truncate_seq_blocks(&mut self, block_table: &mut Vec<u32>, keep_tokens: usize) {
+        let freed = self.bm.truncate_collecting(block_table, keep_tokens);
+        self.cache.invalidate_blocks(&freed);
+    }
+
     fn reap_disconnected(&mut self) {
         let mut i = 0;
         while i < self.prefilling.len() {
             if self.prefilling[i].is_client_gone() {
                 let mut seq = self.prefilling.swap_remove(i);
-                self.bm.free_all(&mut seq.block_table);
+                self.free_seq_blocks(&mut seq.block_table);
                 self.cache.free_slot(seq.cache_slot);
                 self.metrics.requests_active.fetch_sub(1, Ordering::Relaxed);
             } else {
@@ -470,7 +515,7 @@ impl EngineWorker {
         while i < self.decoding.len() {
             if self.decoding[i].is_client_gone() {
                 let mut seq = self.decoding.swap_remove(i);
-                self.bm.free_all(&mut seq.block_table);
+                self.free_seq_blocks(&mut seq.block_table);
                 self.cache.free_slot(seq.cache_slot);
                 self.metrics.requests_active.fetch_sub(1, Ordering::Relaxed);
             } else {
@@ -525,11 +570,11 @@ impl EngineWorker {
             let slot = match self.cache.alloc_slot() {
                 Ok(Some(s)) => s,
                 Ok(None) => {
-                    self.bm.free_all(&mut block_table);
+                    self.free_seq_blocks(&mut block_table);
                     break;
                 }
                 Err(e) => {
-                    self.bm.free_all(&mut block_table);
+                    self.free_seq_blocks(&mut block_table);
                     let req = self.waiting.pop_front().unwrap();
                     self.metrics.requests_active.fetch_sub(1, Ordering::Relaxed);
                     let _ = req.tx.send(StreamEvent::Error(format!("cache alloc failed: {e}")));
@@ -568,6 +613,7 @@ impl EngineWorker {
                             &self.model,
                             &self.cache,
                             &self.bm,
+                            slot,
                             &block_table,
                             &spec_dev,
                             &next_tok,
@@ -620,11 +666,19 @@ impl EngineWorker {
     }
 
     fn effective_prefill_chunk(&self) -> usize {
-        let base = self
+        #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
+        let mut base = self
             .cfg
             .max_prefill_chunk_tokens
             .min(self.cfg.max_num_batched_tokens)
             .max(1);
+        #[cfg(feature = "cuda")]
+        if let Some(offload) = self.cache.kv_offload() {
+            // Ensure a single prefill chunk never writes more 4-token pages than half the GPU
+            // resident pool, keeping plenty of headroom for pinned sinks and recent tails.
+            let max_kv_chunk = (offload.gpu_slots_per_layer() / 2).max(16) * 4;
+            base = base.min(max_kv_chunk);
+        }
         if let Some(ceiling) = &self.cfg.prompt_step_ceiling {
             let live = ceiling.load(Ordering::Relaxed);
             if live > 0 {
@@ -654,7 +708,7 @@ impl EngineWorker {
             let first_tok = match logits.and_then(|l| seq.sampler.sample_row(&l)) {
                 Ok(t) => t,
                 Err(e) => {
-                    self.bm.free_all(&mut seq.block_table);
+                    self.free_seq_blocks(&mut seq.block_table);
                     self.cache.free_slot(seq.cache_slot);
                     seq.fail(format!("prefix-cache lm_head/sample failed: {e}"), &self.metrics);
                     return;
@@ -663,14 +717,14 @@ impl EngineWorker {
             let finish = match seq.emit_token(&self.tokenizer, first_tok) {
                 Ok(f) => f,
                 Err(e) => {
-                    self.bm.free_all(&mut seq.block_table);
+                    self.free_seq_blocks(&mut seq.block_table);
                     self.cache.free_slot(seq.cache_slot);
                     seq.fail(format!("decode token failed: {e}"), &self.metrics);
                     return;
                 }
             };
             if let Some(reason) = finish {
-                self.bm.free_all(&mut seq.block_table);
+                self.free_seq_blocks(&mut seq.block_table);
                 self.cache.free_slot(seq.cache_slot);
                 seq.finish(reason, &self.metrics);
                 return;
@@ -681,6 +735,7 @@ impl EngineWorker {
                     &self.model,
                     &self.cache,
                     &self.bm,
+                    seq.cache_slot,
                     &seq.block_table,
                     &spec_h,
                     &[first_tok],
@@ -705,6 +760,7 @@ impl EngineWorker {
                                 &self.model,
                                 &self.cache,
                                 &mut self.bm,
+                                seq.cache_slot,
                                 &mut seq.block_table,
                                 d0,
                                 chain_h,
@@ -716,7 +772,7 @@ impl EngineWorker {
                             ) {
                                 Ok(drafts) => seq.mtp.pending_drafts = drafts,
                                 Err(e) => {
-                                    self.bm.free_all(&mut seq.block_table);
+                                    self.free_seq_blocks(&mut seq.block_table);
                                     self.cache.free_slot(seq.cache_slot);
                                     seq.fail(format!("MTP draft chain failed: {e}"), &self.metrics);
                                     return;
@@ -726,7 +782,7 @@ impl EngineWorker {
                     }
                     Ok(None) => {}
                     Err(e) => {
-                        self.bm.free_all(&mut seq.block_table);
+                        self.free_seq_blocks(&mut seq.block_table);
                         self.cache.free_slot(seq.cache_slot);
                         seq.fail(format!("MTP prefix-cache warmup failed: {e}"), &self.metrics);
                         return;
@@ -794,7 +850,7 @@ impl EngineWorker {
         let out = match step_res {
             Ok(o) => o,
             Err(e) => {
-                self.bm.free_all(&mut seq.block_table);
+                self.free_seq_blocks(&mut seq.block_table);
                 self.cache.free_slot(seq.cache_slot);
                 seq.fail(format!("prefill forward failed: {e}"), &self.metrics);
                 return;
@@ -812,6 +868,7 @@ impl EngineWorker {
                     &self.model,
                     &self.cache,
                     &self.bm,
+                    seq.cache_slot,
                     &seq.block_table,
                     spec_h,
                     shifted,
@@ -821,7 +878,7 @@ impl EngineWorker {
                     mtp_cfg,
                     &dev,
                 ) {
-                    self.bm.free_all(&mut seq.block_table);
+                    self.free_seq_blocks(&mut seq.block_table);
                     self.cache.free_slot(seq.cache_slot);
                     seq.fail(format!("MTP chunk warmup failed: {e}"), &self.metrics);
                     return;
@@ -835,7 +892,7 @@ impl EngineWorker {
         let first_tok = match seq.sampler.sample_row(&out.logits) {
             Ok(t) => t,
             Err(e) => {
-                self.bm.free_all(&mut seq.block_table);
+                self.free_seq_blocks(&mut seq.block_table);
                 self.cache.free_slot(seq.cache_slot);
                 seq.fail(format!("sampling failed: {e}"), &self.metrics);
                 return;
@@ -845,14 +902,14 @@ impl EngineWorker {
         let finish = match seq.emit_token(&self.tokenizer, first_tok) {
             Ok(f) => f,
             Err(e) => {
-                self.bm.free_all(&mut seq.block_table);
+                self.free_seq_blocks(&mut seq.block_table);
                 self.cache.free_slot(seq.cache_slot);
                 seq.fail(format!("decode token failed: {e}"), &self.metrics);
                 return;
             }
         };
         if let Some(reason) = finish {
-            self.bm.free_all(&mut seq.block_table);
+            self.free_seq_blocks(&mut seq.block_table);
             self.cache.free_slot(seq.cache_slot);
             seq.finish(reason, &self.metrics);
             return;
@@ -871,6 +928,7 @@ impl EngineWorker {
                 &self.model,
                 &self.cache,
                 &self.bm,
+                seq.cache_slot,
                 &seq.block_table,
                 spec_h,
                 &shifted,
@@ -882,7 +940,7 @@ impl EngineWorker {
             ) {
                 Ok(pair) => first_draft_and_chain = pair.map(|p| (mtp_cfg, p)),
                 Err(e) => {
-                    self.bm.free_all(&mut seq.block_table);
+                    self.free_seq_blocks(&mut seq.block_table);
                     self.cache.free_slot(seq.cache_slot);
                     seq.fail(format!("MTP final warmup failed: {e}"), &self.metrics);
                     return;
@@ -939,6 +997,7 @@ impl EngineWorker {
                     &self.model,
                     &self.cache,
                     &mut self.bm,
+                    seq.cache_slot,
                     &mut seq.block_table,
                     d0,
                     chain_h,
@@ -950,7 +1009,7 @@ impl EngineWorker {
                 ) {
                     Ok(drafts) => seq.mtp.pending_drafts = drafts,
                     Err(e) => {
-                        self.bm.free_all(&mut seq.block_table);
+                        self.free_seq_blocks(&mut seq.block_table);
                         self.cache.free_slot(seq.cache_slot);
                         seq.fail(format!("MTP draft chain failed: {e}"), &self.metrics);
                         return;
@@ -984,7 +1043,7 @@ impl EngineWorker {
         }
         for idx in oom_indices.into_iter().rev() {
             let mut seq = self.decoding.remove(idx);
-            self.bm.free_all(&mut seq.block_table);
+            self.free_seq_blocks(&mut seq.block_table);
             self.cache.free_slot(seq.cache_slot);
             seq.finish(FinishReason::Length, &self.metrics);
         }
@@ -1035,7 +1094,8 @@ impl EngineWorker {
             Err(e) => {
                 let msg = format!("decode forward failed: {e}");
                 for mut seq in self.decoding.drain(..) {
-                    self.bm.free_all(&mut seq.block_table);
+                    let freed = self.bm.free_all_collecting(&mut seq.block_table);
+                    self.cache.invalidate_blocks(&freed);
                     self.cache.free_slot(seq.cache_slot);
                     seq.fail(msg.clone(), &self.metrics);
                 }
@@ -1051,7 +1111,8 @@ impl EngineWorker {
                 Err(e) => {
                     let msg = format!("batch greedy sample failed: {e}");
                     for mut seq in self.decoding.drain(..) {
-                        self.bm.free_all(&mut seq.block_table);
+                        let freed = self.bm.free_all_collecting(&mut seq.block_table);
+                        self.cache.invalidate_blocks(&freed);
                         self.cache.free_slot(seq.cache_slot);
                         seq.fail(msg.clone(), &self.metrics);
                     }
@@ -1082,7 +1143,7 @@ impl EngineWorker {
         }
         for (idx, res) in finished.into_iter().rev() {
             let mut seq = self.decoding.remove(idx);
-            self.bm.free_all(&mut seq.block_table);
+            self.free_seq_blocks(&mut seq.block_table);
             self.cache.free_slot(seq.cache_slot);
             match res {
                 Ok(reason) => seq.finish(reason, &self.metrics),
@@ -1119,7 +1180,7 @@ impl EngineWorker {
         if verify_end_kv > self.model.config().max_position_embeddings
             || !self.bm.ensure_capacity(&mut seq.block_table, verify_end_kv)
         {
-            self.bm.free_all(&mut seq.block_table);
+            self.free_seq_blocks(&mut seq.block_table);
             self.cache.free_slot(seq.cache_slot);
             seq.finish(FinishReason::Length, &self.metrics);
             return;
@@ -1165,7 +1226,7 @@ impl EngineWorker {
         let out = match fwd {
             Ok(o) => o,
             Err(e) => {
-                self.bm.free_all(&mut seq.block_table);
+                self.free_seq_blocks(&mut seq.block_table);
                 self.cache.free_slot(seq.cache_slot);
                 seq.fail(format!("MTP verify forward failed: {e}"), &self.metrics);
                 return;
@@ -1176,7 +1237,7 @@ impl EngineWorker {
         let outcome = match verify_drafts(&out.logits, &drafts, &mut seq.sampler) {
             Ok(o) => o,
             Err(e) => {
-                self.bm.free_all(&mut seq.block_table);
+                self.free_seq_blocks(&mut seq.block_table);
                 self.cache.free_slot(seq.cache_slot);
                 seq.fail(format!("MTP verify sampling failed: {e}"), &self.metrics);
                 return;
@@ -1191,13 +1252,13 @@ impl EngineWorker {
         let keep = outcome.keep_rows;
         seq.kv_len = prev_kv_len + keep;
         if keep < verify_len {
-            self.bm.truncate(&mut seq.block_table, seq.kv_len);
+            self.truncate_seq_blocks(&mut seq.block_table, seq.kv_len);
             if let Some(stash) = &out.verify_stash {
                 if let Err(e) = self
                     .model
                     .rollback_recurrent_prefixes(&mut self.cache, stash, &[(0, keep)])
                 {
-                    self.bm.free_all(&mut seq.block_table);
+                    self.free_seq_blocks(&mut seq.block_table);
                     self.cache.free_slot(seq.cache_slot);
                     seq.fail(format!("MTP recurrent rollback failed: {e}"), &self.metrics);
                     return;
@@ -1213,14 +1274,14 @@ impl EngineWorker {
         for &tok in &emitted {
             match seq.emit_token(&self.tokenizer, tok) {
                 Ok(Some(reason)) => {
-                    self.bm.free_all(&mut seq.block_table);
+                    self.free_seq_blocks(&mut seq.block_table);
                     self.cache.free_slot(seq.cache_slot);
                     seq.finish(reason, &self.metrics);
                     return;
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    self.bm.free_all(&mut seq.block_table);
+                    self.free_seq_blocks(&mut seq.block_table);
                     self.cache.free_slot(seq.cache_slot);
                     seq.fail(format!("MTP emit token failed: {e}"), &self.metrics);
                     return;
@@ -1248,6 +1309,7 @@ impl EngineWorker {
                         &self.model,
                         &self.cache,
                         &self.bm,
+                        seq.cache_slot,
                         &seq.block_table,
                         &keep_hidden,
                         &emitted,
@@ -1261,6 +1323,7 @@ impl EngineWorker {
                             &self.model,
                             &self.cache,
                             &mut self.bm,
+                            seq.cache_slot,
                             &mut seq.block_table,
                             d0,
                             chain_h,
@@ -1275,7 +1338,7 @@ impl EngineWorker {
                     Ok(())
                 })();
                 if let Err(e) = res {
-                    self.bm.free_all(&mut seq.block_table);
+                    self.free_seq_blocks(&mut seq.block_table);
                     self.cache.free_slot(seq.cache_slot);
                     seq.fail(format!("MTP refresh/draft failed: {e}"), &self.metrics);
                     return;

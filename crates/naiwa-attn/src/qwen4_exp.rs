@@ -316,6 +316,106 @@ mod ffi {
             dtype: i32,
             stream: i64,
         );
+        #[link_name = "naiwa_qwen4_qsa_finalize_and_write_ring"]
+        pub(super) fn qwen4_qsa_finalize_and_write_ring(
+            raw_key: *const c_void,
+            cos: *const c_void,
+            sin: *const c_void,
+            cache_slots: *const i32,
+            aux_ring: *mut c_void,
+            block_keys: *mut c_void,
+            layout: Q4Tokens,
+            paged: Q4Paged,
+            norm_weight: *const f32,
+            ratio: i32,
+            key_dim: i32,
+            half_rot: i32,
+            aux_dim: i32,
+            ring_len: i32,
+            eps: f32,
+            dtype: i32,
+            stream: i64,
+        );
+        #[link_name = "naiwa_qwen4_kv_write_paged4"]
+        pub(super) fn qwen4_kv_write_paged4(
+            k_tok: *const c_void,
+            v_tok: *const c_void,
+            write_slots_4: *const i32,
+            kv_pool: *mut c_void,
+            n_tokens: i32,
+            n_kv_heads: i32,
+            dtype: i32,
+            stream: i64,
+        );
+        #[link_name = "naiwa_qwen4_kv_patch_table"]
+        pub(super) fn qwen4_kv_patch_table(
+            gpu_slot_of: *mut i32,
+            page_ids: *const i32,
+            new_slots: *const i32,
+            n_patches: i32,
+            stream: i64,
+        );
+        #[link_name = "naiwa_qwen4_qsa_partition_hits_misses"]
+        pub(super) fn qwen4_qsa_partition_hits_misses(
+            selected: *const i32,
+            n_selected: *const i32,
+            gpu_slot_of: *const i32,
+            layout: Q4Tokens,
+            paged: Q4Paged,
+            topk: i32,
+            ratio: i32,
+            dense_mode: i32,
+            hit_stride: i32,
+            max_stage_pages: i32,
+            tok_offset: i32,
+            tile_tokens: i32,
+            hit_slots: *mut i32,
+            n_hits: *mut i32,
+            miss_stage_idx: *mut i32,
+            n_misses: *mut i32,
+            doorbell_hdr: *mut u32,
+            doorbell_pages: *mut i32,
+            target_seq: u32,
+            stream: i64,
+        );
+        #[link_name = "naiwa_qwen4_qsa_attention_partial"]
+        pub(super) fn qwen4_qsa_attention_partial(
+            q: *const c_void,
+            kv_pool: *const c_void,
+            layout: Q4Tokens,
+            paged: Q4Paged,
+            slot_list: *const i32,
+            n_list: *const i32,
+            gpu_slot_of: *const i32,
+            slot_stride: i32,
+            ratio: i32,
+            n_q_heads: i32,
+            n_kv_heads: i32,
+            splits: i32,
+            items_per_split: i32,
+            tok_offset: i32,
+            tile_tokens: i32,
+            include_tail: i32,
+            scale: f32,
+            part_acc: *mut f32,
+            part_ml: *mut f32,
+            dtype: i32,
+            stream: i64,
+        );
+        #[link_name = "naiwa_qwen4_qsa_merge_lse"]
+        pub(super) fn qwen4_qsa_merge_lse(
+            hit_acc: *const f32,
+            hit_ml: *const f32,
+            hit_splits: i32,
+            miss_acc: *const f32,
+            miss_ml: *const f32,
+            miss_splits: i32,
+            out: *mut c_void,
+            out_row_offset: i32,
+            num_rows: i32,
+            dtype: i32,
+            stream: i64,
+        );
     }
 }
 
@@ -1165,6 +1265,393 @@ pub fn qsa_gate_mul(
     Ok(out)
 }
 
+/// Persistent per-sequence ring length for O(1) QSA `aux.raw` (power of 2, supports >= 28-token MTP rollback).
+pub const QSA_AUX_RING_LEN: usize = 32;
+
+/// Maximum query tokens per partition tile (bounded by shared memory `smem_n_hits[64]`).
+pub const QSA_PART_MAX_TILE: usize = 64;
+
+pub struct QsaFinalizeRingArgs<'a> {
+    pub raw_key: &'a Tensor,
+    pub cos: &'a Tensor,
+    pub sin: &'a Tensor,
+    /// Optional `[n_seqs]` I32 cache slot IDs per batch sequence; `None` maps `seq -> seq`.
+    pub cache_slots: Option<&'a Tensor>,
+    /// Persistent per-sequence ring `[max_seqs * ring_len, aux_dim]`.
+    pub aux_ring: &'a Tensor,
+    pub block_keys: &'a Tensor,
+    pub layout: &'a TokenLayout,
+    pub paged: &'a PagedView<'a>,
+    pub norm_weight: &'a Tensor,
+    pub shape: &'a QsaShape,
+    pub ring_len: usize,
+    pub eps: f64,
+}
+
+/// Finalize any completed 4-token QSA block using current-step `(raw_key, cos, sin)` + O(1)
+/// `aux_ring` for prior tokens, then persist the trailing `min(seq_len, ring_len)` tokens into
+/// `aux_ring`.
+pub fn qsa_finalize_and_write_ring(args: QsaFinalizeRingArgs<'_>) -> Result<()> {
+    if !args.ring_len.is_power_of_two() || args.ring_len < args.shape.ratio {
+        candle_core::bail!(
+            "qsa_finalize_and_write_ring: ring_len ({}) must be a power of two >= ratio ({})",
+            args.ring_len,
+            args.shape.ratio
+        );
+    }
+    let raw_key = args.raw_key.contiguous()?;
+    let cos = args.cos.contiguous()?;
+    let sin = args.sin.contiguous()?;
+    let n_tokens = args.layout.n_tokens;
+    if n_tokens == 0 {
+        return Ok(());
+    }
+    let key_dim = raw_key.elem_count() / n_tokens;
+    let aux_dim = args.aux_ring.dim(candle_core::D::Minus1)?;
+    let device = args.aux_ring.device();
+    unsafe {
+        ffi::qwen4_qsa_finalize_and_write_ring(
+            dev_ptr(&raw_key)? as *const _,
+            dev_ptr(&cos)? as *const _,
+            dev_ptr(&sin)? as *const _,
+            opt_ptr(args.cache_slots)? as *const i32,
+            dev_ptr(args.aux_ring)? as *mut _,
+            dev_ptr(args.block_keys)? as *mut _,
+            args.layout.ffi()?,
+            args.paged.ffi()?,
+            dev_ptr(args.norm_weight)? as *const f32,
+            args.shape.ratio as i32,
+            key_dim as i32,
+            args.shape.half_rot as i32,
+            aux_dim as i32,
+            args.ring_len as i32,
+            args.eps as f32,
+            half_dtype_code(args.aux_ring.dtype())?,
+            stream(device)?,
+        );
+    }
+    Ok(())
+}
+
+/// Write `k_tok, v_tok` (`[n_tokens, n_kv_heads, 256]`) into an interleaved 4-token GPU KV pool
+/// `[gpu_slots, 2, n_kv_heads, 4, 256]` using `write_slots_4` (`[n_tokens]` I32 packed as
+/// `(gpu_slot << 2) | (pos & 3)`, negative values skipped).
+pub fn kv_write_paged4(
+    k_tok: &Tensor,
+    v_tok: &Tensor,
+    write_slots_4: &Tensor,
+    kv_pool: &Tensor,
+) -> Result<()> {
+    let k_tok = k_tok.contiguous()?;
+    let v_tok = v_tok.contiguous()?;
+    let write_slots_4 = write_slots_4.contiguous()?;
+    let (n_tokens, n_kv_heads, head_dim) = k_tok.dims3()?;
+    if head_dim != ATTN_HEAD_DIM {
+        candle_core::bail!("kv_write_paged4 requires head_dim={ATTN_HEAD_DIM}, got {head_dim}");
+    }
+    if n_tokens == 0 {
+        return Ok(());
+    }
+    let device = kv_pool.device();
+    unsafe {
+        ffi::qwen4_kv_write_paged4(
+            dev_ptr(&k_tok)? as *const _,
+            dev_ptr(&v_tok)? as *const _,
+            dev_ptr(&write_slots_4)? as *const i32,
+            dev_ptr(kv_pool)? as *mut _,
+            n_tokens as i32,
+            n_kv_heads as i32,
+            half_dtype_code(kv_pool.dtype())?,
+            stream(device)?,
+        );
+    }
+    Ok(())
+}
+
+/// Write `k_tok, v_tok` (`[n_tokens, n_kv_heads, 256]`) into an interleaved 4-token GPU KV pool
+/// `[gpu_slots, 2, n_kv_heads, 4, 256]` using a raw device/mapped pointer `write_slots_4_dev`.
+///
+/// # Safety
+/// `write_slots_4_dev` must point to at least `n_tokens` valid `i32`s accessible by `kv_pool.device()`
+/// and remain unmodified until the compute stream completes this launch.
+pub unsafe fn kv_write_paged4_raw(
+    k_tok: &Tensor,
+    v_tok: &Tensor,
+    write_slots_4_dev: *const i32,
+    kv_pool: &Tensor,
+) -> Result<()> {
+    let k_tok = k_tok.contiguous()?;
+    let v_tok = v_tok.contiguous()?;
+    let (n_tokens, n_kv_heads, head_dim) = k_tok.dims3()?;
+    if head_dim != ATTN_HEAD_DIM {
+        candle_core::bail!("kv_write_paged4 requires head_dim={ATTN_HEAD_DIM}, got {head_dim}");
+    }
+    if n_tokens == 0 {
+        return Ok(());
+    }
+    let device = kv_pool.device();
+    ffi::qwen4_kv_write_paged4(
+        dev_ptr(&k_tok)? as *const _,
+        dev_ptr(&v_tok)? as *const _,
+        write_slots_4_dev,
+        dev_ptr(kv_pool)? as *mut _,
+        n_tokens as i32,
+        n_kv_heads as i32,
+        half_dtype_code(kv_pool.dtype())?,
+        stream(device)?,
+    );
+    Ok(())
+}
+
+/// Apply scattered `(page_ids[i] -> new_slots[i])` updates into `gpu_slot_of` on CUDA.
+pub fn kv_patch_table(
+    gpu_slot_of: &Tensor,
+    page_ids: &Tensor,
+    new_slots: &Tensor,
+) -> Result<()> {
+    let n_patches = page_ids.elem_count();
+    if n_patches == 0 {
+        return Ok(());
+    }
+    let page_ids = page_ids.contiguous()?;
+    let new_slots = new_slots.contiguous()?;
+    unsafe {
+        kv_patch_table_raw(
+            gpu_slot_of,
+            dev_ptr(&page_ids)? as *const i32,
+            dev_ptr(&new_slots)? as *const i32,
+            n_patches,
+        )
+    }
+}
+
+/// Apply scattered `(page_ids[i] -> new_slots[i])` updates using raw device/mapped pointers (zero sync).
+///
+/// # Safety
+/// `page_ids_dev` and `new_slots_dev` must each point to at least `n_patches` valid `i32`s accessible
+/// by `gpu_slot_of.device()` and remain unmodified until the compute stream completes this launch.
+pub unsafe fn kv_patch_table_raw(
+    gpu_slot_of: &Tensor,
+    page_ids_dev: *const i32,
+    new_slots_dev: *const i32,
+    n_patches: usize,
+) -> Result<()> {
+    if n_patches == 0 {
+        return Ok(());
+    }
+    let device = gpu_slot_of.device();
+    ffi::qwen4_kv_patch_table(
+        dev_ptr(gpu_slot_of)? as *mut i32,
+        page_ids_dev,
+        new_slots_dev,
+        n_patches as i32,
+        stream(device)?,
+    );
+    Ok(())
+}
+
+pub struct QsaPartitionArgs<'a> {
+    /// `[n_tokens, topk]` I32 selected logical QSA blocks (ignored when `dense_mode == true`).
+    pub selected: Option<&'a Tensor>,
+    /// `[n_tokens]` I32 selected counts (ignored when `dense_mode == true`).
+    pub n_selected: Option<&'a Tensor>,
+    /// `[max_qsa_pages]` I32 mapping logical `page_id -> gpu_slot` (`-1` if host-only).
+    pub gpu_slot_of: &'a Tensor,
+    pub layout: &'a TokenLayout,
+    pub paged: &'a PagedView<'a>,
+    pub shape: &'a QsaShape,
+    /// When true, selects all complete blocks `0..nb` per token without reading `selected`.
+    pub dense_mode: bool,
+    /// Row stride of output `hit_slots` / `miss_stage_idx` (`>= topk` and `>= max_dense_blocks`).
+    pub hit_stride: usize,
+    pub max_stage_pages: usize,
+    pub tok_offset: usize,
+    pub tile_tokens: usize,
+    /// Device pointer to mapped host doorbell header `[4]` u32 (`[seq, n_unique, overflow, total_hits]`).
+    pub doorbell_hdr_dev: *mut u32,
+    /// Device pointer to mapped host doorbell payload `[max_stage_pages]` i32.
+    pub doorbell_pages_dev: *mut i32,
+    pub target_seq: u32,
+}
+
+pub struct QsaPartitionOutput {
+    pub hit_slots: Tensor,
+    pub n_hits: Tensor,
+    pub miss_stage_idx: Tensor,
+    pub n_misses: Tensor,
+}
+
+/// Partition each tile query's selected 4-token blocks into GPU-resident hit slots and deduplicated
+/// host-only staging indices, publishing unique missed `page_id`s to the mapped doorbell.
+pub fn qsa_partition_hits_misses(args: QsaPartitionArgs<'_>) -> Result<QsaPartitionOutput> {
+    if args.tile_tokens == 0 || args.tile_tokens > QSA_PART_MAX_TILE {
+        candle_core::bail!(
+            "qsa_partition_hits_misses requires 1 <= tile_tokens <= {QSA_PART_MAX_TILE}, got {}",
+            args.tile_tokens
+        );
+    }
+    let device = args.gpu_slot_of.device();
+    let hit_slots = empty(&[args.tile_tokens, args.hit_stride], DType::I32, device)?;
+    let n_hits = empty(&[args.tile_tokens], DType::I32, device)?;
+    let miss_stage_idx = empty(&[args.tile_tokens, args.hit_stride], DType::I32, device)?;
+    let n_misses = empty(&[args.tile_tokens], DType::I32, device)?;
+    unsafe {
+        ffi::qwen4_qsa_partition_hits_misses(
+            opt_ptr(args.selected)? as *const i32,
+            opt_ptr(args.n_selected)? as *const i32,
+            dev_ptr(args.gpu_slot_of)? as *const i32,
+            args.layout.ffi()?,
+            args.paged.ffi()?,
+            args.shape.topk as i32,
+            args.shape.ratio as i32,
+            i32::from(args.dense_mode),
+            args.hit_stride as i32,
+            args.max_stage_pages as i32,
+            args.tok_offset as i32,
+            args.tile_tokens as i32,
+            dev_ptr(&hit_slots)? as *mut i32,
+            dev_ptr(&n_hits)? as *mut i32,
+            dev_ptr(&miss_stage_idx)? as *mut i32,
+            dev_ptr(&n_misses)? as *mut i32,
+            args.doorbell_hdr_dev,
+            args.doorbell_pages_dev,
+            args.target_seq,
+            stream(device)?,
+        );
+    }
+    Ok(QsaPartitionOutput {
+        hit_slots,
+        n_hits,
+        miss_stage_idx,
+        n_misses,
+    })
+}
+
+pub struct QsaPartialAttnArgs<'a> {
+    pub q: &'a Tensor,
+    /// Interleaved 4-token KV pool `[num_slots, 2, n_kv_heads, 4, 256]`.
+    pub kv_pool: &'a Tensor,
+    pub layout: &'a TokenLayout,
+    pub paged: &'a PagedView<'a>,
+    /// `[tile_tokens, slot_stride]` I32 physical slot indices inside `kv_pool`.
+    pub slot_list: &'a Tensor,
+    /// `[tile_tokens]` I32 valid counts per tile token.
+    pub n_list: &'a Tensor,
+    /// `[max_qsa_pages]` I32 mapping logical `page_id -> gpu_slot` (read only when `include_tail`).
+    pub gpu_slot_of: Option<&'a Tensor>,
+    pub slot_stride: usize,
+    pub ratio: usize,
+    pub n_kv_heads: usize,
+    pub tok_offset: usize,
+    pub tile_tokens: usize,
+    pub include_tail: bool,
+    /// Upper bound on items per token for choosing split-K parallelism.
+    pub max_items_hint: usize,
+    pub scale: f32,
+}
+
+pub struct QsaPartialOutput {
+    pub part_acc: Tensor,
+    pub part_ml: Tensor,
+    pub splits: usize,
+}
+
+/// Split-K partial QSA attention over an interleaved 4-token KV pool (either GPU resident pool for
+/// hits+tail, or GPU staging pool for streamed misses).
+pub fn qsa_attention_partial(args: QsaPartialAttnArgs<'_>) -> Result<QsaPartialOutput> {
+    let q = args.q.contiguous()?;
+    let (_, n_q_heads, head_dim) = q.dims3()?;
+    if head_dim != ATTN_HEAD_DIM {
+        candle_core::bail!(
+            "qsa_attention_partial requires head_dim={ATTN_HEAD_DIM}, got {head_dim}"
+        );
+    }
+    if args.ratio != 4 {
+        candle_core::bail!(
+            "qsa_attention_partial requires ratio=4 for paged4 pool, got {}",
+            args.ratio
+        );
+    }
+    let device = q.device();
+    let max_items = args.max_items_hint.max(1);
+    let ctas = args.tile_tokens * args.n_kv_heads;
+    let splits = ATTN_TARGET_CTAS
+        .div_ceil(ctas.max(1))
+        .min(max_items.div_ceil(ATTN_MIN_ITEMS_PER_SPLIT))
+        .clamp(1, ATTN_MAX_SPLITS);
+    let items_per_split = max_items.div_ceil(splits);
+    let rows = args.tile_tokens * n_q_heads * splits;
+    let part_acc = empty(&[rows, ATTN_HEAD_DIM], DType::F32, device)?;
+    let part_ml = empty(&[rows, 2], DType::F32, device)?;
+    unsafe {
+        ffi::qwen4_qsa_attention_partial(
+            dev_ptr(&q)? as *const _,
+            dev_ptr(args.kv_pool)? as *const _,
+            args.layout.ffi()?,
+            args.paged.ffi()?,
+            dev_ptr(args.slot_list)? as *const i32,
+            dev_ptr(args.n_list)? as *const i32,
+            opt_ptr(args.gpu_slot_of)? as *const i32,
+            args.slot_stride as i32,
+            args.ratio as i32,
+            n_q_heads as i32,
+            args.n_kv_heads as i32,
+            splits as i32,
+            items_per_split as i32,
+            args.tok_offset as i32,
+            args.tile_tokens as i32,
+            i32::from(args.include_tail),
+            args.scale,
+            dev_ptr(&part_acc)? as *mut f32,
+            dev_ptr(&part_ml)? as *mut f32,
+            half_dtype_code(q.dtype())?,
+            stream(device)?,
+        );
+    }
+    Ok(QsaPartialOutput {
+        part_acc,
+        part_ml,
+        splits,
+    })
+}
+
+/// Merge partial hit + optional miss split-K accumulators into `out` starting at `out_row_offset`
+/// (`tile_tokens * n_q_heads` rows of width `ATTN_HEAD_DIM`).
+pub fn qsa_merge_lse(
+    hits: &QsaPartialOutput,
+    misses: Option<&QsaPartialOutput>,
+    out: &Tensor,
+    out_row_offset: usize,
+    num_rows: usize,
+) -> Result<()> {
+    let device = out.device();
+    let (m_acc, m_ml, m_splits) = match misses {
+        Some(m) => (dev_ptr(&m.part_acc)? as *const f32, dev_ptr(&m.part_ml)? as *const f32, m.splits as i32),
+        None => (std::ptr::null(), std::ptr::null(), 0),
+    };
+    unsafe {
+        ffi::qwen4_qsa_merge_lse(
+            dev_ptr(&hits.part_acc)? as *const f32,
+            dev_ptr(&hits.part_ml)? as *const f32,
+            hits.splits as i32,
+            m_acc,
+            m_ml,
+            m_splits,
+            dev_ptr(out)? as *mut _,
+            out_row_offset as i32,
+            num_rows as i32,
+            half_dtype_code(out.dtype())?,
+            stream(device)?,
+        );
+    }
+    Ok(())
+}
+
+/// Allocate an uninitialized CUDA tensor of `shape` and `dtype` (for writing tiled outputs).
+pub fn empty_cuda(shape: &[usize], dtype: DType, device: &Device) -> Result<Tensor> {
+    empty(shape, dtype, device)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1312,6 +1799,415 @@ mod tests {
                 .to_scalar()?;
             assert!(diff_h < 0.05, "tokens={tokens} diff_h={diff_h}");
             assert!(diff_inj < 0.15, "tokens={tokens} diff_inj={diff_inj}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn qsa_ring_finalize_matches_full_aux_and_mtp_rollback() -> Result<()> {
+        let device = Device::new_cuda(0)?;
+        let dtype = DType::BF16;
+        let block_size = 32usize;
+        let ratio = 4usize;
+        let half_rot = 32usize;
+        let aux_dim = QSA_HEAD_DIM + 2 * half_rot;
+        let num_blocks = 20usize; // 640 token capacity (> 512 prefill chunk)
+        let total_tokens = 523usize; // chunked: 515 prefill + 5 decode + 3 MTP verify -> rollback 2 -> 2 replacement
+
+        let raw = (Tensor::arange(0u32, (total_tokens * QSA_HEAD_DIM) as u32, &device)?
+            .to_dtype(DType::F32)?
+            .reshape((total_tokens, QSA_HEAD_DIM))?
+            * 0.013)?
+            .sin()?
+            .to_dtype(dtype)?;
+        let angles = (Tensor::arange(0u32, (total_tokens * half_rot) as u32, &device)?
+            .to_dtype(DType::F32)?
+            .reshape((total_tokens, half_rot))?
+            * 0.021)?;
+        let cos = angles.cos()?.to_dtype(dtype)?;
+        let sin = angles.sin()?.to_dtype(dtype)?;
+        let weight = Tensor::ones(QSA_HEAD_DIM, DType::F32, &device)?;
+        // Non-identity physical block order to test block_table indirection
+        let bt_vec: Vec<u32> = (0..num_blocks as u32).rev().collect();
+        let tables = Tensor::from_vec(bt_vec.clone(), (1, num_blocks), &device)?;
+        let slot_of = |pos: usize| -> i64 {
+            let blk = bt_vec[pos / block_size] as i64;
+            blk * block_size as i64 + (pos % block_size) as i64
+        };
+        let shape = QsaShape {
+            ratio,
+            topk: 512,
+            half_rot,
+            n_index_heads: 4,
+        };
+
+        // Reference: full aux table
+        let full_aux = Tensor::zeros((num_blocks * block_size, aux_dim), dtype, &device)?;
+        let full_bk = Tensor::zeros((num_blocks * block_size / ratio, QSA_HEAD_DIM), dtype, &device)?;
+
+        // Ring: O(1) per-sequence ring (slot 2 out of 4)
+        let ring_aux = Tensor::zeros((4 * QSA_AUX_RING_LEN, aux_dim), dtype, &device)?;
+        let ring_bk = Tensor::zeros((num_blocks * block_size / ratio, QSA_HEAD_DIM), dtype, &device)?;
+        let cache_slots = Tensor::new(&[2i32], &device)?;
+
+        let run_step = |start: usize, len: usize, r: &Tensor, c: &Tensor, s: &Tensor| -> Result<()> {
+            let kv_len = start + len;
+            let kv_lens = Tensor::new(&[kv_len as u32], &device)?;
+            let paged = PagedView {
+                block_tables: &tables,
+                kv_lens: &kv_lens,
+                block_size,
+            };
+            let layout = TokenLayout::from_host(&[(0, len)], &[kv_len], len, &device)?;
+            let slot_vec: Vec<i64> = (start..kv_len).map(&slot_of).collect();
+            let slots_t = Tensor::from_vec(slot_vec, (len,), &device)?;
+
+            qsa_aux_write(r, c, s, &slots_t, &full_aux)?;
+            qsa_finalize(QsaFinalizeArgs {
+                aux: &full_aux,
+                block_keys: &full_bk,
+                layout: &layout,
+                paged: &paged,
+                norm_weight: &weight,
+                shape: &shape,
+                eps: 1e-6,
+            })?;
+
+            qsa_finalize_and_write_ring(QsaFinalizeRingArgs {
+                raw_key: r,
+                cos: c,
+                sin: s,
+                cache_slots: Some(&cache_slots),
+                aux_ring: &ring_aux,
+                block_keys: &ring_bk,
+                layout: &layout,
+                paged: &paged,
+                norm_weight: &weight,
+                shape: &shape,
+                ring_len: QSA_AUX_RING_LEN,
+                eps: 1e-6,
+            })?;
+            Ok(())
+        };
+
+        // 1) Large prefill chunk (515 tokens, ending mid-block at pos=514)
+        run_step(
+            0,
+            515,
+            &raw.narrow(0, 0, 515)?,
+            &cos.narrow(0, 0, 515)?,
+            &sin.narrow(0, 0, 515)?,
+        )?;
+        // 2) Single-token decodes across boundary (pos 515..520)
+        for pos in 515..520 {
+            run_step(
+                pos,
+                1,
+                &raw.narrow(0, pos, 1)?,
+                &cos.narrow(0, pos, 1)?,
+                &sin.narrow(0, pos, 1)?,
+            )?;
+        }
+        // 3) MTP-2 verify (3 tokens: 520, 521, 522) followed by rollback of last 2 tokens and replacement
+        run_step(
+            520,
+            3,
+            &raw.narrow(0, 520, 3)?,
+            &cos.narrow(0, 520, 3)?,
+            &sin.narrow(0, 520, 3)?,
+        )?;
+        let repl_raw = raw.narrow(0, 521, 2)?.neg()?;
+        run_step(
+            521,
+            2,
+            &repl_raw,
+            &cos.narrow(0, 521, 2)?,
+            &sin.narrow(0, 521, 2)?,
+        )?;
+        // Complete block at pos=523 (index 523 -> reuse raw[0] for 1 more token)
+        let extra_raw = raw.narrow(0, 0, 1)?;
+        let extra_cos = cos.narrow(0, 0, 1)?;
+        let extra_sin = sin.narrow(0, 0, 1)?;
+        run_step(523, 1, &extra_raw, &extra_cos, &extra_sin)?;
+
+        let diff: f32 = (&full_bk.to_dtype(DType::F32)? - &ring_bk.to_dtype(DType::F32)?)?
+            .abs()?
+            .max_all()?
+            .to_scalar()?;
+        assert_eq!(diff, 0.0, "ring block_keys diverged from full aux reference");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn qsa_partial_attention_and_lse_merge_matches_monolithic() -> Result<()> {
+        let device = Device::new_cuda(0)?;
+        let dtype = DType::BF16;
+        let block_size = 32usize;
+        let ratio = 4usize;
+        let topk = 512usize;
+        let n_q_heads = 24usize;
+        let n_kv_heads = 2usize;
+        let head_dim = ATTN_HEAD_DIM;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        let num_blocks = 80usize; // 2560 token capacity (> 2048 QSA budget)
+        let total_pages = num_blocks * block_size / ratio; // 640 pages
+
+        // Non-identity physical block table
+        let bt_vec: Vec<u32> = (0..num_blocks as u32).map(|b| (b * 37 + 11) % num_blocks as u32).collect();
+        // Make sure it's a permutation (37 is coprime to 80!)
+        let tables = Tensor::from_vec(bt_vec.clone(), (1, num_blocks), &device)?;
+
+        // Build deterministic K, V for all 2560 positions
+        let total_toks = num_blocks * block_size;
+        let k_all = (Tensor::arange(0u32, (total_toks * n_kv_heads * head_dim) as u32, &device)?
+            .to_dtype(DType::F32)?
+            .reshape((total_toks, n_kv_heads, head_dim))?
+            * 0.0031)?
+            .sin()?
+            .to_dtype(dtype)?;
+        let v_all = (Tensor::arange(0u32, (total_toks * n_kv_heads * head_dim) as u32, &device)?
+            .to_dtype(DType::F32)?
+            .reshape((total_toks, n_kv_heads, head_dim))?
+            * 0.0057)?
+            .cos()?
+            .to_dtype(dtype)?;
+
+        // Populate monolithic flashinfer-layout KV cache: [num_blocks, n_kv_heads, block_size, head_dim]
+        let mut k_fi_vec = vec![half::bf16::ZERO; num_blocks * n_kv_heads * block_size * head_dim];
+        let mut v_fi_vec = vec![half::bf16::ZERO; num_blocks * n_kv_heads * block_size * head_dim];
+        // Also populate a host paged4 array for all `total_pages` pages: [total_pages, 2, n_kv_heads, 4, head_dim]
+        let page_elems = 2 * n_kv_heads * ratio * head_dim;
+        let mut host_pages = vec![half::bf16::ZERO; total_pages * page_elems];
+
+        let k_host = k_all.flatten_all()?.to_vec1::<half::bf16>()?;
+        let v_host = v_all.flatten_all()?.to_vec1::<half::bf16>()?;
+        for pos in 0..total_toks {
+            let blk = bt_vec[pos / block_size] as usize;
+            let off_blk = pos % block_size;
+            let page_id = (blk * block_size + off_blk) / ratio;
+            let off4 = off_blk % ratio;
+            for h in 0..n_kv_heads {
+                let src = (pos * n_kv_heads + h) * head_dim;
+                let dst_fi = ((blk * n_kv_heads + h) * block_size + off_blk) * head_dim;
+                k_fi_vec[dst_fi..dst_fi + head_dim].copy_from_slice(&k_host[src..src + head_dim]);
+                v_fi_vec[dst_fi..dst_fi + head_dim].copy_from_slice(&v_host[src..src + head_dim]);
+
+                let dst_k4 = page_id * page_elems + (h * ratio + off4) * head_dim;
+                let dst_v4 = page_id * page_elems + ((n_kv_heads + h) * ratio + off4) * head_dim;
+                host_pages[dst_k4..dst_k4 + head_dim].copy_from_slice(&k_host[src..src + head_dim]);
+                host_pages[dst_v4..dst_v4 + head_dim].copy_from_slice(&v_host[src..src + head_dim]);
+            }
+        }
+        let k_cache_fi = Tensor::from_vec(k_fi_vec, (num_blocks, n_kv_heads, block_size, head_dim), &device)?;
+        let v_cache_fi = Tensor::from_vec(v_fi_vec, (num_blocks, n_kv_heads, block_size, head_dim), &device)?;
+
+        // Test scenarios: (name, n_tokens, kv_len, hit_pattern: 0=mixed, 1=all_hits, 2=all_misses)
+        let cases = [
+            ("decode_tail0_mixed", 1usize, 2400usize, 0u8),
+            ("decode_tail1_mixed", 1usize, 2401usize, 0u8),
+            ("decode_tail2_all_hits", 1usize, 2402usize, 1u8),
+            ("decode_tail3_all_misses", 1usize, 2403usize, 2u8),
+            ("mtp3_verify_mixed", 3usize, 2403usize, 0u8),
+        ];
+
+        for (name, n_tokens, kv_len, pattern) in cases {
+            let q = (Tensor::arange(0u32, (n_tokens * n_q_heads * head_dim) as u32, &device)?
+                .to_dtype(DType::F32)?
+                .reshape((n_tokens, n_q_heads, head_dim))?
+                * 0.017)?
+                .sin()?
+                .to_dtype(dtype)?;
+            let kv_lens = Tensor::new(&[kv_len as u32], &device)?;
+            let paged = PagedView {
+                block_tables: &tables,
+                kv_lens: &kv_lens,
+                block_size,
+            };
+            let layout = TokenLayout::rectangular(1, n_tokens);
+            let shape = QsaShape {
+                ratio,
+                topk,
+                half_rot: 32,
+                n_index_heads: 4,
+            };
+
+            // Deterministic selected logical blocks for each query token (with overlap across MTP rows)
+            let mut sel_vec = vec![0i32; n_tokens * topk];
+            let mut n_sel_vec = vec![0i32; n_tokens];
+            for t in 0..n_tokens {
+                let pos = kv_len - n_tokens + t;
+                let nb = (pos + 1) / ratio;
+                let cnt = nb.min(topk);
+                n_sel_vec[t] = cnt as i32;
+                for k in 0..cnt {
+                    // Pick mostly overlapping blocks + a few row-specific ones
+                    let blk_logical = if k < cnt - 8 {
+                        k
+                    } else {
+                        (nb - 1).saturating_sub(k - (cnt - 8) + t)
+                    };
+                    sel_vec[t * topk + k] = blk_logical as i32;
+                }
+            }
+            let selected = Tensor::from_vec(sel_vec, (n_tokens, topk), &device)?;
+            let n_selected = Tensor::from_vec(n_sel_vec, (n_tokens,), &device)?;
+
+            // Monolithic reference
+            let ref_out = qsa_attention(QsaAttentionArgs {
+                q: &q,
+                key_cache: &k_cache_fi,
+                value_cache: &v_cache_fi,
+                layout: &layout,
+                paged: &paged,
+                selected: &selected,
+                n_selected: &n_selected,
+                shape: &shape,
+                n_kv_heads,
+                scale,
+            })?;
+
+            // Build gpu_slot_of & GPU resident pool according to `pattern`
+            let mut gpu_slot_of_host = vec![-1i32; total_pages];
+            let mut gpu_pool_host: Vec<half::bf16> = Vec::new();
+            let mut next_gpu_slot = 0i32;
+            // Always pin any tail page of the active queries
+            let mut pinned = vec![false; total_pages];
+            for t in 0..n_tokens {
+                let pos = kv_len - n_tokens + t;
+                let tail_start = ((pos + 1) / ratio) * ratio;
+                if pos + 1 > tail_start {
+                    let blk = bt_vec[tail_start / block_size] as usize;
+                    let page_id = (blk * block_size + (tail_start % block_size)) / ratio;
+                    pinned[page_id] = true;
+                }
+            }
+            for page_id in 0..total_pages {
+                let resident = pinned[page_id]
+                    || match pattern {
+                        1 => true,
+                        2 => false,
+                        _ => (page_id * 17 + 3) % 3 != 0, // ~67% GPU hit rate
+                    };
+                if resident {
+                    gpu_slot_of_host[page_id] = next_gpu_slot;
+                    next_gpu_slot += 1;
+                    gpu_pool_host.extend_from_slice(
+                        &host_pages[page_id * page_elems..(page_id + 1) * page_elems],
+                    );
+                }
+            }
+            let gpu_slots = next_gpu_slot.max(1) as usize;
+            if gpu_pool_host.is_empty() {
+                gpu_pool_host.resize(page_elems, half::bf16::ZERO);
+            }
+            let gpu_pool = Tensor::from_vec(
+                gpu_pool_host,
+                (gpu_slots, 2, n_kv_heads, ratio, head_dim),
+                &device,
+            )?;
+            let gpu_slot_of = Tensor::from_vec(gpu_slot_of_host, (total_pages,), &device)?;
+
+            // Partition hits & misses using device doorbell buffers
+            let max_stage = 2048usize;
+            let db_hdr = Tensor::zeros((4,), DType::U32, &device)?;
+            let db_pages = Tensor::zeros((max_stage,), DType::I32, &device)?;
+            let part = qsa_partition_hits_misses(QsaPartitionArgs {
+                selected: Some(&selected),
+                n_selected: Some(&n_selected),
+                gpu_slot_of: &gpu_slot_of,
+                layout: &layout,
+                paged: &paged,
+                shape: &shape,
+                dense_mode: false,
+                hit_stride: topk,
+                max_stage_pages: max_stage,
+                tok_offset: 0,
+                tile_tokens: n_tokens,
+                doorbell_hdr_dev: dev_ptr(&db_hdr)? as *mut u32,
+                doorbell_pages_dev: dev_ptr(&db_pages)? as *mut i32,
+                target_seq: 1,
+            })?;
+
+            let hdr = db_hdr.to_vec1::<u32>()?;
+            assert_eq!(hdr[0], 1, "{name}: doorbell seq");
+            assert_eq!(hdr[2], 0, "{name}: unexpected overflow");
+            let n_unique = hdr[1] as usize;
+
+            // Partial attention over GPU hits + open tail
+            let hits_out = qsa_attention_partial(QsaPartialAttnArgs {
+                q: &q,
+                kv_pool: &gpu_pool,
+                layout: &layout,
+                paged: &paged,
+                slot_list: &part.hit_slots,
+                n_list: &part.n_hits,
+                gpu_slot_of: Some(&gpu_slot_of),
+                slot_stride: topk,
+                ratio,
+                n_kv_heads,
+                tok_offset: 0,
+                tile_tokens: n_tokens,
+                include_tail: true,
+                max_items_hint: topk * ratio + ratio - 1,
+                scale,
+            })?;
+
+            // Stage unique missed pages from host into kv_stage & run partial attention over misses
+            let misses_out = if n_unique > 0 {
+                let miss_ids = db_pages.narrow(0, 0, n_unique)?.to_vec1::<i32>()?;
+                let mut stage_host = Vec::with_capacity(n_unique * page_elems);
+                for &pid in &miss_ids {
+                    let pid = pid as usize;
+                    stage_host.extend_from_slice(
+                        &host_pages[pid * page_elems..(pid + 1) * page_elems],
+                    );
+                }
+                let kv_stage = Tensor::from_vec(
+                    stage_host,
+                    (n_unique, 2, n_kv_heads, ratio, head_dim),
+                    &device,
+                )?;
+                Some(qsa_attention_partial(QsaPartialAttnArgs {
+                    q: &q,
+                    kv_pool: &kv_stage,
+                    layout: &layout,
+                    paged: &paged,
+                    slot_list: &part.miss_stage_idx,
+                    n_list: &part.n_misses,
+                    gpu_slot_of: None,
+                    slot_stride: topk,
+                    ratio,
+                    n_kv_heads,
+                    tok_offset: 0,
+                    tile_tokens: n_tokens,
+                    include_tail: false,
+                    max_items_hint: topk * ratio,
+                    scale,
+                })?)
+            } else {
+                None
+            };
+
+            // Merge via exact FlashDecoding LSE reduction
+            let merged = empty_cuda(&[n_tokens, n_q_heads, head_dim], dtype, &device)?;
+            qsa_merge_lse(
+                &hits_out,
+                misses_out.as_ref(),
+                &merged,
+                0,
+                n_tokens * n_q_heads,
+            )?;
+
+            let max_diff: f32 = (&ref_out.to_dtype(DType::F32)? - &merged.to_dtype(DType::F32)?)?
+                .abs()?
+                .max_all()?
+                .to_scalar()?;
+            assert!(
+                max_diff <= 1e-2,
+                "{name}: partial+LSE diverged from monolithic QSA attention (max_diff={max_diff}, n_unique={n_unique})"
+            );
         }
         Ok(())
     }

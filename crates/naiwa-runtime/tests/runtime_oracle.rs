@@ -124,5 +124,30 @@ async fn runtime_engine_non_mtp_and_mtp2_oracle() -> anyhow::Result<()> {
             "expected >50% MTP2 acceptance, got {accepted}/{drafted}"
         );
     }
+
+    // 3. Host-offloaded sparse KV cache (`--kv-offload`) must match frozen greedy oracle byte-for-byte
+    {
+        let provider = Arc::new(GpuCacheMoeProvider::new(2.0, None, 0.0, 1, false, None));
+        let (model, archive) =
+            Qwen4ExpModel::load_gguf(&shards, &device, dtype, Some(provider.clone()), false)?;
+        let _ = provider.warmup()?;
+        let tokenizer = Arc::new(GgufTokenizer::from_gguf(&archive, None, None)?);
+        let cfg = EngineConfig {
+            max_seqs: 4,
+            num_blocks: 256,
+            block_size: 32,
+            default_seed: 0,
+            mtp: None,
+            kv_offload: Some(naiwa_models::KvOffloadConfig::with_gpu_kv_mb(64)),
+            ..Default::default()
+        };
+        let engine = EngineHandle::spawn("qwen4-exp-kv-offload".to_string(), model, tokenizer, cfg)?;
+        let got = collect_completion(&engine, prompt, 16).await?;
+        eprintln!("runtime_oracle (kv-offload): got = {got:?}");
+        assert_eq!(
+            got, expected,
+            "kv-offload runtime engine must match frozen greedy oracle"
+        );
+    }
     Ok(())
 }

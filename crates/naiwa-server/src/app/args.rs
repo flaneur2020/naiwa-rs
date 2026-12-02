@@ -247,6 +247,25 @@ pub struct PagedAttentionOptions {
     /// KV cache dtype (`auto` only; accepted for CLI compatibility)
     #[arg(long = "pa-cache-type", default_value = "auto")]
     pub cache_type: String,
+
+    /// Offload sparse QSA KV cache to host RAM with parallel GPU-resident compute + staged PCIe streaming
+    #[arg(long = "kv-offload")]
+    pub kv_offload: bool,
+
+    /// GPU resident KV cache pool budget in MiB when `--kv-offload` is active (default 256)
+    #[arg(
+        long = "gpu-kv-mb",
+        requires = "kv_offload",
+        default_value_t = naiwa_models::DEFAULT_GPU_KV_MB
+    )]
+    pub gpu_kv_mb: usize,
+}
+
+impl PagedAttentionOptions {
+    pub fn kv_offload_config(&self) -> Option<naiwa_models::KvOffloadConfig> {
+        self.kv_offload
+            .then(|| naiwa_models::KvOffloadConfig::with_gpu_kv_mb(self.gpu_kv_mb))
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum, Default, PartialEq, Eq)]
@@ -496,11 +515,20 @@ mod tests {
             "--cpu-moe",
             "--expert-cache-gb",
             "auto",
+            "--kv-offload",
+            "--gpu-kv-mb",
+            "384",
         ])
         .unwrap();
         match cli_auto.command {
             Command::Serve { model, .. } => {
                 assert_eq!(model.expert_cache_gb, Some(ExpertCacheBudget::Auto));
+                assert!(model.paged_attn.kv_offload);
+                assert_eq!(model.paged_attn.gpu_kv_mb, 384);
+                assert_eq!(
+                    model.paged_attn.kv_offload_config().unwrap().gpu_kv_mb,
+                    384
+                );
             }
         }
     }

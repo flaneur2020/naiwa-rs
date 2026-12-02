@@ -73,8 +73,8 @@ pub(crate) struct StagingRing {
 pub(crate) struct StagingRings {
     rings: Mutex<HashMap<StagingKey, Arc<Mutex<StagingRing>>>>,
     pool: Mutex<Option<SharedStagingPool>>,
-    /// `(key, start, count)` of the last staged batch so a shape switch waits on its readers.
-    last_used: Mutex<Option<(StagingKey, usize, usize)>>,
+    /// Quant shapes that have staged into the unified pool since the last cross-shape fence.
+    dirty_shapes: Mutex<Vec<StagingKey>>,
     /// How many rings have actually been created (not looked up). After warmup this must stay
     /// constant: a later increment means a ring materialized on the decode path.
     creations: AtomicUsize,
@@ -116,8 +116,9 @@ impl StagingRings {
         Ok(())
     }
 
-    /// When switching to a different quant shape on the unified pool, wait for the previous
-    /// shape's staged slots to be released by host readers and finished on the compute stream.
+    /// When switching to a different quant shape on the unified pool, wait for EVERY dirty prior
+    /// shape's staged slots (not just its last batch) to be released by host readers and finished
+    /// on the compute stream before `cs` overwrites overlapping slab bytes.
     pub(crate) fn wait_cross_shape(
         &self,
         key: StagingKey,
@@ -126,17 +127,32 @@ impl StagingRings {
         if self.pool.lock().unwrap().is_none() {
             return Ok(());
         }
-        let prev = *self.last_used.lock().unwrap();
-        let Some((prev_key, start, count)) = prev else {
-            return Ok(());
+        let others: Vec<StagingKey> = {
+            let mut dirty = self.dirty_shapes.lock().unwrap();
+            let mut out = Vec::new();
+            dirty.retain(|&k| {
+                if k != key {
+                    out.push(k);
+                    false
+                } else {
+                    true
+                }
+            });
+            out
         };
-        if prev_key == key || count == 0 {
+        if others.is_empty() {
             return Ok(());
         }
-        let prev_ring = self.rings.lock().unwrap().get(&prev_key).cloned();
-        if let Some(prev_ring) = prev_ring {
+        let rings: Vec<Arc<Mutex<StagingRing>>> = {
+            let map = self.rings.lock().unwrap();
+            others
+                .iter()
+                .filter_map(|k| map.get(k).cloned())
+                .collect()
+        };
+        for prev_ring in rings {
             let guard = prev_ring.lock().unwrap();
-            for slot in guard.take(start, count) {
+            for slot in &guard.slots {
                 crate::transport::copy_stream::wait_for_readers(slot);
                 cs.wait_fence(&slot.fence)?;
             }
@@ -144,10 +160,13 @@ impl StagingRings {
         Ok(())
     }
 
-    /// Record the most recently staged `(key, start, count)` batch for cross-shape synchronization.
-    pub(crate) fn record_used(&self, key: StagingKey, start: usize, count: usize) {
+    /// Record that `key` has staged into the unified pool.
+    pub(crate) fn record_used(&self, key: StagingKey, _start: usize, count: usize) {
         if count > 0 {
-            *self.last_used.lock().unwrap() = Some((key, start, count));
+            let mut dirty = self.dirty_shapes.lock().unwrap();
+            if !dirty.contains(&key) {
+                dirty.push(key);
+            }
         }
     }
 

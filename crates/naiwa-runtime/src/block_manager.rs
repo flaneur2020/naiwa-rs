@@ -59,17 +59,32 @@ impl BlockManager {
 
     /// Shrink `block_table` to hold `keep_tokens`, returning any trailing blocks to the free pool.
     pub fn truncate(&mut self, block_table: &mut Vec<u32>, keep_tokens: usize) {
+        let _ = self.truncate_collecting(block_table, keep_tokens);
+    }
+
+    /// Shrink `block_table` to hold `keep_tokens`, returning the freed physical block IDs.
+    pub fn truncate_collecting(&mut self, block_table: &mut Vec<u32>, keep_tokens: usize) -> Vec<u32> {
         let keep_blocks = keep_tokens.div_ceil(self.block_size);
+        let mut freed = Vec::new();
         while block_table.len() > keep_blocks {
             if let Some(blk) = block_table.pop() {
                 self.free_blocks.push(blk);
+                freed.push(blk);
             }
         }
+        freed
     }
 
     /// Free all blocks belonging to a finished sequence.
     pub fn free_all(&mut self, block_table: &mut Vec<u32>) {
         self.free_blocks.extend(block_table.drain(..));
+    }
+
+    /// Free all blocks belonging to a finished sequence, returning the freed physical block IDs.
+    pub fn free_all_collecting(&mut self, block_table: &mut Vec<u32>) -> Vec<u32> {
+        let freed: Vec<u32> = block_table.drain(..).collect();
+        self.free_blocks.extend_from_slice(&freed);
+        freed
     }
 
     /// Physical slot index for logical token position `pos` in `block_table`.
@@ -156,6 +171,7 @@ impl BlockManager {
             cu_context_lens: Tensor::from_vec(cu_ctx, (n_seqs + 1,), device)?,
             host_context_lens: context_lens_host.to_vec(),
             host_query_lens: query_lens_host.to_vec(),
+            host_block_tables: block_tables_host.iter().map(|t| t.to_vec()).collect(),
             max_context_len,
             is_decode,
             row_block_tables,
@@ -165,6 +181,7 @@ impl BlockManager {
 }
 
 /// Compute the number of physical KV blocks to allocate from CLI flags and model geometry.
+#[allow(clippy::too_many_arguments)]
 pub fn compute_num_blocks(
     cfg: &Qwen4ExpConfig,
     has_mtp: bool,
@@ -175,15 +192,46 @@ pub fn compute_num_blocks(
     dtype: DType,
     free_vram_bytes: Option<usize>,
 ) -> usize {
+    compute_num_blocks_with_offload(
+        cfg,
+        has_mtp,
+        context_len,
+        memory_mb,
+        memory_fraction,
+        block_size,
+        dtype,
+        free_vram_bytes,
+        false,
+    )
+}
+
+/// Compute logical KV blocks to allocate, accounting for `--kv-offload` (where logical capacity
+/// is backed by pageable host RAM and defaults to 65,536 tokens unless `--pa-context-len` is set).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_num_blocks_with_offload(
+    cfg: &Qwen4ExpConfig,
+    has_mtp: bool,
+    context_len: Option<usize>,
+    memory_mb: Option<usize>,
+    memory_fraction: Option<f32>,
+    block_size: usize,
+    dtype: DType,
+    free_vram_bytes: Option<usize>,
+    kv_offload: bool,
+) -> usize {
     if let Some(ctx) = context_len {
         return ctx.div_ceil(block_size).max(16);
     }
+    if kv_offload {
+        let default_ctx = 65_536usize.min(cfg.max_position_embeddings);
+        return default_ctx.div_ceil(block_size).max(16);
+    }
     let kv_layers = cfg.num_full_attention_layers() + usize::from(has_mtp);
-    // K + V caches + QSA aux cache per token
+    // K + V caches + compressed QSA block_keys per token (aux.raw is now O(1) ring)
     let elem_bytes = dtype.size_in_bytes();
     let kv_bytes_per_token = kv_layers * 2 * cfg.num_key_value_heads * cfg.head_dim * elem_bytes;
     let aux_bytes_per_token =
-        kv_layers * cfg.qsa.aux_cache_elements_per_token(cfg.rotary_dim) * elem_bytes;
+        kv_layers * (cfg.qsa.head_dim / cfg.qsa.compress_ratio) * elem_bytes;
     let bytes_per_block = (kv_bytes_per_token + aux_bytes_per_token) * block_size;
 
     let budget_bytes = if let Some(mb) = memory_mb {

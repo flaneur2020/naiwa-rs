@@ -23,6 +23,8 @@ pub struct PagedAttnMeta {
     pub host_context_lens: Vec<usize>,
     /// Host-side query lengths per sequence in this step.
     pub host_query_lens: Vec<usize>,
+    /// Host-side physical block tables per sequence (avoids D2H sync for KV offload).
+    pub host_block_tables: Vec<Vec<u32>>,
     /// Maximum context length across the batch.
     pub max_context_len: usize,
     /// True when every sequence in the batch has `query_len == 1` (single-token decode).

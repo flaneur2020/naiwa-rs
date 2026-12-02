@@ -4,7 +4,9 @@
 use std::sync::{atomic::AtomicUsize, Arc};
 
 use anyhow::Result;
-use naiwa_runtime::{compute_num_blocks, EngineConfig, EngineHandle, DEFAULT_BLOCK_SIZE};
+use naiwa_runtime::{
+    compute_num_blocks_with_offload, EngineConfig, EngineHandle, DEFAULT_BLOCK_SIZE,
+};
 use tracing::info;
 
 use crate::app::args::{GlobalOptions, ModelOptions, RuntimeOptions, ServerOptions};
@@ -19,12 +21,18 @@ pub async fn run_serve(
     prompt_ceiling: Arc<AtomicUsize>,
 ) -> Result<()> {
     #[cfg(feature = "cuda")]
-    naiwa_offload::pipeline::prefill::set_prompt_step_ceiling(
-        runtime
+    {
+        let mut init_ceiling = runtime
             .max_num_batched_tokens
             .get()
-            .min(runtime.max_prefill_chunk_tokens.get()),
-    );
+            .min(runtime.max_prefill_chunk_tokens.get());
+        if model_opts.paged_attn.kv_offload {
+            // Keep prefill chunks <= 512 with --kv-offload so QSA sparse scores & prefill-stream
+            // scratch (~209 MiB) stay comfortably inside 12 GB VRAM even at 32K-64K+ contexts.
+            init_ceiling = init_ceiling.min(512);
+        }
+        naiwa_offload::pipeline::prefill::set_prompt_step_ceiling(init_ceiling);
+    }
 
     let mtp_cfg = runtime.mtp.config();
     let chat_tmpl = runtime
@@ -49,7 +57,8 @@ pub async fn run_serve(
         .block_size
         .unwrap_or(DEFAULT_BLOCK_SIZE);
     let free_vram = query_free_vram_bytes(&loaded.device);
-    let num_blocks = compute_num_blocks(
+    let kv_offload_cfg = model_opts.paged_attn.kv_offload_config();
+    let num_blocks = compute_num_blocks_with_offload(
         loaded.model.config(),
         mtp_cfg.is_some(),
         model_opts.paged_attn.context_len,
@@ -58,15 +67,30 @@ pub async fn run_serve(
         block_size,
         loaded.dtype,
         free_vram,
+        kv_offload_cfg.is_some(),
     );
-    info!(
-        num_blocks,
-        block_size,
-        kv_tokens = num_blocks * block_size,
-        max_seqs = runtime.max_seqs,
-        mtp = mtp_cfg.is_some(),
-        "Allocating HybridCache and starting naiwa-runtime engine"
-    );
+    if let Some(ocfg) = kv_offload_cfg {
+        let gpu_slots = ocfg.gpu_slots_per_layer(loaded.model.config(), mtp_cfg.is_some(), loaded.dtype);
+        info!(
+            num_blocks,
+            block_size,
+            kv_tokens = num_blocks * block_size,
+            gpu_kv_mb = ocfg.gpu_kv_mb,
+            gpu_resident_tokens_per_layer = gpu_slots * 4,
+            max_seqs = runtime.max_seqs,
+            mtp = mtp_cfg.is_some(),
+            "Allocating host-offloaded HybridCache (--kv-offload) and starting naiwa-runtime engine"
+        );
+    } else {
+        info!(
+            num_blocks,
+            block_size,
+            kv_tokens = num_blocks * block_size,
+            max_seqs = runtime.max_seqs,
+            mtp = mtp_cfg.is_some(),
+            "Allocating HybridCache and starting naiwa-runtime engine"
+        );
+    }
 
     let engine_cfg = EngineConfig {
         max_seqs: runtime.max_seqs,
@@ -79,6 +103,7 @@ pub async fn run_serve(
         mtp: mtp_cfg,
         prefix_cache_n: runtime.prefix_cache_n,
         prompt_step_ceiling: Some(prompt_ceiling),
+        kv_offload: kv_offload_cfg,
     };
 
     let engine = EngineHandle::spawn(
@@ -93,6 +118,7 @@ pub async fn run_serve(
         provider.replan_prefill_after_kv();
     }
 
+    let engine_for_stats = engine.clone();
     let app = build_router(AppState {
         engine,
         enable_metrics: !server.disable_metrics,
@@ -108,6 +134,20 @@ pub async fn run_serve(
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
+
+    if let Some(kv) = engine_for_stats.kv_offload_stats() {
+        info!(
+            "kv offload (process totals): {:.1}% GPU hit rate ({} hits, {} unique misses, {:.1} MiB H2D, {:.1} MiB D2H, {} promotions, {} evictions, {} overflow splits)",
+            100.0 * kv.hit_rate(),
+            kv.hits,
+            kv.misses,
+            kv.staged_bytes as f64 / (1024.0 * 1024.0),
+            kv.d2h_bytes as f64 / (1024.0 * 1024.0),
+            kv.promotions,
+            kv.evictions,
+            kv.overflow_splits,
+        );
+    }
 
     #[cfg(feature = "cuda")]
     if naiwa_offload::config::diag().stats {

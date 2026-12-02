@@ -2464,3 +2464,644 @@ extern "C" void naiwa_qwen4_hc_up_mix(
                      (float *)out, tokens, rank, hc, hidden, s);
   }
 }
+
+// ===================================================================================================
+// Phase 1: O(1) per-sequence ring QSA aux cache (finalize + ring write).
+// ===================================================================================================
+
+// Finalize any compressed 4-token QSA block completed by this step.
+// Tokens inside the current step are read directly from (raw_key, cos, sin); tokens from earlier
+// steps are read from the O(1) per-sequence ring buffer `aux_ring[slot, pos & (ring_len - 1)]`.
+template <typename T>
+static __global__ void q4_qsa_finalize_ring_kernel(
+    const T *__restrict__ raw_key, const T *__restrict__ cos,
+    const T *__restrict__ sin, const T *__restrict__ aux_ring,
+    const int *__restrict__ cache_slots, T *__restrict__ block_keys,
+    Q4Tokens l, Q4Paged pg, const float *__restrict__ norm_weight, int ratio,
+    int half_rot, int aux_dim, int ring_len, float eps) {
+  const int t = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31;
+  if (t >= l.n_tokens) {
+    return;
+  }
+  int seq;
+  const int pos = q4_pos_of(l, pg, t, seq);
+  if (pos < 0 || (pos + 1) % ratio != 0) {
+    return;
+  }
+  const int start = pos + 1 - ratio;
+  const int seq_len = q4_len_of(l, seq);
+  const int step_start = (int)pg.kv_lens[seq] - seq_len;
+  const int seq_tok_base = q4_start_of(l, seq);
+  const int slot = cache_slots ? cache_slots[seq] : seq;
+  const int ring_mask = ring_len - 1;
+
+  float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  for (int m = 0; m < ratio; ++m) {
+    const int p = start + m;
+    const T *src;
+    if (p >= step_start) {
+      const int tm = seq_tok_base + (p - step_start);
+      src = raw_key + (size_t)tm * Q4_QSA_HEAD_DIM;
+    } else {
+      src = aux_ring +
+            ((size_t)slot * ring_len + (p & ring_mask)) * aux_dim;
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      v[i] += q4_f(src[lane * 4 + i]);
+    }
+  }
+  float ss = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    v[i] = q4_f(q4_t<T>(v[i] / (float)ratio));
+    ss = fmaf(v[i], v[i], ss);
+  }
+  ss = q4_warp_sum(ss);
+  const float inv = rsqrtf(ss / (float)Q4_QSA_HEAD_DIM + eps);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    v[i] = q4_f(q4_t<T>(v[i] * inv * norm_weight[lane * 4 + i]));
+  }
+
+  const T *cs;
+  const T *sn;
+  if (start >= step_start) {
+    const int t0 = seq_tok_base + (start - step_start);
+    cs = cos + (size_t)t0 * half_rot;
+    sn = sin + (size_t)t0 * half_rot;
+  } else {
+    cs = aux_ring +
+         ((size_t)slot * ring_len + (start & ring_mask)) * aux_dim +
+         Q4_QSA_HEAD_DIM;
+    sn = cs + half_rot;
+  }
+
+  T *dst = block_keys + (q4_slot(pg, seq, start) / ratio) * Q4_QSA_HEAD_DIM;
+  float out[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    out[i] = v[i];
+  }
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int d = lane * 4 + i;
+    const float partner = __shfl_sync(
+        0xffffffff, v[i],
+        d < half_rot ? lane + half_rot / 4 : (lane - half_rot / 4) & 31);
+    if (d < half_rot) {
+      out[i] = v[i] * q4_f(cs[d]) - partner * q4_f(sn[d]);
+    } else if (d < 2 * half_rot) {
+      out[i] = v[i] * q4_f(cs[d - half_rot]) + partner * q4_f(sn[d - half_rot]);
+    }
+  }
+  __syncwarp();
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    dst[lane * 4 + i] = q4_t<T>(out[i]);
+  }
+}
+
+// Persist the trailing `min(seq_len, ring_len)` tokens of each sequence into `aux_ring`.
+// Must run AFTER `q4_qsa_finalize_ring_kernel` so prefill chunks never clobber open-block tokens.
+template <typename T>
+static __global__ void q4_qsa_aux_write_ring_kernel(
+    const T *__restrict__ raw_key, const T *__restrict__ cos,
+    const T *__restrict__ sin, const int *__restrict__ cache_slots,
+    T *__restrict__ aux_ring, Q4Tokens l, Q4Paged pg, int key_dim,
+    int half_rot, int aux_dim, int ring_len) {
+  const int t = blockIdx.x;
+  if (t >= l.n_tokens) {
+    return;
+  }
+  int seq;
+  const int pos = q4_pos_of(l, pg, t, seq);
+  if (pos < 0) {
+    return;
+  }
+  const int kv_len = (int)pg.kv_lens[seq];
+  if (pos < kv_len - ring_len) {
+    return;
+  }
+  const int slot = cache_slots ? cache_slots[seq] : seq;
+  const int ring_mask = ring_len - 1;
+  T *dst = aux_ring + ((size_t)slot * ring_len + (pos & ring_mask)) * aux_dim;
+  for (int i = threadIdx.x; i < key_dim; i += blockDim.x) {
+    dst[i] = raw_key[(size_t)t * key_dim + i];
+  }
+  for (int i = threadIdx.x; i < half_rot; i += blockDim.x) {
+    dst[key_dim + i] = cos[(size_t)t * half_rot + i];
+    dst[key_dim + half_rot + i] = sin[(size_t)t * half_rot + i];
+  }
+}
+
+extern "C" void naiwa_qwen4_qsa_finalize_and_write_ring(
+    const void *raw_key, const void *cos, const void *sin,
+    const int *cache_slots, void *aux_ring, void *block_keys, Q4Tokens layout,
+    Q4Paged paged, const float *norm_weight, int ratio, int key_dim,
+    int half_rot, int aux_dim, int ring_len, float eps, int dtype,
+    int64_t stream) {
+  if (layout.n_tokens == 0) {
+    return;
+  }
+  const cudaStream_t s = (cudaStream_t)stream;
+  const int warps = 8;
+  Q4_DISPATCH_HALF(dtype, {
+    q4_qsa_finalize_ring_kernel<scalar_t>
+        <<<(layout.n_tokens + warps - 1) / warps, warps * 32, 0, s>>>(
+            (const scalar_t *)raw_key, (const scalar_t *)cos,
+            (const scalar_t *)sin, (const scalar_t *)aux_ring, cache_slots,
+            (scalar_t *)block_keys, layout, paged, norm_weight, ratio, half_rot,
+            aux_dim, ring_len, eps);
+    q4_qsa_aux_write_ring_kernel<scalar_t><<<layout.n_tokens, 128, 0, s>>>(
+        (const scalar_t *)raw_key, (const scalar_t *)cos,
+        (const scalar_t *)sin, cache_slots, (scalar_t *)aux_ring, layout, paged,
+        key_dim, half_rot, aux_dim, ring_len);
+  });
+}
+
+// ===================================================================================================
+// Phase 2: Host-offloaded sparse KV cache kernels:
+//   - q4_kv_write_paged4: write K,V into interleaved 4-token GPU KV pool [slots, 2, kv_heads, 4, 256]
+//   - q4_kv_patch_table:  apply scattered (page_id -> gpu_slot) updates on GPU
+//   - q4_qsa_partition_hits_misses: split selected blocks into GPU hits + deduplicated host misses
+//     and ring a mapped host doorbell
+//   - q4_qsa_attention_partial: split-K attention over interleaved 4-token pool (hits+tail or misses)
+//   - q4_qsa_merge_lse: exact FlashDecoding LSE merge of hit + miss partial accumulators
+// ===================================================================================================
+
+template <typename T>
+static __global__ void q4_kv_write_paged4_kernel(
+    const T *__restrict__ k_tok, const T *__restrict__ v_tok,
+    const int *__restrict__ write_slots_4, T *__restrict__ kv_pool,
+    int n_tokens, int n_kv_heads) {
+  const int t = blockIdx.x;
+  const int h = blockIdx.y;
+  const int lane = threadIdx.x; // 0..31, each copies 8 elements = 256 total
+  if (t >= n_tokens || h >= n_kv_heads) {
+    return;
+  }
+  const int packed = write_slots_4[t];
+  if (packed < 0) {
+    return;
+  }
+  const int gpu_slot = packed >> 2;
+  const int off = packed & 3;
+  const size_t page_stride = (size_t)2 * n_kv_heads * 4 * Q4_ATTN_HEAD_DIM;
+  const size_t src_off = ((size_t)t * n_kv_heads + h) * Q4_ATTN_HEAD_DIM + lane * 8;
+  const size_t k_dst_off = (size_t)gpu_slot * page_stride +
+                           ((size_t)h * 4 + off) * Q4_ATTN_HEAD_DIM + lane * 8;
+  const size_t v_dst_off = (size_t)gpu_slot * page_stride +
+                           ((size_t)(n_kv_heads + h) * 4 + off) * Q4_ATTN_HEAD_DIM + lane * 8;
+  *reinterpret_cast<Q4Vec8<T> *>(kv_pool + k_dst_off) =
+      *reinterpret_cast<const Q4Vec8<T> *>(k_tok + src_off);
+  *reinterpret_cast<Q4Vec8<T> *>(kv_pool + v_dst_off) =
+      *reinterpret_cast<const Q4Vec8<T> *>(v_tok + src_off);
+}
+
+static __global__ void q4_kv_patch_table_kernel(int *__restrict__ gpu_slot_of,
+                                                const int *__restrict__ page_ids,
+                                                const int *__restrict__ new_slots,
+                                                int n_patches) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n_patches) {
+    gpu_slot_of[page_ids[i]] = new_slots[i];
+  }
+}
+
+#define Q4_PART_HASH_CAP 4096
+#define Q4_PART_HASH_MASK (Q4_PART_HASH_CAP - 1)
+#define Q4_PART_MAX_TILE 64
+
+static __global__ void q4_qsa_partition_hits_misses_kernel(
+    const int *__restrict__ selected, const int *__restrict__ n_selected,
+    const int *__restrict__ gpu_slot_of, Q4Tokens l, Q4Paged pg, int topk,
+    int ratio, int dense_mode, int hit_stride, int max_stage_pages,
+    int tok_offset, int tile_tokens, int *__restrict__ hit_slots,
+    int *__restrict__ n_hits, int *__restrict__ miss_stage_idx,
+    int *__restrict__ n_misses, unsigned int *__restrict__ doorbell_hdr,
+    int *__restrict__ doorbell_pages, unsigned int target_seq) {
+  __shared__ int smem_keys[Q4_PART_HASH_CAP];
+  __shared__ int smem_vals[Q4_PART_HASH_CAP];
+  __shared__ int smem_n_hits[Q4_PART_MAX_TILE];
+  __shared__ int smem_n_misses[Q4_PART_MAX_TILE];
+  __shared__ int smem_n_unique;
+  __shared__ int smem_overflow;
+  __shared__ int smem_total_hits;
+
+  const int tid = threadIdx.x;
+  for (int i = tid; i < Q4_PART_HASH_CAP; i += blockDim.x) {
+    smem_keys[i] = -1;
+    smem_vals[i] = -1;
+  }
+  if (tid < tile_tokens) {
+    smem_n_hits[tid] = 0;
+    smem_n_misses[tid] = 0;
+  }
+  if (tid == 0) {
+    smem_n_unique = 0;
+    smem_overflow = 0;
+    smem_total_hits = 0;
+  }
+  __syncthreads();
+
+  const int total_work = tile_tokens * hit_stride;
+  // Phase A: partition GPU hits and deduplicate unique missed page_ids in shared hash table.
+  for (int idx = tid; idx < total_work; idx += blockDim.x) {
+    const int t_local = idx / hit_stride;
+    const int k = idx % hit_stride;
+    const int t = tok_offset + t_local;
+    int seq;
+    const int pos = q4_pos_of(l, pg, t, seq);
+    if (pos < 0) {
+      continue;
+    }
+    const int nb = (pos + 1) / ratio;
+    const int count = dense_mode ? nb : n_selected[t];
+    if (k >= count) {
+      continue;
+    }
+    const int logical_blk = dense_mode ? k : selected[(size_t)t * topk + k];
+    const int page_id = (int)(q4_slot(pg, seq, logical_blk * ratio) / ratio);
+    const int slot = gpu_slot_of[page_id];
+    if (slot >= 0) {
+      const int h_idx = atomicAdd(&smem_n_hits[t_local], 1);
+      hit_slots[(size_t)t_local * hit_stride + h_idx] = slot;
+      atomicAdd(&smem_total_hits, 1);
+    } else if (!smem_overflow) {
+      unsigned int h = ((unsigned int)page_id * 2654435761u) & Q4_PART_HASH_MASK;
+      bool placed = false;
+      for (int probe = 0; probe < Q4_PART_HASH_CAP; ++probe) {
+        const int cur = smem_keys[h];
+        if (cur == page_id) {
+          placed = true;
+          break;
+        }
+        if (cur == -1) {
+          const int prev = atomicCAS(&smem_keys[h], -1, page_id);
+          if (prev == -1) {
+            const int st = atomicAdd(&smem_n_unique, 1);
+            if (st < max_stage_pages) {
+              smem_vals[h] = st;
+              if (doorbell_pages) {
+                doorbell_pages[st] = page_id;
+              }
+            } else {
+              atomicExch(&smem_overflow, 1);
+              smem_vals[h] = -2;
+            }
+            placed = true;
+            break;
+          }
+          if (prev == page_id) {
+            placed = true;
+            break;
+          }
+        }
+        h = (h + 1u) & Q4_PART_HASH_MASK;
+      }
+      if (!placed) {
+        atomicExch(&smem_overflow, 1);
+      }
+    }
+  }
+  __syncthreads();
+
+  // Phase B: assign per-token miss_stage_idx from the populated shared hash table (race-free).
+  if (smem_n_unique > 0 && smem_overflow == 0) {
+    for (int idx = tid; idx < total_work; idx += blockDim.x) {
+      const int t_local = idx / hit_stride;
+      const int k = idx % hit_stride;
+      const int t = tok_offset + t_local;
+      int seq;
+      const int pos = q4_pos_of(l, pg, t, seq);
+      if (pos < 0) {
+        continue;
+      }
+      const int nb = (pos + 1) / ratio;
+      const int count = dense_mode ? nb : n_selected[t];
+      if (k >= count) {
+        continue;
+      }
+      const int logical_blk = dense_mode ? k : selected[(size_t)t * topk + k];
+      const int page_id = (int)(q4_slot(pg, seq, logical_blk * ratio) / ratio);
+      if (gpu_slot_of[page_id] < 0) {
+        unsigned int h = ((unsigned int)page_id * 2654435761u) & Q4_PART_HASH_MASK;
+        int st = -1;
+        for (int probe = 0; probe < Q4_PART_HASH_CAP; ++probe) {
+          if (smem_keys[h] == page_id) {
+            st = smem_vals[h];
+            break;
+          }
+          h = (h + 1u) & Q4_PART_HASH_MASK;
+        }
+        const int m_idx = atomicAdd(&smem_n_misses[t_local], 1);
+        miss_stage_idx[(size_t)t_local * hit_stride + m_idx] = st;
+      }
+    }
+  }
+  __syncthreads();
+
+  if (tid < tile_tokens) {
+    n_hits[tid] = smem_n_hits[tid];
+    n_misses[tid] = smem_n_misses[tid];
+  }
+  __syncthreads();
+
+  if (tid == 0 && doorbell_hdr != nullptr) {
+    const int n_u = smem_n_unique < max_stage_pages ? smem_n_unique : max_stage_pages;
+    doorbell_hdr[1] = (unsigned int)n_u;
+    doorbell_hdr[2] = (unsigned int)smem_overflow;
+    doorbell_hdr[3] = (unsigned int)smem_total_hits;
+    __threadfence_system();
+    *((volatile unsigned int *)&doorbell_hdr[0]) = target_seq;
+  }
+}
+
+// Split-K partial attention over interleaved 4-token KV pool [num_slots, 2, n_kv_heads, 4, 256].
+// Always writes (part_acc, part_ml) so hit + miss passes can be merged via `q4_qsa_merge_lse`.
+template <typename T>
+static __global__ void __launch_bounds__(Q4_ATTN_WARPS * 32)
+q4_qsa_attention_partial_kernel(
+    const T *__restrict__ q, const T *__restrict__ kv_pool, Q4Tokens l,
+    Q4Paged pg, const int *__restrict__ slot_list,
+    const int *__restrict__ n_list, const int *__restrict__ gpu_slot_of,
+    int slot_stride, int ratio, int n_q_heads, int n_kv_heads,
+    int items_per_split, int tok_offset, int include_tail, float scale,
+    float *__restrict__ part_acc, float *__restrict__ part_ml) {
+  const int t_local = blockIdx.x;
+  const int t = tok_offset + t_local;
+  const int g = blockIdx.y;
+  const int split = blockIdx.z;
+  const int splits = gridDim.z;
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int group = n_q_heads / n_kv_heads;
+
+  int seq;
+  const int pos = q4_pos_of(l, pg, t, seq);
+  int n_block_items = 0;
+  int n_items = 0;
+  int tail_gpu_slot = -1;
+  if (pos >= 0) {
+    const int nb = (pos + 1) / ratio;
+    n_block_items = n_list[t_local] * ratio;
+    const int tail_len = include_tail ? (pos + 1 - nb * ratio) : 0;
+    if (tail_len > 0) {
+      const int tail_page_id = (int)(q4_slot(pg, seq, nb * ratio) / ratio);
+      tail_gpu_slot = gpu_slot_of[tail_page_id];
+    }
+    n_items = n_block_items + tail_len;
+  }
+  const int begin = split * items_per_split;
+  const int end = min(n_items, begin + items_per_split);
+
+  float qv[Q4_ATTN_MAX_HEADS_PER_WARP][8];
+  float acc[Q4_ATTN_MAX_HEADS_PER_WARP][8];
+  float m[Q4_ATTN_MAX_HEADS_PER_WARP];
+  float s[Q4_ATTN_MAX_HEADS_PER_WARP];
+  int n_heads_here = 0;
+#pragma unroll
+  for (int hh = 0; hh < Q4_ATTN_MAX_HEADS_PER_WARP; ++hh) {
+    const int h = warp + hh * Q4_ATTN_WARPS;
+    m[hh] = -FLT_MAX;
+    s[hh] = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      acc[hh][i] = 0.0f;
+      qv[hh][i] = 0.0f;
+    }
+    if (h < group) {
+      n_heads_here = hh + 1;
+      const int qh = g * group + h;
+      q4_load8(q + ((size_t)t * n_q_heads + qh) * Q4_ATTN_HEAD_DIM + lane * 8,
+               qv[hh]);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        qv[hh][i] *= scale;
+      }
+    }
+  }
+
+  const size_t page_stride = (size_t)2 * n_kv_heads * 4 * Q4_ATTN_HEAD_DIM;
+  const size_t k_head_off = (size_t)g * 4 * Q4_ATTN_HEAD_DIM + lane * 8;
+  const size_t v_head_off = (size_t)(n_kv_heads + g) * 4 * Q4_ATTN_HEAD_DIM + lane * 8;
+
+  for (int it0 = begin; it0 < end; it0 += Q4_ATTN_ITEMS) {
+    const T *kp[Q4_ATTN_ITEMS];
+    const T *vp[Q4_ATTN_ITEMS];
+#pragma unroll
+    for (int j = 0; j < Q4_ATTN_ITEMS; ++j) {
+      const int it = min(it0 + j, end - 1);
+      int slot;
+      int off;
+      if (it < n_block_items) {
+        slot = slot_list[(size_t)t_local * slot_stride + it / ratio];
+        off = it % ratio;
+      } else {
+        slot = tail_gpu_slot;
+        off = it - n_block_items;
+      }
+      const size_t page_base = (size_t)slot * page_stride + (size_t)off * Q4_ATTN_HEAD_DIM;
+      kp[j] = kv_pool + page_base + k_head_off;
+      vp[j] = kv_pool + page_base + v_head_off;
+    }
+    float kf[Q4_ATTN_ITEMS][8];
+    float vf[Q4_ATTN_ITEMS][8];
+#pragma unroll
+    for (int j = 0; j < Q4_ATTN_ITEMS; ++j) {
+      q4_load8(kp[j], kf[j]);
+      q4_load8(vp[j], vf[j]);
+    }
+#pragma unroll
+    for (int hh = 0; hh < Q4_ATTN_MAX_HEADS_PER_WARP; ++hh) {
+      if (hh < n_heads_here) {
+        float dot[Q4_ATTN_ITEMS];
+#pragma unroll
+        for (int j = 0; j < Q4_ATTN_ITEMS; ++j) {
+          dot[j] = 0.0f;
+#pragma unroll
+          for (int i = 0; i < 8; ++i) {
+            dot[j] = fmaf(qv[hh][i], kf[j][i], dot[j]);
+          }
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+#pragma unroll
+          for (int j = 0; j < Q4_ATTN_ITEMS; ++j) {
+            dot[j] += __shfl_xor_sync(0xffffffff, dot[j], o);
+          }
+        }
+        float m_new = m[hh];
+#pragma unroll
+        for (int j = 0; j < Q4_ATTN_ITEMS; ++j) {
+          if (it0 + j < end) {
+            m_new = fmaxf(m_new, dot[j]);
+          }
+        }
+        const float corr = __expf(m[hh] - m_new);
+        float psum = 0.0f;
+        float pj[Q4_ATTN_ITEMS];
+#pragma unroll
+        for (int j = 0; j < Q4_ATTN_ITEMS; ++j) {
+          pj[j] = it0 + j < end ? __expf(dot[j] - m_new) : 0.0f;
+          psum += pj[j];
+        }
+        s[hh] = s[hh] * corr + psum;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          float a = acc[hh][i] * corr;
+#pragma unroll
+          for (int j = 0; j < Q4_ATTN_ITEMS; ++j) {
+            a = fmaf(pj[j], vf[j][i], a);
+          }
+          acc[hh][i] = a;
+        }
+        m[hh] = m_new;
+      }
+    }
+  }
+
+#pragma unroll
+  for (int hh = 0; hh < Q4_ATTN_MAX_HEADS_PER_WARP; ++hh) {
+    if (hh >= n_heads_here) {
+      continue;
+    }
+    const int qh = g * (n_q_heads / n_kv_heads) + warp + hh * Q4_ATTN_WARPS;
+    const size_t row = ((size_t)t_local * n_q_heads + qh) * splits + split;
+    float *a = part_acc + row * Q4_ATTN_HEAD_DIM + lane * 8;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      a[i] = acc[hh][i];
+    }
+    if (lane == 0) {
+      part_ml[row * 2] = m[hh];
+      part_ml[row * 2 + 1] = s[hh];
+    }
+  }
+}
+
+// Merge partial hit + miss split-K accumulators via exact online-softmax LSE reduction.
+template <typename T>
+static __global__ void q4_qsa_merge_lse_kernel(
+    const float *__restrict__ hit_acc, const float *__restrict__ hit_ml,
+    int hit_splits, const float *__restrict__ miss_acc,
+    const float *__restrict__ miss_ml, int miss_splits,
+    T *__restrict__ out, int out_row_offset) {
+  const size_t row = blockIdx.x;
+  const int d = threadIdx.x;
+  float m = -FLT_MAX;
+  for (int sp = 0; sp < hit_splits; ++sp) {
+    const float ss = hit_ml[(row * hit_splits + sp) * 2 + 1];
+    if (ss > 0.0f) {
+      m = fmaxf(m, hit_ml[(row * hit_splits + sp) * 2]);
+    }
+  }
+  for (int sp = 0; sp < miss_splits; ++sp) {
+    const float ss = miss_ml[(row * miss_splits + sp) * 2 + 1];
+    if (ss > 0.0f) {
+      m = fmaxf(m, miss_ml[(row * miss_splits + sp) * 2]);
+    }
+  }
+  float total = 0.0f;
+  float acc = 0.0f;
+  for (int sp = 0; sp < hit_splits; ++sp) {
+    const float ss = hit_ml[(row * hit_splits + sp) * 2 + 1];
+    if (ss <= 0.0f) {
+      continue;
+    }
+    const float w = __expf(hit_ml[(row * hit_splits + sp) * 2] - m);
+    total = fmaf(ss, w, total);
+    acc = fmaf(hit_acc[(row * hit_splits + sp) * Q4_ATTN_HEAD_DIM + d], w, acc);
+  }
+  for (int sp = 0; sp < miss_splits; ++sp) {
+    const float ss = miss_ml[(row * miss_splits + sp) * 2 + 1];
+    if (ss <= 0.0f) {
+      continue;
+    }
+    const float w = __expf(miss_ml[(row * miss_splits + sp) * 2] - m);
+    total = fmaf(ss, w, total);
+    acc = fmaf(miss_acc[(row * miss_splits + sp) * Q4_ATTN_HEAD_DIM + d], w, acc);
+  }
+  out[((size_t)out_row_offset + row) * Q4_ATTN_HEAD_DIM + d] =
+      q4_t<T>(total > 0.0f ? acc / total : 0.0f);
+}
+
+extern "C" void naiwa_qwen4_kv_write_paged4(
+    const void *k_tok, const void *v_tok, const int *write_slots_4,
+    void *kv_pool, int n_tokens, int n_kv_heads, int dtype, int64_t stream) {
+  if (n_tokens <= 0 || n_kv_heads <= 0) {
+    return;
+  }
+  const cudaStream_t s = (cudaStream_t)stream;
+  const dim3 grid(n_tokens, n_kv_heads);
+  Q4_DISPATCH_HALF(dtype, {
+    q4_kv_write_paged4_kernel<scalar_t><<<grid, 32, 0, s>>>(
+        (const scalar_t *)k_tok, (const scalar_t *)v_tok, write_slots_4,
+        (scalar_t *)kv_pool, n_tokens, n_kv_heads);
+  });
+}
+
+extern "C" void naiwa_qwen4_kv_patch_table(int *gpu_slot_of,
+                                           const int *page_ids,
+                                           const int *new_slots, int n_patches,
+                                           int64_t stream) {
+  if (n_patches <= 0) {
+    return;
+  }
+  const cudaStream_t s = (cudaStream_t)stream;
+  q4_kv_patch_table_kernel<<<(n_patches + 127) / 128, 128, 0, s>>>(
+      gpu_slot_of, page_ids, new_slots, n_patches);
+}
+
+extern "C" void naiwa_qwen4_qsa_partition_hits_misses(
+    const int *selected, const int *n_selected, const int *gpu_slot_of,
+    Q4Tokens layout, Q4Paged paged, int topk, int ratio, int dense_mode,
+    int hit_stride, int max_stage_pages, int tok_offset, int tile_tokens,
+    int *hit_slots, int *n_hits, int *miss_stage_idx, int *n_misses,
+    unsigned int *doorbell_hdr, int *doorbell_pages, unsigned int target_seq,
+    int64_t stream) {
+  if (tile_tokens <= 0) {
+    return;
+  }
+  const cudaStream_t s = (cudaStream_t)stream;
+  q4_qsa_partition_hits_misses_kernel<<<1, 512, 0, s>>>(
+      selected, n_selected, gpu_slot_of, layout, paged, topk, ratio, dense_mode,
+      hit_stride, max_stage_pages, tok_offset, tile_tokens, hit_slots, n_hits,
+      miss_stage_idx, n_misses, doorbell_hdr, doorbell_pages, target_seq);
+}
+
+extern "C" void naiwa_qwen4_qsa_attention_partial(
+    const void *q, const void *kv_pool, Q4Tokens layout, Q4Paged paged,
+    const int *slot_list, const int *n_list, const int *gpu_slot_of,
+    int slot_stride, int ratio, int n_q_heads, int n_kv_heads, int splits,
+    int items_per_split, int tok_offset, int tile_tokens, int include_tail,
+    float scale, float *part_acc, float *part_ml, int dtype, int64_t stream) {
+  if (tile_tokens <= 0 || splits <= 0) {
+    return;
+  }
+  const cudaStream_t s = (cudaStream_t)stream;
+  const dim3 grid(tile_tokens, n_kv_heads, splits);
+  Q4_DISPATCH_HALF(dtype, {
+    q4_qsa_attention_partial_kernel<scalar_t><<<grid, Q4_ATTN_WARPS * 32, 0, s>>>(
+        (const scalar_t *)q, (const scalar_t *)kv_pool, layout, paged, slot_list,
+        n_list, gpu_slot_of, slot_stride, ratio, n_q_heads, n_kv_heads,
+        items_per_split, tok_offset, include_tail, scale, part_acc, part_ml);
+  });
+}
+
+extern "C" void naiwa_qwen4_qsa_merge_lse(
+    const float *hit_acc, const float *hit_ml, int hit_splits,
+    const float *miss_acc, const float *miss_ml, int miss_splits, void *out,
+    int out_row_offset, int num_rows, int dtype, int64_t stream) {
+  if (num_rows <= 0) {
+    return;
+  }
+  const cudaStream_t s = (cudaStream_t)stream;
+  Q4_DISPATCH_HALF(dtype, {
+    q4_qsa_merge_lse_kernel<scalar_t><<<num_rows, Q4_ATTN_HEAD_DIM, 0, s>>>(
+        hit_acc, hit_ml, hit_splits, miss_acc, miss_ml, miss_splits,
+        (scalar_t *)out, out_row_offset);
+  });
+}

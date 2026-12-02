@@ -16,7 +16,7 @@ use naiwa_offload::pipeline::prefill::PrefillStreams;
 use naiwa_offload::pipeline::GpuCacheMoeProvider;
 use naiwa_quant::RoutedExpertsProvider;
 #[cfg(feature = "cuda")]
-use naiwa_runtime::{compute_num_blocks, DEFAULT_BLOCK_SIZE};
+use naiwa_runtime::{compute_num_blocks_with_offload, DEFAULT_BLOCK_SIZE};
 use naiwa_runtime::GgufTokenizer;
 use tracing::info;
 
@@ -150,7 +150,8 @@ pub fn load_model(
             .config()
             .map_or(1, |m| (m.n_predict + 1).max(2));
         let pre_free = query_free_vram_bytes(&device);
-        let est_blocks = compute_num_blocks(
+        let kv_offload_cfg = model_opts.paged_attn.kv_offload_config();
+        let est_blocks = compute_num_blocks_with_offload(
             &cfg,
             load_mtp,
             model_opts.paged_attn.context_len,
@@ -159,8 +160,9 @@ pub fn load_model(
             block_size,
             dtype,
             pre_free,
+            kv_offload_cfg.is_some(),
         );
-        let hybrid_cache_bytes = HybridCache::estimate_vram_bytes(
+        let hybrid_cache_bytes = HybridCache::estimate_vram_bytes_with_offload(
             &cfg,
             load_mtp,
             mtp_lanes,
@@ -168,6 +170,7 @@ pub fn load_model(
             block_size,
             runtime.max_seqs,
             dtype,
+            kv_offload_cfg,
         ) as u64;
         let staging_bytes = if model_opts.pcie_frac > 0.0 {
             let sum_proj: u64 = vram_plan.max_proj_bytes.iter().sum();
@@ -181,7 +184,12 @@ pub fn load_model(
                 let free = pre_free
                     .context("`--expert-cache-gb auto` requires a CUDA device with free VRAM info")?
                     as u64;
-                let default_reserve_mib: u64 = if model_opts.prefill_stream { 800 } else { 550 };
+                let default_reserve_mib: u64 = match (model_opts.prefill_stream, kv_offload_cfg.is_some()) {
+                    (true, true) => 1056,
+                    (true, false) => 800,
+                    (false, true) => 672,
+                    (false, false) => 550,
+                };
                 let reserve_mib: u64 = std::env::var("NAIWA_AUTO_CACHE_RESERVE_MIB")
                     .ok()
                     .and_then(|s| s.parse().ok())
@@ -208,12 +216,17 @@ pub fn load_model(
             }
         };
         let prefill = model_opts.prefill_stream.then(|| {
+            let min_toks = if kv_offload_cfg.is_some() {
+                model_opts.prefill_stream_min_tokens.get().min(512)
+            } else {
+                model_opts.prefill_stream_min_tokens.get()
+            };
             info!(
                 "--prefill-stream: prefill chunks >= {} tokens stream routed experts on GPU",
-                model_opts.prefill_stream_min_tokens.get()
+                min_toks
             );
             PrefillStreams::new(
-                model_opts.prefill_stream_min_tokens.get(),
+                min_toks,
                 usize::from(model_opts.prefill_stream_depth),
                 usize::from(model_opts.prefill_split),
             )

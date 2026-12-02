@@ -4,6 +4,7 @@
 use candle_core::{DType, Device, IndexOp, Result, Tensor};
 use naiwa_attn::{alloc_kv_cache, GdnSeqStash, GdnSeqState};
 
+use crate::kv_offload::{KvOffloadCache, KvOffloadConfig};
 use crate::qwen4_exp::config::{LayerType, PleConfig, Qwen4ExpConfig};
 
 /// Per-sequence PLE state (conv history + token history).
@@ -94,7 +95,10 @@ pub struct HybridPrefixSnapshot {
 /// - Per-slot `PleSeqState` for the PLE layer (if enabled).
 pub struct HybridCache {
     /// Paged `(key_cache, value_cache)` indexed by layer (`0..num_hidden_layers`, plus MTP at `num_hidden_layers`).
+    /// Empty when `kv_offload` is enabled.
     kv_caches: Vec<Option<(Tensor, Tensor)>>,
+    /// Optional host-RAM sparse KV offload manager (`--kv-offload`).
+    kv_offload: Option<KvOffloadCache>,
     /// Per-layer GDN states: `gdn_states[layer][slot]`.
     gdn_states: Vec<Option<Vec<GdnSeqState>>>,
     /// Per-slot PLE states (if the model has a PLE layer).
@@ -118,7 +122,7 @@ impl HybridCache {
         device: &Device,
     ) -> Result<Self> {
         let mtp_lanes = if has_mtp { 4 } else { 1 };
-        Self::new_with_mtp_lanes(
+        Self::new_with_options(
             cfg,
             has_mtp,
             mtp_lanes,
@@ -127,6 +131,7 @@ impl HybridCache {
             max_seqs,
             dtype,
             device,
+            None,
         )
     }
 
@@ -144,6 +149,32 @@ impl HybridCache {
         dtype: DType,
         device: &Device,
     ) -> Result<Self> {
+        Self::new_with_options(
+            cfg,
+            has_mtp,
+            mtp_checkpoint_lanes,
+            num_blocks,
+            block_size,
+            max_seqs,
+            dtype,
+            device,
+            None,
+        )
+    }
+
+    /// Allocate `HybridCache` with optional host-RAM sparse KV offloading (`kv_offload`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_options(
+        cfg: &Qwen4ExpConfig,
+        has_mtp: bool,
+        mtp_checkpoint_lanes: usize,
+        num_blocks: usize,
+        block_size: usize,
+        max_seqs: usize,
+        dtype: DType,
+        device: &Device,
+        kv_offload_cfg: Option<KvOffloadConfig>,
+    ) -> Result<Self> {
         let total_kv_layers = cfg.num_hidden_layers + usize::from(has_mtp);
         let mut kv_caches = Vec::with_capacity(total_kv_layers);
         let mut gdn_states = Vec::with_capacity(cfg.num_hidden_layers);
@@ -153,18 +184,34 @@ impl HybridCache {
             1
         };
 
+        let kv_offload = match kv_offload_cfg {
+            Some(ocfg) => Some(KvOffloadCache::new(
+                cfg,
+                has_mtp,
+                block_size,
+                ocfg,
+                dtype,
+                device,
+            )?),
+            None => None,
+        };
+
         for layer_idx in 0..cfg.num_hidden_layers {
             match cfg.layer_types[layer_idx] {
                 LayerType::FullAttention => {
-                    let kv = alloc_kv_cache(
-                        num_blocks,
-                        cfg.num_key_value_heads,
-                        cfg.head_dim,
-                        block_size,
-                        dtype,
-                        device,
-                    )?;
-                    kv_caches.push(Some(kv));
+                    if kv_offload.is_some() {
+                        kv_caches.push(None);
+                    } else {
+                        let kv = alloc_kv_cache(
+                            num_blocks,
+                            cfg.num_key_value_heads,
+                            cfg.head_dim,
+                            block_size,
+                            dtype,
+                            device,
+                        )?;
+                        kv_caches.push(Some(kv));
+                    }
                     gdn_states.push(None);
                 }
                 LayerType::LinearAttention => {
@@ -187,15 +234,19 @@ impl HybridCache {
             }
         }
         if has_mtp {
-            let kv = alloc_kv_cache(
-                num_blocks,
-                cfg.num_key_value_heads,
-                cfg.head_dim,
-                block_size,
-                dtype,
-                device,
-            )?;
-            kv_caches.push(Some(kv));
+            if kv_offload.is_some() {
+                kv_caches.push(None);
+            } else {
+                let kv = alloc_kv_cache(
+                    num_blocks,
+                    cfg.num_key_value_heads,
+                    cfg.head_dim,
+                    block_size,
+                    dtype,
+                    device,
+                )?;
+                kv_caches.push(Some(kv));
+            }
         }
 
         let ple_states = match &cfg.ple {
@@ -213,6 +264,7 @@ impl HybridCache {
 
         Ok(Self {
             kv_caches,
+            kv_offload,
             gdn_states,
             ple_states,
             free_slots,
@@ -232,6 +284,30 @@ impl HybridCache {
         max_seqs: usize,
         dtype: DType,
     ) -> usize {
+        Self::estimate_vram_bytes_with_offload(
+            cfg,
+            has_mtp,
+            mtp_checkpoint_lanes,
+            num_blocks,
+            block_size,
+            max_seqs,
+            dtype,
+            None,
+        )
+    }
+
+    /// Estimate GPU VRAM bytes required by `HybridCache` + QSA auxiliary caches with optional KV offload.
+    #[allow(clippy::too_many_arguments)]
+    pub fn estimate_vram_bytes_with_offload(
+        cfg: &Qwen4ExpConfig,
+        has_mtp: bool,
+        mtp_checkpoint_lanes: usize,
+        num_blocks: usize,
+        block_size: usize,
+        max_seqs: usize,
+        dtype: DType,
+        kv_offload_cfg: Option<KvOffloadConfig>,
+    ) -> usize {
         let elem = dtype.size_in_bytes();
         let full_layers = cfg
             .layer_types
@@ -245,11 +321,19 @@ impl HybridCache {
             .filter(|t| matches!(t, LayerType::LinearAttention))
             .count();
 
-        // Paged K + V caches: 2 * num_blocks * block_size * kv_heads * head_dim * elem
-        let kv_per_layer = 2 * num_blocks * block_size * cfg.num_key_value_heads * cfg.head_dim * elem;
-        // QSA aux cache: per block, block_size tokens * head_dim * elem (plus block keys)
-        let qsa_aux_per_layer = num_blocks * block_size * cfg.qsa.head_dim * elem * 2;
-        let kv_total = full_layers * (kv_per_layer + qsa_aux_per_layer);
+        let kv_total = if let Some(ocfg) = kv_offload_cfg {
+            ocfg.estimate_kv_vram_bytes(cfg, has_mtp, num_blocks, block_size, max_seqs, dtype)
+        } else {
+            // Paged K + V caches: 2 * num_blocks * block_size * kv_heads * head_dim * elem
+            let kv_per_layer =
+                2 * num_blocks * block_size * cfg.num_key_value_heads * cfg.head_dim * elem;
+            // O(1) QSA aux ring + compressed block_keys (ratio = 4)
+            let qsa_bk_per_layer =
+                (num_blocks * block_size / cfg.qsa.compress_ratio) * cfg.qsa.head_dim * elem;
+            let qsa_ring_per_layer =
+                max_seqs.max(1) * 32 * (cfg.qsa.head_dim + cfg.rotary_dim) * elem;
+            full_layers * (kv_per_layer + qsa_bk_per_layer + qsa_ring_per_layer)
+        };
 
         // GDN states: slot 0 gets `mtp_checkpoint_lanes` when MTP is on; other slots get 1.
         let slot0_lanes = if has_mtp {
@@ -318,6 +402,18 @@ impl HybridCache {
         self.kv_caches.get(layer_idx).and_then(|opt| opt.as_ref())
     }
 
+    /// Host-RAM sparse KV offload manager, when `--kv-offload` is active.
+    pub fn kv_offload(&self) -> Option<&KvOffloadCache> {
+        self.kv_offload.as_ref()
+    }
+
+    /// Notify the KV offload cache (if active) that logical `blocks` were freed or truncated.
+    pub fn invalidate_blocks(&self, blocks: &[u32]) {
+        if let Some(offload) = &self.kv_offload {
+            offload.invalidate_blocks(blocks);
+        }
+    }
+
     /// Mutable borrow of all GDN slot states for `layer_idx`.
     pub fn gdn_layer_mut(&mut self, layer_idx: usize) -> Option<&mut [GdnSeqState]> {
         self.gdn_states
@@ -382,28 +478,33 @@ impl HybridCache {
         Vec<(usize, Tensor, Tensor)>,
         Option<(Tensor, Vec<Option<u32>>)>,
     )> {
-        let mut kv_layers = Vec::new();
-        for (layer_idx, kv_opt) in self.kv_caches.iter().enumerate() {
-            if let Some((kc, vc)) = kv_opt {
-                let (k_cpu, v_cpu) = if block_table.len() == 1 {
-                    let b = block_table[0] as usize;
-                    (
-                        kc.narrow(0, b, 1)?.to_device(&Device::Cpu)?,
-                        vc.narrow(0, b, 1)?.to_device(&Device::Cpu)?,
-                    )
-                } else {
-                    let mut ks = Vec::with_capacity(block_table.len());
-                    let mut vs = Vec::with_capacity(block_table.len());
-                    for &blk in block_table {
-                        let b = blk as usize;
-                        ks.push(kc.narrow(0, b, 1)?.to_device(&Device::Cpu)?);
-                        vs.push(vc.narrow(0, b, 1)?.to_device(&Device::Cpu)?);
-                    }
-                    (Tensor::cat(&ks, 0)?, Tensor::cat(&vs, 0)?)
-                };
-                kv_layers.push((layer_idx, k_cpu, v_cpu));
+        let kv_layers = if let Some(offload) = &self.kv_offload {
+            offload.snapshot_blocks_to_cpu(block_table)?
+        } else {
+            let mut kv_layers = Vec::new();
+            for (layer_idx, kv_opt) in self.kv_caches.iter().enumerate() {
+                if let Some((kc, vc)) = kv_opt {
+                    let (k_cpu, v_cpu) = if block_table.len() == 1 {
+                        let b = block_table[0] as usize;
+                        (
+                            kc.narrow(0, b, 1)?.to_device(&Device::Cpu)?,
+                            vc.narrow(0, b, 1)?.to_device(&Device::Cpu)?,
+                        )
+                    } else {
+                        let mut ks = Vec::with_capacity(block_table.len());
+                        let mut vs = Vec::with_capacity(block_table.len());
+                        for &blk in block_table {
+                            let b = blk as usize;
+                            ks.push(kc.narrow(0, b, 1)?.to_device(&Device::Cpu)?);
+                            vs.push(vc.narrow(0, b, 1)?.to_device(&Device::Cpu)?);
+                        }
+                        (Tensor::cat(&ks, 0)?, Tensor::cat(&vs, 0)?)
+                    };
+                    kv_layers.push((layer_idx, k_cpu, v_cpu));
+                }
             }
-        }
+            kv_layers
+        };
         let mut gdn_layers = Vec::new();
         for (layer_idx, slots_opt) in self.gdn_states.iter().enumerate() {
             if let Some(slots) = slots_opt {
@@ -430,14 +531,18 @@ impl HybridCache {
         gdn_layers: &[(usize, Tensor, Tensor)],
         ple_state: Option<&(Tensor, Vec<Option<u32>>)>,
     ) -> Result<()> {
-        for (layer_idx, k_cpu, v_cpu) in kv_layers {
-            if let Some(Some((kc, vc))) = self.kv_caches.get(*layer_idx) {
-                let dev = kc.device();
-                let k_dev = k_cpu.to_device(dev)?;
-                let v_dev = v_cpu.to_device(dev)?;
-                for (i, &blk) in block_table.iter().enumerate() {
-                    kc.slice_set(&k_dev.narrow(0, i, 1)?, 0, blk as usize)?;
-                    vc.slice_set(&v_dev.narrow(0, i, 1)?, 0, blk as usize)?;
+        if let Some(offload) = &self.kv_offload {
+            offload.restore_blocks_from_cpu(block_table, kv_layers)?;
+        } else {
+            for (layer_idx, k_cpu, v_cpu) in kv_layers {
+                if let Some(Some((kc, vc))) = self.kv_caches.get(*layer_idx) {
+                    let dev = kc.device();
+                    let k_dev = k_cpu.to_device(dev)?;
+                    let v_dev = v_cpu.to_device(dev)?;
+                    for (i, &blk) in block_table.iter().enumerate() {
+                        kc.slice_set(&k_dev.narrow(0, i, 1)?, 0, blk as usize)?;
+                        vc.slice_set(&v_dev.narrow(0, i, 1)?, 0, blk as usize)?;
+                    }
                 }
             }
         }
