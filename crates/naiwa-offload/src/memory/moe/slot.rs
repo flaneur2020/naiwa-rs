@@ -1,12 +1,21 @@
 //! Slot storage, quantized bank views (`SlotMemory`), and per-layer slot state for the MoE cache.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use candle_core::quantized::QTensor;
 
 #[cfg(not(feature = "cuda"))]
-use crate::transport::copy_stream::DeviceSpan;
-use crate::transport::copy_stream::ReadFence;
+use crate::transport::DeviceSpan;
+use crate::transport::Fence;
+
+/// Block until `owner` is the only reference to its value (every reader has dropped its clone and
+/// recorded its [`Fence`]).
+pub(crate) fn wait_for_readers<T>(owner: &Arc<T>) {
+    while Arc::strong_count(owner) > 1 {
+        std::thread::sleep(Duration::from_micros(50));
+    }
+}
 
 #[cfg(feature = "cuda")]
 mod cuda_slot {
@@ -237,7 +246,7 @@ pub(crate) enum SlotData {
 /// One slot's contents plus the read fence readers record after launching its kernels.
 pub(crate) struct SlotBuf {
     pub(crate) data: SlotData,
-    pub(crate) fence: ReadFence,
+    pub(crate) fence: Fence,
 }
 
 /// Bytes one expert of a **layer** takes on the device: the three projections, each in its own format.
@@ -278,4 +287,28 @@ pub(crate) fn slot_bytes_from_qtensor(qt: &QTensor) -> Option<u64> {
     }
     let type_size = qt.dtype().type_size();
     Some((3 * n * (k / block_size) * type_size) as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use super::wait_for_readers;
+
+    #[test]
+    fn wait_for_readers_returns_once_clones_are_dropped() {
+        let owner = Arc::new(());
+        let reader = Arc::clone(&owner);
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            drop(reader);
+        });
+        let start = Instant::now();
+        wait_for_readers(&owner);
+        assert!(start.elapsed() >= Duration::from_millis(15));
+        assert_eq!(Arc::strong_count(&owner), 1);
+        t.join().unwrap();
+        wait_for_readers(&owner);
+    }
 }

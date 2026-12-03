@@ -5,7 +5,6 @@ use std::sync::atomic::Ordering;
 use candle_core::{DType, Device, Error, Result, Tensor};
 
 use crate::memory::attn::KV_PAGE_TOKENS;
-use crate::transport::cuda_ops;
 
 use super::cache::{KvOffloadCache, KvOffloadInner};
 
@@ -19,22 +18,19 @@ impl KvOffloadInner {
         slot: usize,
     ) -> Result<()> {
         self.drain_pending_d2h()?;
-        let compute_stream = cuda_ops::bind_compute_stream(&self.pool.device)?;
         let page_bytes = self.pool.page_bytes;
         let layer = self.layers[layer_idx]
             .as_mut()
             .ok_or_else(|| Error::Msg(format!("missing offload KV layer {layer_idx}")))?;
         let src_ptr = layer.gpu_pool_ptr + (slot * page_bytes) as u64;
         unsafe {
-            cuda_ops::memcpy_d2h_async(
-                self.pool.pinned_rx.raw_ptr(),
+            self.pool.dma.compute_d2h_sync(
+                self.pool.pinned_rx.host_ptr(),
                 src_ptr,
                 page_bytes,
-                &compute_stream,
                 "cuMemcpyDtoHAsync_v2(sync_single)",
             )?;
         }
-        compute_stream.synchronize().map_err(Error::wrap)?;
         let src = &self.pool.pinned_rx.as_slice()[..page_bytes];
         layer.host_arena.ensure_page_mut(page_id).copy_from_slice(src);
         layer.table.mark_mirrored(page_id);

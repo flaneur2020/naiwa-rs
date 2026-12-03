@@ -1,4 +1,4 @@
-//! KV-specific zero-sync mapped host/GPU protocols layered over [`crate::transport::MappedHostBuf`].
+//! KV-specific zero-sync mapped host/GPU protocols layered over [`crate::transport::HostBuf`].
 //!
 //! - [`MappedDoorbell`]: GPU→CPU publication channel (`[seq, n_unique, overflow, total_hits]` +
 //!   `page_ids[max_stage]`) written by `qsa_partition_hits_misses`.
@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use candle_core::Result;
 
-use crate::transport::mapped::{load_u32, wait_host_ge_spin, MappedHostBuf};
+use crate::transport::HostBuf;
 
 /// Combined mapped doorbell + command ring channel owned by [`KvOffloadInner`](super::cache::KvOffloadInner).
 pub(crate) struct KvChannel {
@@ -35,7 +35,7 @@ impl KvChannel {
 
 /// Device-mapped pinned doorbell (`[seq, n_unique, overflow, total_hits]` + `page_ids[max_stage]`).
 pub(crate) struct MappedDoorbell {
-    buf: MappedHostBuf,
+    buf: HostBuf,
     max_stage_pages: usize,
 }
 
@@ -44,7 +44,7 @@ impl MappedDoorbell {
 
     pub(crate) fn alloc(max_stage_pages: usize) -> Result<Self> {
         let len = Self::HEADER_BYTES + max_stage_pages * std::mem::size_of::<i32>();
-        let buf = MappedHostBuf::alloc(len, "kv-offload doorbell")?;
+        let buf = HostBuf::alloc_mapped(len, "kv-offload doorbell")?;
         Ok(Self {
             buf,
             max_stage_pages,
@@ -62,16 +62,16 @@ impl MappedDoorbell {
     /// Spin-wait until the partition kernel publishes `seq >= target_seq`.
     /// Returns `(n_unique_misses, overflow, total_hits)`.
     pub(crate) fn wait_seq(&self, target_seq: u32) -> (usize, bool, u32) {
-        let _ = wait_host_ge_spin(
-            self.buf.host_u32(0),
+        let _ = self.buf.wait_u32(
+            0,
             target_seq,
             200_000,
             None,
             Duration::from_micros(5),
         );
-        let n_unique = load_u32(self.buf.host_u32(4)) as usize;
-        let overflow = load_u32(self.buf.host_u32(8)) != 0;
-        let total_hits = load_u32(self.buf.host_u32(12));
+        let n_unique = self.buf.read_volatile::<u32>(4) as usize;
+        let overflow = self.buf.read_volatile::<u32>(8) != 0;
+        let total_hits = self.buf.read_volatile::<u32>(12);
         (n_unique.min(self.max_stage_pages), overflow, total_hits)
     }
 
@@ -93,7 +93,7 @@ impl MappedDoorbell {
 /// Lock-free 32-slot ring of mapped pinned host buffers for zero-sync `write_slots_4` and
 /// `gpu_slot_of` patches (eliminates ~26-39 `cuStreamSynchronize` stalls per decode step).
 pub(crate) struct MappedCmdRing {
-    buf: MappedHostBuf,
+    buf: HostBuf,
     cursor: usize,
 }
 
@@ -105,7 +105,7 @@ impl MappedCmdRing {
 
     pub(crate) fn alloc() -> Result<Self> {
         let total_bytes = Self::SLOTS * Self::INTS_PER_SLOT * std::mem::size_of::<i32>();
-        let buf = MappedHostBuf::alloc(total_bytes, "kv-offload cmd_ring")?;
+        let buf = HostBuf::alloc_mapped(total_bytes, "kv-offload cmd_ring")?;
         Ok(Self { buf, cursor: 0 })
     }
 

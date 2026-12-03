@@ -9,7 +9,7 @@ use candle_core::quantized::QTensor;
 use candle_core::Device;
 use tracing::{debug, info};
 
-use crate::transport::copy_stream::{CopyStream, ReadFence};
+use crate::transport::{DmaEngine, Fence};
 
 use super::{expert_range, Bank, Projections, SlotBuf, SlotData, SlotMemory};
 
@@ -122,7 +122,7 @@ impl StagingRings {
     pub(crate) fn wait_cross_shape(
         &self,
         key: StagingKey,
-        cs: &CopyStream,
+        dma: &DmaEngine,
     ) -> candle_core::Result<()> {
         if self.pool.lock().unwrap().is_none() {
             return Ok(());
@@ -153,8 +153,8 @@ impl StagingRings {
         for prev_ring in rings {
             let guard = prev_ring.lock().unwrap();
             for slot in &guard.slots {
-                crate::transport::copy_stream::wait_for_readers(slot);
-                cs.wait_fence(&slot.fence)?;
+                super::wait_for_readers(slot);
+                dma.wait_fence(&slot.fence)?;
             }
         }
         Ok(())
@@ -175,7 +175,7 @@ impl StagingRings {
     /// device simply never finds `cs` for it (copy streams are per-device).
     pub(crate) fn ring(
         &self,
-        cs: &CopyStream,
+        dma: &DmaEngine,
         stacks: &(Arc<QTensor>, Arc<QTensor>, Arc<QTensor>),
         device: &Device,
     ) -> candle_core::Result<Option<Arc<Mutex<StagingRing>>>> {
@@ -189,14 +189,14 @@ impl StagingRings {
         let slots = {
             let pool_guard = self.pool.lock().unwrap();
             if let Some(pool) = pool_guard.as_ref() {
-                alloc_bank_pooled(cs, pool, stacks, STAGING_RING_FIRST, len, device)?
+                alloc_bank_pooled(dma, pool, stacks, STAGING_RING_FIRST, len, device)?
             } else {
-                alloc_bank(cs, stacks, STAGING_RING_FIRST, len, device)?
+                alloc_bank(dma, stacks, STAGING_RING_FIRST, len, device)?
             }
         };
-        // Order the copy stream after `alloc_bank`'s `QCudaStorage::zeros` on candle's stream,
+        // Order the DMA stream after `alloc_bank`'s `QCudaStorage::zeros` on compute stream,
         // otherwise the first lazy ring's H2D copy can race with its zero-initialization.
-        cs.after_device_work()?;
+        dma.handoff_from_compute()?;
         let per_slot: usize = bytes.iter().sum();
         let pooled = self.pool.lock().unwrap().is_some();
         let ring = Arc::new(Mutex::new(StagingRing { slots, cursor: 0 }));
@@ -221,7 +221,7 @@ impl StagingRings {
 }
 
 fn alloc_bank_pooled(
-    _cs: &CopyStream,
+    _dma: &DmaEngine,
     pool: &SharedStagingPool,
     stacks: &(Arc<QTensor>, Arc<QTensor>, Arc<QTensor>),
     first: usize,
@@ -253,7 +253,7 @@ fn alloc_bank_pooled(
                     bank: Arc::clone(&bank),
                     memory: [g, u, d],
                 },
-                fence: ReadFence::new(device)?,
+                fence: Fence::new(device)?,
             }))
         })
         .collect()
@@ -283,20 +283,20 @@ impl StagingRing {
 /// Allocate the device memory of slots `[first, first + len)` as one bank on the copy stream's
 /// device. The caller orders the copy stream after the allocation (`after_device_work`).
 pub(super) fn alloc_bank(
-    cs: &CopyStream,
+    dma: &DmaEngine,
     stacks: &(Arc<QTensor>, Arc<QTensor>, Arc<QTensor>),
     first: usize,
     len: usize,
     device: &Device,
 ) -> candle_core::Result<Vec<Arc<SlotBuf>>> {
-    alloc_bank_in(cs, None, stacks, first, len, device)
+    alloc_bank_in(dma, None, stacks, first, len, device)
 }
 
 /// The same bank, carved from the cache's slab when one is given: one range per projection, so the layer's bank is
 /// still contiguous and every projection still one `[slots, n, k]` tensor, but the bytes belong to the slab and
 /// can be lent out later. Falls back to its own allocation when the slab cannot take the range.
 pub(crate) fn alloc_bank_in(
-    _cs: &CopyStream,
+    _dma: &DmaEngine,
     slab: Option<&crate::memory::slab::Slab>,
     stacks: &(Arc<QTensor>, Arc<QTensor>, Arc<QTensor>),
     first: usize,
@@ -337,7 +337,7 @@ pub(crate) fn alloc_bank_in(
                     bank: Arc::clone(&bank),
                     memory: [g, u, d],
                 },
-                fence: ReadFence::new(device)?,
+                fence: Fence::new(device)?,
             }))
         })
         .collect()

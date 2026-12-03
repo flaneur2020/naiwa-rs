@@ -9,7 +9,6 @@ use naiwa_attn::qwen4_exp as kernels;
 use naiwa_attn::PagedAttnMeta;
 
 use crate::memory::attn::KV_PAGE_TOKENS;
-use crate::transport::cuda_ops;
 
 use super::super::cache::KvOffloadInner;
 use super::PostStep;
@@ -47,15 +46,13 @@ impl PrepareWrite {
         let page_bytes = inner.pool.page_bytes;
         let stats = Arc::clone(&inner.pool.stats);
 
-        let compute_stream = cuda_ops::bind_compute_stream(&device)?;
-
         // Wait on any prior async D2D promotion into this layer's gpu_pool before reading/writing it.
         {
             let layer = inner.layers[layer_idx]
                 .as_mut()
                 .ok_or_else(|| Error::Msg(format!("missing offload KV layer {layer_idx}")))?;
             if layer.has_pending_promo {
-                compute_stream.wait(&layer.promo_done).map_err(Error::wrap)?;
+                layer.promo_done.wait_compute(&device)?;
                 layer.has_pending_promo = false;
             }
         }
@@ -135,15 +132,13 @@ impl PrepareWrite {
                                 let src_ptr = layer.gpu_pool_ptr + (s * page_bytes) as u64;
                                 let dst = layer.host_arena.ensure_page_mut(ev_pid);
                                 unsafe {
-                                    cuda_ops::memcpy_d2h_async(
+                                    inner.pool.dma.compute_d2h_sync(
                                         dst.as_mut_ptr(),
                                         src_ptr,
                                         page_bytes,
-                                        &compute_stream,
                                         "cuMemcpyDtoHAsync_v2(evict_unmirrored)",
                                     )?;
                                 }
-                                compute_stream.synchronize().map_err(Error::wrap)?;
                                 layer.table.mark_mirrored(ev_pid);
                                 stats
                                     .d2h_bytes
@@ -176,17 +171,16 @@ impl PrepareWrite {
                 if let Some(src) = layer.host_arena.get_page(page_id) {
                     let dst_ptr = layer.gpu_pool_ptr + (gpu_slot * page_bytes) as u64;
                     unsafe {
-                        cuda_ops::memcpy_h2d_async(
+                        inner.pool.dma.compute_h2d_async(
                             dst_ptr,
                             src.as_ptr(),
                             page_bytes,
-                            &compute_stream,
                             "cuMemcpyHtoDAsync_v2(reopen_page)",
                         )?;
                     }
                 }
             }
-            compute_stream.synchronize().map_err(Error::wrap)?;
+            inner.pool.dma.sync_compute()?;
         }
 
         let (write_slots_4_dev, _write_slots_4_guard) =

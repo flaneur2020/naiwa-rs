@@ -1,10 +1,10 @@
 //! Sparse KV attention VRAM/host memory subsystem (L2 `memory::attn`).
 //!
-//! Mirrors [`crate::memory::moe`], composing Layer 1 (`transport::{CopyStream, PinnedHostBuf,
-//! cuda_ops}`) and general Layer 2 primitives (`HostPageArena`, `PageSlotTable`) into:
+//! Mirrors [`crate::memory::moe`], composing Layer 1 (`transport::{DmaEngine, Fence, HostBuf}`)
+//! and general Layer 2 primitives (`HostPageArena`, `PageSlotTable`) into:
 //! - [`config`]: model-agnostic [`KvGeometry`], [`KvOffloadConfig`], and atomic [`KvOffloadStats`].
 //! - [`layer_pool`]: per-layer GPU resident KV pool (`KvLayerPool`).
-//! - [`staging_pool`]: unified GPU KV staging pool, pinned TX/RX DMA buffers, and shared `CopyStream`.
+//! - [`staging_pool`]: unified GPU KV staging pool, pinned TX/RX DMA buffers, and dedicated `DmaEngine`.
 
 pub mod config;
 #[cfg(feature = "cuda")]

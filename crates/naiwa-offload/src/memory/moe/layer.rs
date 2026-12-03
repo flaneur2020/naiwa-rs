@@ -16,7 +16,7 @@ use candle_core::{Device, Tensor};
 use naiwa_quant::{Activation, MoEExperts};
 
 use crate::stats;
-use crate::transport::{ActivationDoorbell, CopyDone, CopyStream, PassCell, TopkDoorbell};
+use crate::transport::{ActivationDoorbell, DmaEngine, Fence, TopkDoorbell};
 
 use crate::memory::host_weights::PinnedStack;
 use crate::memory::slab::BorrowGate;
@@ -65,12 +65,12 @@ pub(crate) struct LayerCache {
 /// Async DMA and doorbell transport endpoints for one layer.
 pub(crate) struct LayerTransport {
     /// Uploads fills alongside compute; `None` off CUDA.
-    pub(crate) copy_stream: Option<Arc<CopyStream>>,
+    pub(crate) dma: Option<Arc<DmaEngine>>,
     pub(crate) staging: Arc<StagingRings>,
-    /// Staging DMA completion event on the copy stream; `None` disables staging for this layer.
-    pub(crate) staging_done: Option<Arc<CopyDone>>,
+    /// Staging DMA completion fence on the DMA engine; `None` disables staging for this layer.
+    pub(crate) staging_done: Option<Arc<Fence>>,
     /// Preload completion handoff between the lookahead thread and the token thread.
-    pub(crate) preload: Option<PassCell>,
+    pub(crate) preload: Option<Fence>,
     /// Advisory GPU -> host activation doorbell for lookahead prediction.
     pub(crate) lookahead_chan: Option<Arc<ActivationDoorbell>>,
     pub(crate) pcie_frac: f32,
@@ -136,8 +136,8 @@ impl CachedLayer {
     }
 
     #[inline]
-    pub(crate) fn copy_stream(&self) -> Option<&Arc<CopyStream>> {
-        self.transport.copy_stream.as_ref()
+    pub(crate) fn dma(&self) -> Option<&Arc<DmaEngine>> {
+        self.transport.dma.as_ref()
     }
 
     #[inline]
@@ -146,7 +146,7 @@ impl CachedLayer {
     }
 
     #[inline]
-    pub(crate) fn staging_done(&self) -> Option<&Arc<CopyDone>> {
+    pub(crate) fn staging_done(&self) -> Option<&Arc<Fence>> {
         self.transport.staging_done.as_ref()
     }
 
@@ -171,23 +171,23 @@ impl CachedLayer {
         self.transport.staging_done.is_some()
     }
 
-    /// Wait on the calling stream for this layer's staging DMA (GPU-side event wait).
+    /// Wait on the calling stream for this layer's staging DMA (GPU-side fence wait).
     #[inline]
     pub(crate) fn wait_staging(&self) -> candle_core::Result<()> {
         let Some(done) = &self.transport.staging_done else {
             return Ok(());
         };
         stats::record_cache_sync_wait();
-        done.wait_on(&self.weights.slot_device)
+        done.wait_compute(&self.weights.slot_device)
     }
 
     /// Wait on the calling stream for the latest preload claim, if any.
     #[inline]
     pub(crate) fn wait_preload(&self) -> candle_core::Result<()> {
-        let Some(cell) = &self.transport.preload else {
+        let Some(fence) = &self.transport.preload else {
             return Ok(());
         };
-        if cell.wait_latest(&self.weights.slot_device)?.is_some() {
+        if fence.wait_compute_if_armed(&self.weights.slot_device)? {
             stats::record_cache_sync_wait();
         }
         Ok(())
@@ -204,14 +204,14 @@ impl CachedLayer {
 
     /// Create this layer's staging ring at warmup so all ring addresses stay fixed across decode.
     pub(crate) fn warmup_staging_ring(&self) -> candle_core::Result<()> {
-        let Some(cs) = &self.transport.copy_stream else {
+        let Some(dma) = &self.transport.dma else {
             return Ok(());
         };
         let Some((gate, up, down)) = self.weights.cpu.expert_qtensors() else {
             return Ok(());
         };
         self.transport.staging.ring(
-            cs,
+            dma,
             &(Arc::clone(&gate), Arc::clone(&up), Arc::clone(&down)),
             &self.weights.slot_device,
         )?;

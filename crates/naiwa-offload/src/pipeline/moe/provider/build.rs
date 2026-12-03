@@ -13,7 +13,7 @@ use crate::memory::{
     alloc_bank_in, slot_bytes_from_stack, CachedLayer, LayerCache, LayerState, LayerTransport,
     LayerWeights, Slot,
 };
-use crate::transport::{ActivationDoorbell, CopyDone, PassCell};
+use crate::transport::{ActivationDoorbell, DmaEngine, Fence};
 
 use super::super::{CachedExperts, CpuExperts};
 use super::{attach_prefill, GpuCacheMoeProvider};
@@ -88,7 +88,7 @@ impl RoutedExpertsProvider for GpuCacheMoeProvider {
         let mut inner = self.inner.lock().unwrap();
         if inner.bytes_per_layer.is_none() {
             let estimated_layers = 48u64;
-            if let Some(free) = crate::transport::device_mem::free_bytes(&ctx.layer_device) {
+            if let Some(free) = crate::memory::free_bytes(&ctx.layer_device) {
                 info!(
                     "expert cache: layer 0 budget decision, {:.0} MiB device free now, {:.0} MiB requested",
                     free as f64 / (1u64 << 20) as f64,
@@ -145,7 +145,6 @@ impl RoutedExpertsProvider for GpuCacheMoeProvider {
                 &self.prefill,
                 &ctx,
                 &cpu_experts,
-                &self.copy_streams,
                 self.slab(&ctx.layer_device),
                 Some(Arc::clone(&self.layers)),
                 Arc::clone(&self.borrow_gate),
@@ -199,7 +198,6 @@ impl RoutedExpertsProvider for GpuCacheMoeProvider {
                 &ctx,
                 &cpu_experts,
                 pin_failed == 0,
-                &self.copy_streams,
                 slab.clone(),
                 Some(Arc::clone(&self.layers)),
                 Arc::clone(&self.borrow_gate),
@@ -218,7 +216,7 @@ impl RoutedExpertsProvider for GpuCacheMoeProvider {
             None => None,
         };
         let lookahead_chan = if slot_device.is_cuda() && router.is_some() {
-            match ActivationDoorbell::for_lookahead(&slot_device, 5, hidden) {
+            match ActivationDoorbell::acquire(&slot_device, 16 * hidden) {
                 Ok(Some(c)) => Some(c),
                 Ok(None) => {
                     debug!("expert cache: no mapped memory for the lookahead doorbell");
@@ -233,28 +231,28 @@ impl RoutedExpertsProvider for GpuCacheMoeProvider {
             None
         };
 
-        let mut copy_stream = self.copy_streams.get(&slot_device);
+        let mut dma = DmaEngine::for_device(&slot_device);
         let slots: Vec<Slot> = (0..num_slots).map(|_| Slot::empty()).collect();
-        if let (Some(cs), Some(stacks)) = (&copy_stream, cpu_experts.expert_qtensors()) {
+        if let (Some(dma), Some(stacks)) = (&dma, cpu_experts.expert_qtensors()) {
             for (i, buf) in
-                alloc_bank_in(cs, slab.as_deref(), &stacks, 0, num_slots, &slot_device)?
+                alloc_bank_in(dma, slab.as_deref(), &stacks, 0, num_slots, &slot_device)?
                     .into_iter()
                     .enumerate()
             {
                 *slots[i].storage.lock() = Some(buf);
             }
-            cs.after_device_work()?;
+            dma.handoff_from_compute()?;
         }
         if slots.iter().all(|s| s.storage.lock().is_none()) {
-            copy_stream = None;
+            dma = None;
         }
 
-        let staging_done = match (&copy_stream, self.pcie_frac > 0.0) {
-            (Some(cs), true) => Some(Arc::new(CopyDone::new(cs)?)),
+        let staging_done = match (&dma, self.pcie_frac > 0.0) {
+            (Some(_), true) => Some(Arc::new(Fence::new(&slot_device)?)),
             _ => None,
         };
-        let preload = match &copy_stream {
-            Some(cs) => Some(PassCell::new(Arc::new(CopyDone::new(cs)?))),
+        let preload = match &dma {
+            Some(_) => Some(Fence::new(&slot_device)?),
             None => None,
         };
 
@@ -283,7 +281,7 @@ impl RoutedExpertsProvider for GpuCacheMoeProvider {
                 filling: AtomicBool::new(false),
             },
             transport: LayerTransport {
-                copy_stream,
+                dma,
                 staging: Arc::clone(&self.staging),
                 staging_done,
                 preload,

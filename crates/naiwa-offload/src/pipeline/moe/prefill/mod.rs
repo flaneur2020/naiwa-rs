@@ -21,7 +21,7 @@ use naiwa_quant::{Activation, ExpertLoadRequest, MoEExperts};
 use parking_lot::RwLock;
 use tracing::{info, warn};
 
-use crate::transport::copy_stream::{CopyDone, CopyStream, CopyStreams, ReadFence};
+use crate::transport::{DmaEngine, Fence};
 
 use self::buffers::{is_out_of_memory, HostStacks, LayerBuf};
 use self::diagnostics::Peak;
@@ -35,7 +35,7 @@ pub use self::planner::{
 
 pub struct PrefillStream {
     pub(super) device: Device,
-    pub(super) copy: Arc<CopyStream>,
+    pub(super) copy: Arc<DmaEngine>,
     pub(super) num_experts: usize,
     pub(super) top_k: usize,
     /// `--prefill-split g`: the layer's experts are consumed in `g` sub-ranges (M34 S2). 1 is the whole layer.
@@ -65,7 +65,7 @@ impl PrefillStream {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         device: &Device,
-        copy: Option<Arc<CopyStream>>,
+        copy: Option<Arc<DmaEngine>>,
         num_experts: usize,
         top_k: usize,
         act: Activation,
@@ -87,8 +87,8 @@ impl PrefillStream {
                 copies: 0,
                 memory: None,
                 experts: None,
-                released: ReadFence::new(device)?,
-                ready: CopyDone::new(&copy)?,
+                released: Fence::new(device)?,
+                ready: Fence::timed(&copy)?,
             }))
         };
         let depth = depth.clamp(1, MAX_DEPTH);
@@ -237,7 +237,7 @@ impl PrefillStream {
         let buf = self.bufs[layer % stride].lock().unwrap();
         let experts = buf.experts.as_ref().expect("loaded");
         let t_wait = Instant::now();
-        buf.ready.wait_on(&self.device)?;
+        buf.ready.wait_compute(&self.device)?;
         let waited = t_wait.elapsed();
         if let Some(us) = buf.ready.micros() {
             crate::dbg_note(
@@ -257,9 +257,9 @@ impl PrefillStream {
         self.log_copy_and_layer_timing(layer, rows, stride, gap, prefetch, waited, t_compute, &buf);
 
         // Fence even on error: kernels reading the buffer may already be queued.
-        buf.released.record_reads(&self.device)?;
+        buf.released.record_compute(&self.device)?;
         if self.borrows() {
-            self.copy.after_device_work()?;
+            self.copy.handoff_from_compute()?;
             self.copy.synchronize()?;
         }
         out.map(Some)
@@ -328,7 +328,6 @@ impl PrefillStreams {
         ctx: &ExpertLoadRequest<'_>,
         experts: &MoEExperts,
         pinned: bool,
-        copy_streams: &CopyStreams,
         slab: Option<Arc<crate::memory::slab::Slab>>,
         cache: Option<Arc<crate::memory::Layers>>,
         borrow_gate: Arc<crate::memory::slab::BorrowGate>,
@@ -343,7 +342,7 @@ impl PrefillStreams {
             None => {
                 let Some(ps) = PrefillStream::new(
                     device,
-                    copy_streams.get(device),
+                    DmaEngine::for_device(device),
                     ctx.config.num_experts,
                     ctx.config.num_experts_per_tok,
                     ctx.act,

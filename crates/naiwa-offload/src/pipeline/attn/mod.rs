@@ -2,7 +2,7 @@
 //! parallel GPU-resident compute and staged PCIe streaming over a dedicated non-blocking copy stream.
 //!
 //! Follows the same stage-oriented pipeline layout as [`super::moe`], composing Layer 1
-//! (`transport::{CopyStream, MappedHostBuf, cuda_ops}`) and Layer 2 (`memory::attn::{KvLayerPool,
+//! (`transport::{DmaEngine, Fence, HostBuf}`) and Layer 2 (`memory::attn::{KvLayerPool,
 //! KvStagingPool}`):
 //! - [`channel`]: KV-specific mapped doorbell and zero-sync command ring (`KvChannel`).
 //! - [`stages`]: step stages (`prepare`, `stage_miss`, `post_step`).

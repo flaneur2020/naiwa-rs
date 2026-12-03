@@ -50,7 +50,7 @@ pub(crate) enum PendingTensor {
     Doorbell {
         dev: candle_core::cuda_backend::CudaDevice,
         shape: (usize, usize),
-        bell: Arc<crate::transport::doorbell::ResultDoorbell>,
+        bell: Arc<crate::transport::ResultDoorbell>,
         seq: u32,
     },
 }
@@ -268,7 +268,7 @@ mod bridge {
     use candle_core::cuda_backend::CudaDevice;
     use candle_core::{Device, Error, Result};
 
-    use crate::transport::doorbell::ResultDoorbell;
+    use crate::transport::ResultDoorbell;
 
     #[derive(Default)]
     pub(super) struct ResultState {

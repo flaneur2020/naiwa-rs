@@ -1,27 +1,26 @@
-//! Layer 1 (`transport`): hardware asynchronous I/O primitives (CUDA stream/DMA ops, copy
-//! streams, device VRAM pool queries, pinned & device-mapped host buffers, and mapped doorbells).
+//! Layer 1 (`transport`): deep, minimal hardware async I/O facade.
 //!
-//! Strictly depends only on cross-cutting `config` / `stats`; contains no tensor-format, CPU
-//! scheduling, MoE cache, KV, or pipeline logic.
+//! All submodules are private; callers interact exclusively through 4 concepts:
+//! - [`DmaEngine`] (+ [`DeviceSpan`]): asynchronous DMA & compute-stream handoff.
+//! - [`Fence`]: unified GPU↔GPU and GPU→Host stream synchronization barrier.
+//! - [`HostBuf`]: page-locked / device-mapped host buffer with volatile polling.
+//! - Doorbells ([`TopkDoorbell`], [`ActivationDoorbell`], [`ResultDoorbell`]): zero-sync GPU↔CPU rings.
 
-pub(crate) mod copy_stream;
 #[cfg(feature = "cuda")]
-pub(crate) mod cuda_ops;
-pub(crate) mod device_mem;
+mod cuda_ops;
+mod dma_engine;
 #[cfg(feature = "cuda")]
-pub(crate) mod doorbell;
+mod doorbell;
+mod fence;
 #[cfg(feature = "cuda")]
-pub(crate) mod mapped;
-#[cfg(feature = "cuda")]
-pub(crate) mod pinned;
+mod host_buf;
 
-pub(crate) use copy_stream::{CopyDone, CopyStream, CopyStreams, DeviceSpan, PassCell};
+pub(crate) use dma_engine::{DeviceSpan, DmaEngine};
 #[cfg(feature = "cuda")]
-pub use device_mem::free_bytes;
+pub(crate) use doorbell::{ActivationDoorbell, ResultDoorbell, TopkDoorbell};
+pub(crate) use fence::Fence;
 #[cfg(feature = "cuda")]
-pub(crate) use doorbell::{ActivationDoorbell, TopkDoorbell};
-#[cfg(feature = "cuda")]
-pub(crate) use pinned::PinnedHostBuf;
+pub(crate) use host_buf::HostBuf;
 
 /// Backwards-compatible re-export of [`crate::task::spin_pool`].
 pub use crate::task::spin_pool;

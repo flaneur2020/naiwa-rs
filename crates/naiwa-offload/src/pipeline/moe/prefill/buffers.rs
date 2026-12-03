@@ -10,8 +10,8 @@ use candle_core::Device;
 use naiwa_quant::MoEExperts;
 use tracing::{debug, info, warn};
 
-use crate::memory::SlotMemory;
-use crate::transport::copy_stream::{trim_device_pool, CopyDone, ReadFence};
+use crate::memory::{trim_device_pool, SlotMemory};
+use crate::transport::Fence;
 
 use super::planner::{
     activation_bytes, chunk_scratch, kv_reserve, log_plan, plan_with_lend_depth, plan_with_reserve,
@@ -33,9 +33,9 @@ pub(super) struct LayerBuf {
     pub(super) memory: Option<[SlotMemory; 3]>,
     pub(super) experts: Option<MoEExperts>,
     /// Recorded on candle's stream after the kernels that read this buffer.
-    pub(super) released: ReadFence,
+    pub(super) released: Fence,
     /// Recorded on the copy stream after the upload into this buffer.
-    pub(super) ready: CopyDone,
+    pub(super) ready: Fence,
 }
 
 impl PrefillStream {
@@ -82,7 +82,7 @@ impl PrefillStream {
 
     /// Measure now with an explicit KV reserve (`0` once `HybridCache` is already allocated).
     pub(super) fn decide_with_reserve(&self, reserve: usize) -> Option<(Plan, usize)> {
-        let free = crate::transport::copy_stream::free_bytes(&self.device).unwrap_or(0);
+        let free = crate::memory::free_bytes(&self.device).unwrap_or(0);
         let (stride, chunk) = plan_with_lend_depth(
             free,
             self.layer_bytes(),
@@ -215,7 +215,7 @@ impl PrefillStream {
             }
             None => {
                 let mib = |b: usize| (b as f64) / (1u64 << 20) as f64;
-                let free = crate::transport::copy_stream::free_bytes(&self.device).unwrap_or(0);
+                let free = crate::memory::free_bytes(&self.device).unwrap_or(0);
                 let floor = if self.borrows() {
                     chunk_scratch(PLAN_GRID) + super::planner::CHUNK_HEAD
                 } else {
@@ -341,7 +341,7 @@ impl PrefillStream {
                     "prefill_load",
                     &format!("layer {layer}: waiting for the old upload"),
                 );
-                buf.ready.wait_on(&self.device)?;
+                buf.ready.wait_compute(&self.device)?;
                 crate::dbg_note(
                     "prefill_load",
                     &format!("layer {layer}: old upload settled"),
@@ -367,7 +367,7 @@ impl PrefillStream {
                     SlotMemory::alloc_like(&self.device, &stacks[2])?,
                 ]
             };
-            self.copy.after_device_work()?;
+            self.copy.handoff_from_compute()?;
             let bytes: usize = stacks.iter().map(|s| s.storage_size_in_bytes()).sum();
             debug!(
                 "prefill stream: {} MiB buffer for layer {layer}'s experts",

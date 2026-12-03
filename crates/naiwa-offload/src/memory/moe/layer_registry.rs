@@ -91,7 +91,7 @@ impl Layers {
         }
         // Phase 2: wait for readers/fills with no lock held.
         for (_, _, buf) in &held {
-            crate::transport::copy_stream::wait_for_readers(buf);
+            super::wait_for_readers(buf);
         }
         let emptied = held.len();
         if skipped > 0 {
@@ -163,12 +163,12 @@ impl Layers {
         }
         if total > 0 {
             if asked > 0 {
-                if let Some(cs) = self
+                if let Some(dma) = self
                     .all()
                     .iter()
-                    .find_map(|layer| layer.copy_stream().map(Arc::clone))
+                    .find_map(|layer| layer.dma().map(Arc::clone))
                 {
-                    if let Err(e) = cs.synchronize() {
+                    if let Err(e) = dma.synchronize() {
                         warn!("expert cache: waiting for the refill's copies failed: {e}");
                     }
                 }

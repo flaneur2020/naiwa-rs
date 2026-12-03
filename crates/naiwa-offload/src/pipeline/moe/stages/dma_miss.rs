@@ -3,11 +3,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::transport::copy_stream::{self, CopyStream};
 use crate::memory::{
-    expert_range, staging_key, streamed_misses, CachedLayer, SlotBuf, SlotData, STAGING_RING_FIRST,
+    expert_range, staging_key, streamed_misses, wait_for_readers, CachedLayer, SlotBuf, SlotData,
+    STAGING_RING_FIRST,
 };
 use crate::stats;
+use crate::transport::DmaEngine;
 
 use super::Hit;
 
@@ -17,13 +18,13 @@ fn stream_pcie(
     hits: &mut [Vec<Hit>],
     before_dma: &mut dyn FnMut(&[Vec<(u32, f32)>], &[u32]) -> candle_core::Result<()>,
 ) -> candle_core::Result<Vec<(u32, Arc<SlotBuf>)>> {
-    let (Some(cs), Some(done)) = (layer.copy_stream(), layer.staging_done()) else {
+    let (Some(dma), Some(done)) = (layer.dma(), layer.staging_done()) else {
         return Ok(Vec::new());
     };
-    // Every path records the layer's completion event: even when nothing was staged, so the
+    // Every path records the layer's completion fence: even when nothing was staged, so the
     // consumer's wait is satisfied either way (a wait on an unrecorded event would hang).
-    let staged = stage_misses(layer, cs, misses, hits, before_dma);
-    done.record(cs)?;
+    let staged = stage_misses(layer, dma, misses, hits, before_dma);
+    done.record_copy(dma)?;
     staged
 }
 
@@ -34,7 +35,7 @@ fn stream_pcie(
 /// staging-ring `Arc<SlotBuf>` is released before the step finishes, even on error.
 fn stage_misses(
     layer: &Arc<CachedLayer>,
-    cs: &Arc<CopyStream>,
+    dma: &Arc<DmaEngine>,
     misses: &mut [Vec<(u32, f32)>],
     hits: &mut [Vec<Hit>],
     before_dma: &mut dyn FnMut(&[Vec<(u32, f32)>], &[u32]) -> candle_core::Result<()>,
@@ -46,7 +47,7 @@ fn stage_misses(
     let key = staging_key(&stacks);
     // Lazily create the ring at the first decode step that has misses to stream (model
     // load is over by then, so the allocation is not fighting load-time fragmentation).
-    let Some(ring) = layer.staging().ring(cs, &stacks, layer.slot_device())? else {
+    let Some(ring) = layer.staging().ring(dma, &stacks, layer.slot_device())? else {
         return Ok(Vec::new());
     };
     let ring_len = crate::memory::staging_ring_slots();
@@ -87,7 +88,7 @@ fn stage_misses(
     // If another quant shape previously used the unified staging pool, wait for its readers
     // BEFORE locking `ring` (zero nested ring locks, zero extra Arc strong_count).
     if !chosen.is_empty() {
-        layer.staging().wait_cross_shape(key, cs)?;
+        layer.staging().wait_cross_shape(key, dma)?;
     }
     // Everything below runs under the ring mutex: the whole pipeline is on the token
     // thread, so this lock only excludes the (one-time) creation race in `staging_ring`.
@@ -113,7 +114,7 @@ fn stage_misses(
             // slot last step of the ring (they record their fence before dropping it),
             // then let the copy stream wait on that fence before overwriting. This step
             // is itself the next reader through the `Arc` injected into `slot_of`.
-            copy_stream::wait_for_readers(staging);
+            wait_for_readers(staging);
             let buf = staging;
             let SlotData::Banked { memory, .. } = &buf.data else {
                 unreachable!("staging ring slots are banked");
@@ -123,7 +124,7 @@ fn stage_misses(
             // SAFETY: the stacks are page-locked, and `layer.cpu()` keeps them alive and
             // unmodified for the model's lifetime, well past `done`.
             unsafe {
-                cs.queue_async(
+                dma.queue_async(
                     &buf.fence,
                     &[
                         (memory[0].span(), &g[er]),

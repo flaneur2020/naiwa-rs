@@ -8,7 +8,7 @@ use candle_core::{DType, Tensor};
 use tracing::debug;
 
 use crate::stats;
-use crate::transport::copy_stream::{self, CopyStream, ReadFence};
+use crate::transport::{DmaEngine, Fence};
 
 use super::cache_policy::{fill_candidate, lru_victim, top_k_ids, union_by_votes};
 use super::{
@@ -88,13 +88,13 @@ impl CachedLayer {
             self.cache.state.lock().unwrap().slots[slot].expert = None;
             return Ok(None);
         }
-        let loaded = match &self.transport.copy_stream {
-            Some(cs) => self.upload_in_place(cs, expert_id, slot, sync),
+        let loaded = match &self.transport.dma {
+            Some(dma) => self.upload_in_place(dma, expert_id, slot, sync),
             None => self.expert_weights(expert_id).map(|w| {
                 w.map(|proj| {
                     Arc::new(SlotBuf {
                         data: SlotData::Owned(proj),
-                        fence: ReadFence::none(),
+                        fence: Fence::noop(),
                     })
                 })
             }),
@@ -135,10 +135,10 @@ impl CachedLayer {
         }
     }
 
-    /// Overwrite `slot`'s device memory with `expert_id` on the copy stream.
+    /// Overwrite `slot`'s device memory with `expert_id` on the DMA stream.
     fn upload_in_place(
         &self,
-        cs: &CopyStream,
+        dma: &DmaEngine,
         expert_id: usize,
         slot: usize,
         sync: bool,
@@ -157,7 +157,7 @@ impl CachedLayer {
         let SlotData::Banked { memory, .. } = &buf.data else {
             return Ok(None);
         };
-        copy_stream::wait_for_readers(buf);
+        super::wait_for_readers(buf);
         let (g, u, d) = (gate.data()?, up.data()?, down.data()?);
         let parts = [
             (memory[0].span(), &g[expert_range(&gate, expert_id)?]),
@@ -168,10 +168,10 @@ impl CachedLayer {
             return Ok(None);
         }
         if sync {
-            cs.upload(&buf.fence, &parts)?;
+            dma.upload(&buf.fence, &parts)?;
         } else {
             // SAFETY: sources are page-locked stacks outliving the copies; caller records batch completion.
-            unsafe { cs.queue_async(&buf.fence, &parts)? };
+            unsafe { dma.queue_async(&buf.fence, &parts)? };
         }
         if crate::stats::schedule::enabled() {
             let bytes = parts.iter().map(|(_, src)| src.len() as u64).sum();
@@ -208,7 +208,7 @@ impl CachedLayer {
     pub(crate) fn prefetch_predicted(&self, x: &Tensor) -> candle_core::Result<()> {
         let rows = x.dims().first().copied().unwrap_or(0);
         let predicted = self.predict(x)?;
-        let Some(cs) = &self.transport.copy_stream else {
+        let Some(dma) = &self.transport.dma else {
             return Ok(());
         };
         let max_swaps = self.transport.lookahead_swaps * rows;
@@ -226,8 +226,8 @@ impl CachedLayer {
                 stats::record_cache_swap();
             }
         }
-        if let Some(cell) = &self.transport.preload {
-            cell.claim(cs)?;
+        if let Some(fence) = &self.transport.preload {
+            fence.record_copy(dma)?;
         }
         Ok(())
     }

@@ -321,7 +321,7 @@ fn ensure_local_file(path: &Path, what: &str) -> Result<()> {
 pub fn query_free_vram_bytes(device: &Device) -> Option<usize> {
     #[cfg(feature = "cuda")]
     if device.is_cuda() {
-        return naiwa_offload::transport::free_bytes(device).map(|b| b as usize);
+        return naiwa_offload::memory::free_bytes(device).map(|b| b as usize);
     }
     let _ = device;
     None

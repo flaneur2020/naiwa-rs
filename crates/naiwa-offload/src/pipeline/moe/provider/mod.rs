@@ -17,7 +17,6 @@ use crate::memory::profile::Profile;
 use crate::memory::slab::{BorrowGate, Slab};
 use crate::memory::{Layers, StagingRings};
 use crate::stats;
-use crate::transport::CopyStreams;
 use naiwa_quant::{ExpertLoadRequest, MoEExperts};
 
 use super::prefill::{PrefillStream, PrefillStreams};
@@ -29,7 +28,6 @@ pub(super) fn attach_prefill(
     prefill: &Option<PrefillStreams>,
     ctx: &ExpertLoadRequest<'_>,
     experts: &MoEExperts,
-    copy_streams: &CopyStreams,
     slab: Option<Arc<Slab>>,
     cache: Option<Arc<Layers>>,
     borrow_gate: Arc<BorrowGate>,
@@ -42,7 +40,6 @@ pub(super) fn attach_prefill(
         ctx,
         experts,
         failed == 0,
-        copy_streams,
         slab,
         cache,
         borrow_gate,
@@ -67,7 +64,6 @@ pub struct GpuCacheMoeProvider {
     pub(super) inner: Mutex<ProviderInner>,
     pub(super) layers: Arc<Layers>,
     pub(super) staging: Arc<StagingRings>,
-    pub(super) copy_streams: CopyStreams,
     /// `--prefill-stream`: run long prefill chunks' experts on the GPU.
     pub(super) prefill: Option<PrefillStreams>,
     /// `--pcie-frac`: share of decode misses to DMA into staging slots and run on the GPU.
@@ -152,7 +148,6 @@ impl GpuCacheMoeProvider {
             }),
             layers: Arc::default(),
             staging: Arc::default(),
-            copy_streams: CopyStreams::default(),
             prefill,
             pcie_frac,
             lookahead_swaps,

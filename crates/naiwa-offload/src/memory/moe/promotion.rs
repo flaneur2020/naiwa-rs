@@ -6,7 +6,6 @@
 use std::sync::Arc;
 
 use crate::stats;
-use crate::transport::cuda_ops;
 
 use super::{CachedLayer, SlotBuf, SlotData};
 
@@ -28,7 +27,6 @@ impl CachedLayer {
     /// returns (making cross-step refcount retention impossible by construction).
     pub(crate) fn promote_staged(
         &self,
-        candle_stream: &Arc<candle_core::cuda_backend::cudarc::driver::CudaStream>,
         mut staged: Vec<(u32, Arc<SlotBuf>)>,
     ) -> candle_core::Result<usize> {
         let cap = Self::promote_cap();
@@ -46,6 +44,9 @@ impl CachedLayer {
         if cap == 0 || staged.is_empty() {
             return Ok(0);
         }
+        let Some(dma) = &self.transport.dma else {
+            return Ok(0);
+        };
         // Never block the token thread here: the lookahead holds `access` while waiting for our readers.
         let Some(_access) = self.cache.borrow_gate.try_lock_access() else {
             return Ok(0);
@@ -122,18 +123,17 @@ impl CachedLayer {
                                     d.len()
                                 );
                             }
-                            // SAFETY: both are live device allocations; copy is stream-ordered on candle's stream.
+                            // SAFETY: both are live device allocations; copy is stream-ordered on compute stream.
                             unsafe {
-                                cuda_ops::memcpy_d2d_async(
+                                dma.compute_d2d_async(
                                     d.ptr(),
                                     s2.ptr(),
                                     d.len(),
-                                    candle_stream,
                                     "moe_promote_d2d",
                                 )?;
                             }
                         }
-                        dst.fence.record_reads(&self.weights.slot_device)?;
+                        dst.fence.record_compute(&self.weights.slot_device)?;
                         Ok(Arc::clone(dst))
                     }
                     _ => Ok(Arc::clone(src_buf)),

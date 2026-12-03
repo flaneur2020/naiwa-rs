@@ -34,7 +34,7 @@ fn run_and_fence_gpu(
     let out = Gpu::submit(layer, &hits, x2d, act);
     let mut fenced = Ok(());
     for (buf, _, _) in hits.iter().flatten() {
-        if let Err(e) = buf.fence.record_reads(layer.slot_device()) {
+        if let Err(e) = buf.fence.record_compute(layer.slot_device()) {
             fenced = fenced.and(Err(e));
         }
     }
@@ -131,11 +131,8 @@ pub(crate) fn forward(
         // kernels). Consuming `staged_candidates` drops all ring `Arc<SlotBuf>`s before returning.
         #[cfg(feature = "cuda")]
         if !staged_candidates.is_empty() {
-            if let candle_core::Device::Cuda(dev) = layer.slot_device() {
-                let stream = dev.cuda_stream();
-                if let Err(e) = layer.promote_staged(&stream, staged_candidates) {
-                    tracing::warn!("promote_on_stage: {e}");
-                }
+            if let Err(e) = layer.promote_staged(staged_candidates) {
+                tracing::warn!("promote_on_stage: {e}");
             }
         }
         #[cfg(not(feature = "cuda"))]
@@ -224,7 +221,7 @@ mod tests {
                 filling: AtomicBool::new(false),
             },
             transport: LayerTransport {
-                copy_stream: None,
+                dma: None,
                 staging: Arc::default(),
                 staging_done: None,
                 preload: None,

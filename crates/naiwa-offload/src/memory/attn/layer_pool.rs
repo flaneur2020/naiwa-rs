@@ -1,12 +1,12 @@
 //! Per-layer GPU resident KV pool binding Layer 2 [`PageSlotTable`] and [`HostPageArena`]
 //! to device tensors (`gpu_pool`, `gpu_slot_of`) and async promotion synchronization.
 
-use candle_core::cuda::cudarc::driver::{sys, CudaEvent};
+use candle_core::cuda::cudarc::driver::sys;
 use candle_core::{DType, Device, Result, Tensor};
 use naiwa_attn::qwen4_exp as kernels;
 
 use crate::memory::{HostPageArena, PageSlotTable};
-use crate::transport::cuda_ops;
+use crate::transport::Fence;
 
 use super::config::{KvGeometry, KV_PAGE_TOKENS};
 
@@ -21,8 +21,8 @@ pub(crate) struct KvLayerPool {
     pub(crate) gpu_slot_of: Tensor,
     /// Host page-slot directory, CLOCK eviction state, pin epochs, and dirty patch queue.
     pub(crate) table: PageSlotTable,
-    /// Signaled on `copy_stream` when async D2D promotions into `gpu_pool` finish.
-    pub(crate) promo_done: CudaEvent,
+    /// Signaled on `dma` when async D2D promotions into `gpu_pool` finish.
+    pub(crate) promo_done: Fence,
     pub(crate) has_pending_promo: bool,
     /// Pageable host RAM KV arena for this layer.
     pub(crate) host_arena: HostPageArena,
@@ -36,8 +36,7 @@ impl KvLayerPool {
         dtype: DType,
         device: &Device,
     ) -> Result<Self> {
-        let cstream = device.as_cuda_device()?.cuda_stream();
-        let promo_done = cuda_ops::new_event(&cstream)?;
+        let promo_done = Fence::new(device)?;
         let gpu_pool = Tensor::zeros(
             (
                 gpu_slots,

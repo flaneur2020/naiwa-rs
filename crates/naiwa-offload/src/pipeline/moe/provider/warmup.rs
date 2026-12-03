@@ -16,13 +16,13 @@ impl GpuCacheMoeProvider {
         let layers = self.layers.all();
         #[cfg(feature = "cuda")]
         if let Some(first) = layers.first() {
-            let before = crate::transport::device_mem::free_bytes(first.slot_device()).unwrap_or(0);
+            let before = crate::memory::free_bytes(first.slot_device()).unwrap_or(0);
             info!(
                 "expert cache: warmup sees {:.0} MiB free before the pool trim",
                 before as f64 / (1u64 << 20) as f64
             );
-            crate::transport::device_mem::trim_device_pool(first.slot_device())?;
-            let after = crate::transport::device_mem::free_bytes(first.slot_device()).unwrap_or(0);
+            crate::memory::trim_device_pool(first.slot_device())?;
+            let after = crate::memory::free_bytes(first.slot_device()).unwrap_or(0);
             info!(
                 "warmup: device pool trimmed, {:.0} -> {:.0} MiB free (+{:.0})",
                 (before as f64) / (1u64 << 20) as f64,
@@ -82,7 +82,7 @@ impl GpuCacheMoeProvider {
         }
         #[cfg(feature = "cuda")]
         if let Some(first) = layers.first() {
-            if let Some(free) = crate::transport::device_mem::free_bytes(first.slot_device()) {
+            if let Some(free) = crate::memory::free_bytes(first.slot_device()) {
                 info!(
                     "expert cache: {:.0} MiB free with the rings and mapped buffers built",
                     free as f64 / (1u64 << 20) as f64

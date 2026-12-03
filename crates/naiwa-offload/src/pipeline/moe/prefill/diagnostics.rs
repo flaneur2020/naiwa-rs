@@ -30,7 +30,7 @@ impl PrefillStream {
         if !crate::config::diag().prefill_peak {
             return;
         }
-        let Some(free) = crate::transport::copy_stream::free_bytes(&self.device) else {
+        let Some(free) = crate::memory::free_bytes(&self.device) else {
             return;
         };
         let total = self.layers.read().len();

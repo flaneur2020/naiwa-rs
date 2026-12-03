@@ -1,13 +1,13 @@
-//! Unified GPU KV staging pool, pinned TX/RX DMA buffers, shared L1 [`CopyStream`], and
-//! cross-stream synchronization events.
+//! Unified GPU KV staging pool, pinned TX/RX DMA buffers, dedicated L1 [`DmaEngine`], and
+//! D2H completion [`Fence`].
 
 use std::sync::Arc;
 
-use candle_core::cuda::cudarc::driver::{sys, CudaEvent};
+use candle_core::cuda::cudarc::driver::sys;
 use candle_core::{DType, Device, Error, Result, Tensor};
 use naiwa_attn::qwen4_exp as kernels;
 
-use crate::transport::{cuda_ops, CopyStream, PinnedHostBuf};
+use crate::transport::{DmaEngine, Fence, HostBuf};
 
 use super::config::{KvGeometry, KvOffloadConfig, KvOffloadStats, KV_PAGE_TOKENS};
 
@@ -28,17 +28,13 @@ pub(crate) struct KvStagingPool {
     pub(crate) kv_stage: Tensor,
     pub(crate) kv_stage_ptr: sys::CUdeviceptr,
     /// Page-locked H2D staging buffer (`max_stage_pages * page_bytes`).
-    pub(crate) pinned_tx: PinnedHostBuf,
+    pub(crate) pinned_tx: HostBuf,
     /// Page-locked D2H write-through receive buffer (`D2H_RX_PAGES * page_bytes`).
-    pub(crate) pinned_rx: PinnedHostBuf,
-    /// Dedicated non-blocking L1 copy stream overlapping PCIe DMA with compute.
-    pub(crate) copy_stream: CopyStream,
-    /// Signaled on `copy_stream` when H2D miss staging into `kv_stage` finishes.
-    pub(crate) kv_stage_done: CudaEvent,
-    /// Signaled on `compute_stream` when `kv_stage` reads and `gpu_pool` reads/writes finish.
-    pub(crate) compute_layer_done: CudaEvent,
-    /// Signaled on `copy_stream` when pending D2H mirrors into `pinned_rx` finish.
-    pub(crate) d2h_done: CudaEvent,
+    pub(crate) pinned_rx: HostBuf,
+    /// Dedicated non-blocking L1 DMA engine overlapping KV PCIe/D2D transfers with compute.
+    pub(crate) dma: DmaEngine,
+    /// Recorded on `dma` when pending D2H mirrors into `pinned_rx` finish.
+    pub(crate) d2h_done: Fence,
     /// In-flight D2H page copies waiting to be drained from `pinned_rx` into `HostPageArena`.
     pub(crate) pending_d2h: Vec<PendingD2h>,
     /// Reusable scratch for reading unique miss page IDs from the doorbell.
@@ -53,12 +49,9 @@ impl KvStagingPool {
         dtype: DType,
         device: &Device,
     ) -> Result<Self> {
-        let cstream = cuda_ops::bind_compute_stream(device)?;
-        let copy_stream = CopyStream::new(device)?
+        let dma = DmaEngine::new(device)?
             .ok_or_else(|| Error::Msg("kv-offload requires a CUDA device".into()))?;
-        let kv_stage_done = cuda_ops::new_event(&cstream)?;
-        let compute_layer_done = cuda_ops::new_event(&cstream)?;
-        let d2h_done = cuda_ops::new_event(&cstream)?;
+        let d2h_done = Fence::new(device)?;
 
         let max_stage_pages = offload_cfg.max_stage_pages.max(512);
         let page_bytes = geom.page_bytes(dtype);
@@ -74,8 +67,8 @@ impl KvStagingPool {
             device,
         )?;
         let kv_stage_ptr = kernels::dev_ptr(&kv_stage)? as sys::CUdeviceptr;
-        let pinned_tx = PinnedHostBuf::alloc(max_stage_pages * page_bytes)?;
-        let pinned_rx = PinnedHostBuf::alloc(D2H_RX_PAGES * page_bytes)?;
+        let pinned_tx = HostBuf::alloc_pinned(max_stage_pages * page_bytes)?;
+        let pinned_rx = HostBuf::alloc_pinned(D2H_RX_PAGES * page_bytes)?;
 
         Ok(Self {
             device: device.clone(),
@@ -85,9 +78,7 @@ impl KvStagingPool {
             kv_stage_ptr,
             pinned_tx,
             pinned_rx,
-            copy_stream,
-            kv_stage_done,
-            compute_layer_done,
+            dma,
             d2h_done,
             pending_d2h: Vec::new(),
             miss_ids_scratch: Vec::with_capacity(max_stage_pages),
