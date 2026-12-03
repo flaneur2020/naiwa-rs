@@ -200,7 +200,7 @@ impl PrefillStream {
             return Ok(None);
         }
         if layer == 0 && !self.borrows() {
-            crate::pipeline::moe::quiesce(true);
+            crate::task::quiesce_idle(true);
         }
         self.begin_chunk(layer)?;
 

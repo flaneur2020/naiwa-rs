@@ -7,10 +7,10 @@ use candle_core::{DType, Device, Result, Tensor};
 
 use crate::memory::expert::fused_decode;
 use crate::memory::CachedLayer;
-use crate::transport::executor;
+use crate::task::{self, PendingTensor};
 
 pub(crate) struct CpuPending {
-    inner: executor::Pending,
+    inner: PendingTensor,
     timeline: Option<(std::time::Instant, usize, u64)>,
 }
 
@@ -97,10 +97,8 @@ impl CpuMiss {
                 .flatten_all()?
                 .to_vec1::<f32>()
         };
-        let device = layer.slot_device().clone();
-        let hidden = layer.hidden();
         let tag = crate::stats::schedule::enabled().then_some((schedule_layer, schedule_tick));
-        let pending = executor::cpu().submit_result_tagged(&device, rows, hidden, tag, job)?;
+        let pending = task::submit_result(layer.slot_device(), (rows, layer.hidden()), tag, job)?;
         Ok(Some(CpuPending { inner: pending, timeline }))
     }
 }

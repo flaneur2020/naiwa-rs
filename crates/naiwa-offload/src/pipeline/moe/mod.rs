@@ -26,7 +26,6 @@ use crate::transport::CopyStream;
 const FUSED_MAX_TOKENS: usize = 16;
 
 pub use provider::GpuCacheMoeProvider;
-pub(crate) use stages::quiesce;
 
 #[inline]
 fn prefill_threshold() -> usize {
@@ -44,7 +43,7 @@ pub(crate) fn enter_prefill_loan(
     stride: usize,
     loaned: usize,
 ) -> candle_core::Result<usize> {
-    quiesce(true);
+    crate::task::quiesce_idle(true);
     {
         let _guard = borrow_gate.lock_access();
         borrow_gate.set_borrowed(true);
@@ -82,7 +81,7 @@ pub(crate) fn enter_prefill_loan(
 pub(crate) fn enter_decode(layers: &Layers, borrow_gate: &BorrowGate, is_layer_0: bool) {
     borrow_gate.set_borrowed(false);
     if is_layer_0 {
-        quiesce(false);
+        crate::task::quiesce_idle(false);
         if layers.refill_lent() > 0 {
             crate::dbg_note("prefill_borrow", "the loan was given back");
         }
@@ -232,8 +231,7 @@ impl RoutedExperts for CpuExperts {
                 .to_vec1::<f32>()
         };
         if seq == 1 && self.layer_device.is_cuda() {
-            let ys = crate::transport::executor::cpu()
-                .submit_result(&self.layer_device, batch, hidden, run)?
+            let ys = crate::task::submit_result(&self.layer_device, (batch, hidden), None, run)?
                 .upload()?;
             return ys.reshape((batch, seq, hidden))?.to_dtype(xs.dtype());
         }

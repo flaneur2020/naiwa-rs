@@ -75,10 +75,7 @@ impl GpuCacheMoeProvider {
             for layer in &layers {
                 layer.warmup_doorbell()?;
             }
-            crate::transport::executor::warmup_result_channel(
-                first.slot_device(),
-                MAX_DECODE_ROWS * first.hidden(),
-            )?;
+            crate::task::warmup(first.slot_device(), MAX_DECODE_ROWS * first.hidden())?;
         }
         if let Some(prefill) = &self.prefill {
             prefill.plan();
