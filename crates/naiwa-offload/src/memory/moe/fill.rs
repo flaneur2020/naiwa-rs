@@ -8,7 +8,7 @@ use candle_core::{DType, Tensor};
 use tracing::debug;
 
 use crate::stats;
-use crate::transport::{DmaEngine, Fence};
+use crate::transport::{DmaEngine, DmaLane, DmaTask, Fence};
 
 use super::cache_policy::{fill_candidate, lru_victim, top_k_ids, union_by_votes};
 use super::{
@@ -167,11 +167,20 @@ impl CachedLayer {
         if self.cache.borrow_gate.borrowed() {
             return Ok(None);
         }
+        // SAFETY: sources are page-locked stacks outliving the copies (or synced immediately below).
+        unsafe {
+            dma.submit(
+                DmaLane::Copy,
+                DmaTask::UploadSpans {
+                    after: &buf.fence,
+                    parts: &parts,
+                    done: None,
+                    exact: true,
+                },
+            )?;
+        }
         if sync {
-            dma.upload(&buf.fence, &parts)?;
-        } else {
-            // SAFETY: sources are page-locked stacks outliving the copies; caller records batch completion.
-            unsafe { dma.queue_async(&buf.fence, &parts)? };
+            dma.sync(DmaLane::Copy)?;
         }
         drop(buf);
         if crate::stats::schedule::enabled() {

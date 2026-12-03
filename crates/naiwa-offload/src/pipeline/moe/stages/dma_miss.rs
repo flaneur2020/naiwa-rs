@@ -8,7 +8,7 @@ use crate::memory::{
     STAGING_RING_FIRST,
 };
 use crate::stats;
-use crate::transport::DmaEngine;
+use crate::transport::{DmaEngine, DmaLane, DmaTask};
 
 use super::Hit;
 
@@ -119,13 +119,18 @@ fn stage_misses(
             // SAFETY: the stacks are page-locked, and `layer.cpu()` keeps them alive and
             // unmodified for the model's lifetime, well past `done`.
             unsafe {
-                dma.queue_async(
-                    &buf.fence,
-                    &[
-                        (memory[0].span(), &g[er]),
-                        (memory[1].span(), &u[expert_range(&up, e)?]),
-                        (memory[2].span(), &d[expert_range(&down, e)?]),
-                    ],
+                dma.submit(
+                    DmaLane::Copy,
+                    DmaTask::UploadSpans {
+                        after: &buf.fence,
+                        parts: &[
+                            (memory[0].span(), &g[er]),
+                            (memory[1].span(), &u[expert_range(&up, e)?]),
+                            (memory[2].span(), &d[expert_range(&down, e)?]),
+                        ],
+                        done: None,
+                        exact: true,
+                    },
                 )?;
             }
             drop(buf);

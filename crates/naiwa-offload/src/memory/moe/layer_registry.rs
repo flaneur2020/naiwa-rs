@@ -170,7 +170,7 @@ impl Layers {
                     .iter()
                     .find_map(|layer| layer.dma().map(Arc::clone))
                 {
-                    if let Err(e) = dma.synchronize() {
+                    if let Err(e) = dma.sync(crate::transport::DmaLane::Copy) {
                         warn!("expert cache: waiting for the refill's copies failed: {e}");
                     }
                 }

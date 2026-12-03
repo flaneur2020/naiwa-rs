@@ -5,6 +5,8 @@ use std::sync::atomic::Ordering;
 
 use candle_core::{Error, Result, Tensor};
 
+use crate::transport::{DmaLane, DmaTask};
+
 use super::super::cache::KvOffloadInner;
 
 /// Result of waiting on the mapped doorbell and streaming unique missed KV pages over PCIe.
@@ -80,14 +82,16 @@ impl StageMiss {
 
         let total_bytes = n_unique * page_bytes;
         unsafe {
-            inner.pool.dma.h2d_async(
-                inner.pool.kv_stage_ptr,
-                inner.pool.pinned_tx.host_ptr(),
-                total_bytes,
-                "cuMemcpyHtoDAsync_v2(kv_stage)",
+            inner.pool.dma.submit(
+                DmaLane::Copy,
+                DmaTask::H2d {
+                    dst: inner.pool.kv_stage_ptr,
+                    src: inner.pool.pinned_tx.host_ptr(),
+                    bytes: total_bytes,
+                },
             )?;
         }
-        inner.pool.dma.handoff_to_compute()?;
+        inner.pool.dma.handoff(DmaLane::Copy)?;
 
         inner
             .pool
@@ -113,6 +117,6 @@ impl StageMiss {
     /// Record compute-stream completion of a staging tile so `copy_stream` will not overwrite
     /// `kv_stage` before `attention_partial(misses)` finishes reading it.
     pub(crate) fn fence_tile_read(inner: &KvOffloadInner) -> Result<()> {
-        inner.pool.dma.handoff_from_compute()
+        inner.pool.dma.handoff(DmaLane::Compute)
     }
 }

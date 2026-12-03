@@ -20,7 +20,7 @@ use crate::memory::expert::fused_decode;
 use crate::memory::host_weights::PinnedStack;
 use crate::memory::slab::{BorrowGate, Slab};
 use crate::memory::{CachedLayer, Layers};
-use crate::transport::DmaEngine;
+use crate::transport::{DmaEngine, DmaLane};
 
 /// Calls of at most this many tokens are decode-sized and take the fused CPU path in [`CpuExperts`].
 const FUSED_MAX_TOKENS: usize = 16;
@@ -49,15 +49,21 @@ pub(crate) fn enter_prefill_loan(
         borrow_gate.set_borrowed(true);
     }
     let base = slab.base()?;
-    dma.handoff_from_compute()?;
+    dma.handoff(DmaLane::Compute)?;
     let zeroed = loaned.max(650usize << 20).min(slab.bytes());
     // SAFETY: the span is inside the live slab; memset is queued before any upload.
     #[cfg(feature = "cuda")]
     unsafe {
-        dma.memset_zero_async(base, zeroed, "memset of the borrowed span")?;
+        dma.submit(
+            DmaLane::Copy,
+            crate::transport::DmaTask::Zero {
+                dst: base,
+                bytes: zeroed,
+            },
+        )?;
     }
     let emptied = layers.empty_range(base, base + loaned as u64);
-    dma.synchronize()?;
+    dma.sync(DmaLane::Copy)?;
     crate::dbg_note(
         "prefill_borrow",
         &format!(

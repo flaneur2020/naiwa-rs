@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use crate::stats;
+use crate::transport::{DmaLane, DmaTask};
 
 use super::{CachedLayer, SlotData, SlotHandle, SlotRead};
 
@@ -126,11 +127,13 @@ impl CachedLayer {
                             }
                             // SAFETY: both are live device allocations; copy is stream-ordered on compute stream.
                             unsafe {
-                                dma.compute_d2d_async(
-                                    d.ptr(),
-                                    s2.ptr(),
-                                    d.len(),
-                                    "moe_promote_d2d",
+                                dma.submit(
+                                    DmaLane::Compute,
+                                    DmaTask::D2d {
+                                        dst: d.ptr(),
+                                        src: s2.ptr(),
+                                        bytes: d.len(),
+                                    },
                                 )?;
                             }
                         }

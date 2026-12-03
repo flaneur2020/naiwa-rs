@@ -63,11 +63,6 @@ mod cuda {
         }
 
         #[inline]
-        pub(in crate::transport) fn event(&self) -> Option<&Mutex<CudaEvent>> {
-            self.event.as_ref()
-        }
-
-        #[inline]
         pub(in crate::transport) fn timing(&self) -> Option<&(CudaEvent, CudaEvent)> {
             self.timing.as_ref()
         }
@@ -98,6 +93,17 @@ mod cuda {
             Ok(())
         }
 
+        /// Order `dma`'s copy stream after this fence (GPU-side wait; binds copy stream context).
+        pub(crate) fn wait_copy(&self, dma: &DmaEngine) -> Result<()> {
+            cuda_ops::bind_stream_ctx(dma.stream())?;
+            if let Some(event) = &self.event {
+                dma.stream()
+                    .wait(&event.lock().unwrap())
+                    .map_err(Error::wrap)?;
+            }
+            Ok(())
+        }
+
         /// Order `device`'s compute stream after this fence (GPU-side wait).
         pub(crate) fn wait_compute(&self, device: &Device) -> Result<()> {
             if let (Some(event), Device::Cuda(dev)) = (&self.event, device) {
@@ -116,6 +122,14 @@ mod cuda {
             }
             self.wait_compute(device)?;
             Ok(true)
+        }
+
+        /// Wait on the host until this fence completes on the GPU.
+        pub(crate) fn sync_host(&self) -> Result<()> {
+            if let Some(event) = &self.event {
+                event.lock().unwrap().synchronize().map_err(Error::wrap)?;
+            }
+            Ok(())
         }
 
         /// Elapsed copy time in microseconds when created via [`Fence::timed`] with `NAIWA_COPY_TIME`.
@@ -157,6 +171,9 @@ mod stub {
         pub(crate) fn record_copy(&self, dma: &DmaEngine) -> Result<()> {
             match *dma {}
         }
+        pub(crate) fn wait_copy(&self, dma: &DmaEngine) -> Result<()> {
+            match *dma {}
+        }
         pub(crate) fn wait_compute(&self, _device: &Device) -> Result<()> {
             Ok(())
         }
@@ -195,7 +212,7 @@ mod tests {
         );
 
         fence.record_copy(&dma).unwrap();
-        dev.synchronize().unwrap();
+        fence.sync_host().unwrap();
         assert!(fence.wait_compute_if_armed(&dev).unwrap());
 
         fence.record_copy(&dma).unwrap();

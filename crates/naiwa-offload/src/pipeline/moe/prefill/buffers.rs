@@ -11,7 +11,7 @@ use naiwa_quant::MoEExperts;
 use tracing::{debug, info, warn};
 
 use crate::memory::{trim_device_pool, SlotMemory};
-use crate::transport::Fence;
+use crate::transport::{DmaLane, DmaTask, Fence};
 
 use super::planner::{
     activation_bytes, chunk_scratch, kv_reserve, log_plan, plan_with_lend_depth, plan_with_reserve,
@@ -367,7 +367,7 @@ impl PrefillStream {
                     SlotMemory::alloc_like(&self.device, &stacks[2])?,
                 ]
             };
-            self.copy.handoff_from_compute()?;
+            self.copy.handoff(DmaLane::Compute)?;
             let bytes: usize = stacks.iter().map(|s| s.storage_size_in_bytes()).sum();
             debug!(
                 "prefill stream: {} MiB buffer for layer {layer}'s experts",
@@ -404,7 +404,15 @@ impl PrefillStream {
         // SAFETY: registered stacks are page-locked, and `self.layers` keeps them alive
         // past `Drop` (`self.copy.synchronize()`).
         unsafe {
-            self.copy.upload_async(&buf.released, &parts, &buf.ready)?;
+            self.copy.submit(
+                DmaLane::Copy,
+                DmaTask::UploadSpans {
+                    after: &buf.released,
+                    parts: &parts,
+                    done: Some(&buf.ready),
+                    exact: false,
+                },
+            )?;
         }
         buf.queued = Some(queued);
         buf.loaded = Some(layer);

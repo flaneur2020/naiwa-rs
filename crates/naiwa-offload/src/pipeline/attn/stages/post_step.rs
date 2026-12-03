@@ -8,6 +8,7 @@ use std::sync::Arc;
 use candle_core::{Error, Result};
 
 use crate::memory::attn::{PendingD2h, D2H_RX_PAGES};
+use crate::transport::{DmaLane, DmaTask};
 
 use super::super::cache::KvOffloadInner;
 
@@ -23,7 +24,7 @@ impl PostStep {
         if inner.pool.pending_d2h.is_empty() {
             return Ok(());
         }
-        inner.pool.dma.sync_fence(&inner.pool.d2h_done)?;
+        inner.pool.d2h_done.sync_host()?;
         let page_bytes = inner.pool.page_bytes;
         let rx = inner.pool.pinned_rx.as_slice();
         for p in inner.pool.pending_d2h.drain(..) {
@@ -48,7 +49,7 @@ impl PostStep {
         unique_miss_ids: &[i32],
         enable_promotions: bool,
     ) -> Result<()> {
-        inner.pool.dma.handoff_from_compute()?;
+        inner.pool.dma.handoff(DmaLane::Compute)?;
 
         let page_bytes = inner.pool.page_bytes;
         let kv_stage_ptr = inner.pool.kv_stage_ptr;
@@ -79,11 +80,13 @@ impl PostStep {
                 let src_ptr = kv_stage_ptr + (stage_idx * page_bytes) as u64;
                 let dst_ptr = layer.gpu_pool_ptr + (dst_slot * page_bytes) as u64;
                 unsafe {
-                    dma.d2d_async(
-                        dst_ptr,
-                        src_ptr,
-                        page_bytes,
-                        "cuMemcpyDtoDAsync_v2(promote)",
+                    dma.submit(
+                        DmaLane::Copy,
+                        DmaTask::D2d {
+                            dst: dst_ptr,
+                            src: src_ptr,
+                            bytes: page_bytes,
+                        },
                     )?;
                 }
                 layer.table.bind_slot(pid, dst_slot);
@@ -109,11 +112,13 @@ impl PostStep {
                     let src_ptr = layer_pool_ptr + (gpu_slot * page_bytes) as u64;
                     let dst_ptr = unsafe { rx_base.add(i * page_bytes) };
                     unsafe {
-                        inner.pool.dma.d2h_async(
-                            dst_ptr,
-                            src_ptr,
-                            page_bytes,
-                            "cuMemcpyDtoHAsync_v2(write_through)",
+                        inner.pool.dma.submit(
+                            DmaLane::Copy,
+                            DmaTask::D2h {
+                                dst: dst_ptr,
+                                src: src_ptr,
+                                bytes: page_bytes,
+                            },
                         )?;
                     }
                     inner.pool.pending_d2h.push(PendingD2h {
