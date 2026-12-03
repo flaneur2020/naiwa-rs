@@ -6,13 +6,16 @@
 //! KvStagingPool}`):
 //! - [`channel`]: KV-specific mapped doorbell and zero-sync command ring (`KvChannel`).
 //! - [`stages`]: step stages (`prepare`, `stage_miss`, `post_step`).
-//! - [`cache`]: thin [`KvOffloadCache`] orchestrator over `stages/`.
+//! - [`forward`]: linear attention offload pipeline entrypoint (decode overlap + tiled prefill).
+//! - [`cache`]: [`KvOffloadCache`] manager over `stages/` and `forward`.
 //! - [`snapshot`]: host-RAM prefix snapshot & restore integration.
 
 #[cfg(feature = "cuda")]
 mod cache;
 #[cfg(feature = "cuda")]
 mod channel;
+#[cfg(feature = "cuda")]
+pub mod forward;
 #[cfg(feature = "cuda")]
 mod snapshot;
 #[cfg(feature = "cuda")]
@@ -28,6 +31,8 @@ pub use crate::memory::attn::{
 
 #[cfg(feature = "cuda")]
 pub use cache::KvOffloadCache;
+#[cfg(feature = "cuda")]
+pub use forward::{forward as forward_attn, AttnOffloadRequest};
 #[cfg(feature = "cuda")]
 pub use stages::{PreparedKvStep, StagedMissBatch};
 

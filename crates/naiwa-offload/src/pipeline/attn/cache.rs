@@ -14,6 +14,7 @@ use crate::memory::attn::{
 };
 
 use super::channel::KvChannel;
+use super::forward::{self, AttnOffloadRequest};
 use super::stages::{PostStep, PrepareWrite, PreparedKvStep, StageMiss, StagedMissBatch};
 
 pub(crate) struct KvOffloadInner {
@@ -120,6 +121,16 @@ impl KvOffloadCache {
     /// Allocate a monotonically increasing doorbell sequence token.
     pub fn next_doorbell_seq(&self) -> u32 {
         self.lock_inner().channel.alloc_doorbell_seq()
+    }
+
+    /// High-level pipeline entrypoint (mirroring `pipeline::moe::decode::forward`): runs
+    /// `PrepareWrite` → overlapped decode or tiled prefill attention + `StageMiss` → `PostStep`.
+    pub fn forward<C>(
+        &self,
+        req: &AttnOffloadRequest<'_>,
+        project_qkv: impl FnOnce() -> Result<(candle_core::Tensor, candle_core::Tensor, candle_core::Tensor, C)>,
+    ) -> Result<(candle_core::Tensor, C)> {
+        forward::forward(self, req, project_qkv)
     }
 
     /// Stage 1: prepare GPU write slots, pin sinks + recent tail, and flush page-table patches.

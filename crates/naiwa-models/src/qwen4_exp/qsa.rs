@@ -651,9 +651,6 @@ impl QsaAttention {
             );
         }
 
-        // 1) Prepare resident GPU slots for writes + pin sinks/recent tail + flush slot_table patches.
-        let prep = kv_offload.prepare_write(layer_idx, meta)?;
-
         let kv_lens = match &layout.kv_lens {
             Some(l) => l.clone(),
             None => meta.context_lens.clone(),
@@ -683,7 +680,7 @@ impl QsaAttention {
         let cos_flat = cos_sin.0.reshape((n_tokens, self.half_rot))?;
         let sin_flat = cos_sin.1.reshape((n_tokens, self.half_rot))?;
 
-        // 2) Indexer key finalize + O(1) ring write.
+        // 1) Indexer key finalize + O(1) ring write.
         let raw_key = self.index_k_proj.forward(x)?;
         kernels::qsa_finalize_and_write_ring(kernels::QsaFinalizeRingArgs {
             raw_key: &raw_key.reshape((n_tokens, self.qsa.head_dim))?,
@@ -700,7 +697,7 @@ impl QsaAttention {
             eps: self.eps,
         })?;
 
-        // 3) Run index_q + top-k selection BEFORE Q/K/V projections when in Sparse mode.
+        // 2) Run index_q + top-k selection BEFORE Q/K/V projections when in Sparse mode.
         let dense_mode = matches!(step.mode, QsaMode::Dense);
         let sparse_sel = match step.mode {
             QsaMode::Dense => None,
@@ -732,40 +729,27 @@ impl QsaAttention {
             Some((s, ns)) => (Some(s), Some(ns)),
             None => (None, None),
         };
-        let hit_stride = if dense_mode {
-            (meta.max_context_len / self.qsa.compress_ratio)
-                .max(1)
-                .min(self.qsa.block_topk())
-        } else {
-            self.qsa.block_topk()
+
+        // 3) Delegate prepare / partition / overlapped PCIe miss staging / partial attention /
+        //    LSE merge / post-attention promotion & D2H mirroring to `naiwa_offload::pipeline::attn::forward`.
+        let req = crate::kv_offload::AttnOffloadRequest {
+            layer_idx,
+            meta,
+            layout,
+            paged,
+            shape,
+            selected: sel_ref,
+            n_selected: n_sel_ref,
+            dense_mode,
+            n_tokens,
+            num_heads: self.num_heads,
+            num_kv_heads: self.num_kv_heads,
+            head_dim: self.head_dim,
+            softmax_scale: self.paged_attn.softmax_scale,
+            dtype: x.dtype(),
+            device: x.device(),
         };
-        let max_items_hit = hit_stride * self.qsa.compress_ratio + self.qsa.compress_ratio - 1;
-        let max_items_miss = hit_stride * self.qsa.compress_ratio;
-
-        // Decode & MTP verify fast path (n_tokens <= 4):
-        // Fire partition_hits_misses + doorbell FIRST, then immediately enqueue Q/K/V proj +
-        // RoPE + kv_write + GPU-resident hit attention BEFORE waiting on the doorbell, hiding
-        // PCIe H2D miss streaming behind the ~200-250 us GPU compute window!
-        if n_tokens <= 4 {
-            let target_seq = kv_offload.next_doorbell_seq();
-            let part = kernels::qsa_partition_hits_misses(kernels::QsaPartitionArgs {
-                selected: sel_ref,
-                n_selected: n_sel_ref,
-                gpu_slot_of: &prep.gpu_slot_of,
-                layout,
-                paged: &paged,
-                shape: &shape,
-                dense_mode,
-                hit_stride,
-                max_stage_pages: prep.max_stage_pages,
-                tok_offset: 0,
-                tile_tokens: n_tokens,
-                doorbell_hdr_dev: prep.doorbell_hdr_dev,
-                doorbell_pages_dev: prep.doorbell_pages_dev,
-                target_seq,
-            })?;
-
-            // Enqueue the entire GPU compute window immediately (no sync!).
+        let (y_tok, q_gate) = kv_offload.forward(&req, || {
             let q_gate = self.q_proj.forward(x)?.reshape((
                 b_sz,
                 seq_len,
@@ -781,7 +765,6 @@ impl QsaAttention {
                 .forward(x)?
                 .contiguous()?
                 .reshape((n_tokens, self.num_kv_heads, self.head_dim))?;
-
             let q_tok = kernels::qk_norm_rope(
                 &q_gate,
                 &self.q_norm_weight,
@@ -806,174 +789,8 @@ impl QsaAttention {
                 self.half_rot,
                 self.eps,
             )?;
-
-            unsafe {
-                kernels::kv_write_paged4_raw(&k_tok, &v_tok, prep.write_slots_4_dev, &prep.gpu_pool)?;
-            }
-
-            let hits_out = kernels::qsa_attention_partial(kernels::QsaPartialAttnArgs {
-                q: &q_tok,
-                kv_pool: &prep.gpu_pool,
-                layout,
-                paged: &paged,
-                slot_list: &part.hit_slots,
-                n_list: &part.n_hits,
-                gpu_slot_of: Some(&prep.gpu_slot_of),
-                slot_stride: hit_stride,
-                ratio: self.qsa.compress_ratio,
-                n_kv_heads: self.num_kv_heads,
-                tok_offset: 0,
-                tile_tokens: n_tokens,
-                include_tail: true,
-                max_items_hint: max_items_hit,
-                scale: self.paged_attn.softmax_scale,
-            })?;
-
-            // Wait on doorbell & fire 1x async H2D DMA on copy_stream in parallel with GPU compute!
-            let staged = kv_offload.stream_misses_and_stage(layer_idx, target_seq)?;
-            let y_tok =
-                kernels::empty_cuda(&[n_tokens, self.num_heads, self.head_dim], q_tok.dtype(), x.device())?;
-
-            if staged.overflow {
-                // Fallback if a custom small `max_stage_pages` overflowed: 1 token per tile.
-                self.run_offloaded_tiles(
-                    kv_offload,
-                    layer_idx,
-                    &q_tok,
-                    &prep,
-                    sel_ref,
-                    n_sel_ref,
-                    layout,
-                    &paged,
-                    &shape,
-                    dense_mode,
-                    hit_stride,
-                    max_items_hit,
-                    max_items_miss,
-                    0,
-                    n_tokens,
-                    1,
-                    &y_tok,
-                )?;
-                kv_offload.post_attention(layer_idx, &prep.completed_pages, &[], false)?;
-            } else {
-                let misses_out = if staged.n_unique > 0 {
-                    Some(kernels::qsa_attention_partial(kernels::QsaPartialAttnArgs {
-                        q: &q_tok,
-                        kv_pool: &staged.kv_stage,
-                        layout,
-                        paged: &paged,
-                        slot_list: &part.miss_stage_idx,
-                        n_list: &part.n_misses,
-                        gpu_slot_of: None,
-                        slot_stride: hit_stride,
-                        ratio: self.qsa.compress_ratio,
-                        n_kv_heads: self.num_kv_heads,
-                        tok_offset: 0,
-                        tile_tokens: n_tokens,
-                        include_tail: false,
-                        max_items_hint: max_items_miss,
-                        scale: self.paged_attn.softmax_scale,
-                    })?)
-                } else {
-                    None
-                };
-                kernels::qsa_merge_lse(
-                    &hits_out,
-                    misses_out.as_ref(),
-                    &y_tok,
-                    0,
-                    n_tokens * self.num_heads,
-                )?;
-                kv_offload.post_attention(
-                    layer_idx,
-                    &prep.completed_pages,
-                    &staged.unique_page_ids,
-                    true,
-                )?;
-            }
-
-            let gated = kernels::qsa_gate_mul(
-                &y_tok,
-                &q_gate,
-                b_sz,
-                seq_len,
-                self.num_heads,
-                self.head_dim,
-            )?;
-            return self.o_proj.forward(&gated);
-        }
-
-        // Prefill / larger batch path (n_tokens > 4):
-        // Run Q/K/V projections + RoPE + KV write once for the full chunk, then tile partition +
-        // PCIe staging + partial attention in 32-token tiles (auto-splitting to 4 on overflow).
-        let q_gate = self.q_proj.forward(x)?.reshape((
-            b_sz,
-            seq_len,
-            self.num_heads,
-            self.head_dim * 2,
-        ))?;
-        let k_raw = self
-            .k_proj
-            .forward(x)?
-            .reshape((b_sz, seq_len, self.num_kv_heads, self.head_dim))?;
-        let v_tok = self
-            .v_proj
-            .forward(x)?
-            .contiguous()?
-            .reshape((n_tokens, self.num_kv_heads, self.head_dim))?;
-
-        let q_tok = kernels::qk_norm_rope(
-            &q_gate,
-            &self.q_norm_weight,
-            &cos_flat,
-            &sin_flat,
-            n_tokens,
-            self.num_heads,
-            self.head_dim,
-            self.head_dim * 2,
-            self.half_rot,
-            self.eps,
-        )?;
-        let k_tok = kernels::qk_norm_rope(
-            &k_raw,
-            &self.k_norm_weight,
-            &cos_flat,
-            &sin_flat,
-            n_tokens,
-            self.num_kv_heads,
-            self.head_dim,
-            self.head_dim,
-            self.half_rot,
-            self.eps,
-        )?;
-
-        unsafe {
-            kernels::kv_write_paged4_raw(&k_tok, &v_tok, prep.write_slots_4_dev, &prep.gpu_pool)?;
-        }
-
-        let y_tok =
-            kernels::empty_cuda(&[n_tokens, self.num_heads, self.head_dim], q_tok.dtype(), x.device())?;
-        self.run_offloaded_tiles(
-            kv_offload,
-            layer_idx,
-            &q_tok,
-            &prep,
-            sel_ref,
-            n_sel_ref,
-            layout,
-            &paged,
-            &shape,
-            dense_mode,
-            hit_stride,
-            max_items_hit,
-            max_items_miss,
-            0,
-            n_tokens,
-            32,
-            &y_tok,
-        )?;
-        kv_offload.post_attention(layer_idx, &prep.completed_pages, &[], false)?;
+            Ok((q_tok, k_tok, v_tok, q_gate))
+        })?;
 
         let gated = kernels::qsa_gate_mul(
             &y_tok,
@@ -984,133 +801,5 @@ impl QsaAttention {
             self.head_dim,
         )?;
         self.o_proj.forward(&gated)
-    }
-
-    #[cfg(feature = "cuda")]
-    #[allow(clippy::too_many_arguments)]
-    fn run_offloaded_tiles(
-        &self,
-        kv_offload: &KvOffloadCache,
-        layer_idx: usize,
-        q_tok: &Tensor,
-        prep: &crate::kv_offload::PreparedKvStep,
-        selected: Option<&Tensor>,
-        n_selected: Option<&Tensor>,
-        layout: &naiwa_attn::qwen4_exp::TokenLayout,
-        paged: &naiwa_attn::qwen4_exp::PagedView<'_>,
-        shape: &naiwa_attn::qwen4_exp::QsaShape,
-        dense_mode: bool,
-        hit_stride: usize,
-        max_items_hit: usize,
-        max_items_miss: usize,
-        start_tok: usize,
-        count: usize,
-        tile_size: usize,
-        y_tok: &Tensor,
-    ) -> Result<()> {
-        use naiwa_attn::qwen4_exp as kernels;
-
-        let mut offset = start_tok;
-        let end = start_tok + count;
-        while offset < end {
-            let tile_len = tile_size.min(end - offset);
-            let target_seq = kv_offload.next_doorbell_seq();
-            let part = kernels::qsa_partition_hits_misses(kernels::QsaPartitionArgs {
-                selected,
-                n_selected,
-                gpu_slot_of: &prep.gpu_slot_of,
-                layout,
-                paged,
-                shape,
-                dense_mode,
-                hit_stride,
-                max_stage_pages: prep.max_stage_pages,
-                tok_offset: offset,
-                tile_tokens: tile_len,
-                doorbell_hdr_dev: prep.doorbell_hdr_dev,
-                doorbell_pages_dev: prep.doorbell_pages_dev,
-                target_seq,
-            })?;
-            let hits_out = kernels::qsa_attention_partial(kernels::QsaPartialAttnArgs {
-                q: q_tok,
-                kv_pool: &prep.gpu_pool,
-                layout,
-                paged,
-                slot_list: &part.hit_slots,
-                n_list: &part.n_hits,
-                gpu_slot_of: Some(&prep.gpu_slot_of),
-                slot_stride: hit_stride,
-                ratio: self.qsa.compress_ratio,
-                n_kv_heads: self.num_kv_heads,
-                tok_offset: offset,
-                tile_tokens: tile_len,
-                include_tail: true,
-                max_items_hint: max_items_hit,
-                scale: self.paged_attn.softmax_scale,
-            })?;
-            let staged = kv_offload.stream_misses_and_stage(layer_idx, target_seq)?;
-            if staged.overflow {
-                if tile_len <= 1 {
-                    candle_core::bail!(
-                        "kv-offload: single-token QSA tile overflowed max_stage_pages={}",
-                        prep.max_stage_pages
-                    );
-                }
-                let next_tile = if tile_len > 4 { 4 } else { 1 };
-                self.run_offloaded_tiles(
-                    kv_offload,
-                    layer_idx,
-                    q_tok,
-                    prep,
-                    selected,
-                    n_selected,
-                    layout,
-                    paged,
-                    shape,
-                    dense_mode,
-                    hit_stride,
-                    max_items_hit,
-                    max_items_miss,
-                    offset,
-                    tile_len,
-                    next_tile,
-                    y_tok,
-                )?;
-            } else {
-                let misses_out = if staged.n_unique > 0 {
-                    Some(kernels::qsa_attention_partial(kernels::QsaPartialAttnArgs {
-                        q: q_tok,
-                        kv_pool: &staged.kv_stage,
-                        layout,
-                        paged,
-                        slot_list: &part.miss_stage_idx,
-                        n_list: &part.n_misses,
-                        gpu_slot_of: None,
-                        slot_stride: hit_stride,
-                        ratio: self.qsa.compress_ratio,
-                        n_kv_heads: self.num_kv_heads,
-                        tok_offset: offset,
-                        tile_tokens: tile_len,
-                        include_tail: false,
-                        max_items_hint: max_items_miss,
-                        scale: self.paged_attn.softmax_scale,
-                    })?)
-                } else {
-                    None
-                };
-                kernels::qsa_merge_lse(
-                    &hits_out,
-                    misses_out.as_ref(),
-                    y_tok,
-                    offset * self.num_heads,
-                    tile_len * self.num_heads,
-                )?;
-                if staged.n_unique > 0 {
-                    kv_offload.fence_tile_stage_read()?;
-                }
-            }
-            offset += tile_len;
-        }
-        Ok(())
     }
 }

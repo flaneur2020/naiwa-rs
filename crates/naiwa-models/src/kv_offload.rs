@@ -3,8 +3,9 @@
 
 #[cfg(feature = "cuda")]
 pub use naiwa_offload::kv::{
-    KvGeometry, KvOffloadCache, KvOffloadConfig, KvOffloadStats, KvOffloadStatsSnapshot,
-    PreparedKvStep, StagedMissBatch, DEFAULT_GPU_KV_MB, DEFAULT_MAX_STAGE_PAGES, KV_PAGE_TOKENS,
+    AttnOffloadRequest, KvGeometry, KvOffloadCache, KvOffloadConfig, KvOffloadStats,
+    KvOffloadStatsSnapshot, PreparedKvStep, StagedMissBatch, DEFAULT_GPU_KV_MB,
+    DEFAULT_MAX_STAGE_PAGES, KV_PAGE_TOKENS,
 };
 
 #[cfg(not(feature = "cuda"))]
