@@ -1,10 +1,12 @@
 //! `naiwa-offload`: edge heterogeneous MoE and sparse KV offloading engine.
 //!
-//! Strict 3-layer unidirectional DAG (+ cross-cutting `config` / `stats` and `kv` subsystem):
-//! - `transport` (L1): hardware async primitives (copy stream, mapped doorbells, CPU executor, spin pool).
-//! - `memory`    (L2): host pinned stacks, VRAM slab/borrow gate, per-layer cache directory, staging rings.
-//! - `pipeline`  (L3): mutually-exclusive Decode & Prefill execution pipelines + MoE provider factory.
-//! - `kv`        : host-RAM sparse KV cache offloading (arena, pinned/mapped transport, per-layer pool, shared staging).
+//! Strict 3-layer unidirectional DAG (+ cross-cutting `config` / `stats`):
+//! - `transport` (L1): hardware async primitives (copy stream, pinned/mapped host buffers, mapped
+//!   doorbells, CPU executor, spin pool).
+//! - `memory`    (L2): general VRAM/host building blocks (`slab`, `host_arena`, `page_table`,
+//!   `host_weights`) and domain memory subsystems (`moe` expert cache, staging rings, drafter pool).
+//! - `pipeline`  (L3): mutually-exclusive MoE Decode & Prefill execution pipelines + provider factory.
+//! - `kv`        (L3): sparse KV cache offloading orchestration composing L1 `transport` and L2 `memory`.
 
 pub mod config;
 pub mod kv;

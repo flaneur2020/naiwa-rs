@@ -6,8 +6,10 @@ use candle_core::cuda::cudarc::driver::{sys, CudaEvent, CudaStream};
 use candle_core::{DType, Device, Error, Result, Tensor};
 use naiwa_attn::qwen4_exp as kernels;
 
+use crate::transport::PinnedHostBuf;
+
+use super::channel::{MappedCmdRing, MappedDoorbell};
 use super::config::{KvGeometry, KvOffloadConfig, KvOffloadStats, KV_PAGE_TOKENS};
-use super::transport::{MappedCmdRing, MappedDoorbell, PinnedHostBuf};
 
 /// Capacity of the shared pinned D2H receive buffer in 4-token pages (`512 * 8 KiB = 4 MiB`).
 pub(crate) const D2H_RX_PAGES: usize = 512;

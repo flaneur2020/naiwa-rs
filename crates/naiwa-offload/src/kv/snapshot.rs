@@ -5,9 +5,10 @@ use std::sync::atomic::Ordering;
 use candle_core::cuda::cudarc::driver::sys;
 use candle_core::{DType, Device, Error, Result, Tensor};
 
+use crate::transport::cu_check;
+
 use super::config::KV_PAGE_TOKENS;
 use super::manager::{KvOffloadCache, KvOffloadInner};
-use super::transport::cu_check;
 
 impl KvOffloadInner {
     /// Copy a single page synchronously from GPU `gpu_pool[slot]` into `HostKvArena[page_id]`
@@ -38,9 +39,7 @@ impl KvOffloadInner {
         compute_stream.synchronize().map_err(Error::wrap)?;
         let src = &self.shared.pinned_rx.as_slice()[..page_bytes];
         layer.host_arena.ensure_page_mut(page_id).copy_from_slice(src);
-        if page_id < layer.page_in_host.len() {
-            layer.page_in_host[page_id] = true;
-        }
+        layer.table.mark_mirrored(page_id);
         self.shared
             .stats
             .d2h_bytes
@@ -69,15 +68,10 @@ impl KvOffloadCache {
                     let base = blk as usize * pages_per_blk;
                     for p in 0..pages_per_blk {
                         let pid = base + p;
-                        if pid < layer.host_gpu_slot_of.len()
-                            && layer.host_gpu_slot_of[pid] >= 0
-                            && !layer.page_in_host[pid]
-                        {
-                            unmirrored.push((
-                                layer_idx,
-                                pid,
-                                layer.host_gpu_slot_of[pid] as usize,
-                            ));
+                        if let Some(slot) = layer.table.slot_of(pid) {
+                            if !layer.table.is_mirrored(pid) {
+                                unmirrored.push((layer_idx, pid, slot));
+                            }
                         }
                     }
                 }
@@ -140,22 +134,11 @@ impl KvOffloadCache {
                     let pid = base + p;
                     let off = idx * page_bytes;
                     if off + page_bytes <= bytes.len() {
-                        let old_s = layer.host_gpu_slot_of[pid];
-                        if old_s >= 0 {
-                            let su = old_s as usize;
-                            layer.host_gpu_slot_of[pid] = -1;
-                            layer.dirty_pages.push(pid as i32);
-                            layer.slot_owner[su] = -1;
-                            layer.slot_ref[su] = 0;
-                            layer.slot_pin_epoch[su] = 0;
-                            layer.free_slots.push(su);
-                        }
                         layer
                             .host_arena
                             .ensure_page_mut(pid)
                             .copy_from_slice(&bytes[off..off + page_bytes]);
-                        layer.page_in_host[pid] = true;
-                        layer.miss_streak[pid] = 0;
+                        layer.table.reset_for_restore(pid);
                     }
                     idx += 1;
                 }

@@ -1,10 +1,19 @@
-//! Layer 2 (`memory`): cross-domain weight & VRAM ownership.
+//! Layer 2 (`memory`): cross-domain VRAM & host memory ownership.
 //!
-//! Owns host pinned weight stacks, per-layer GPU expert cache directories, VRAM slab allocation,
-//! `BorrowGate`, cross-layer staging rings, and Q2_0 resident drafter pools.
+//! Organized into **general building blocks** and **domain memory subsystems**:
+//! - General primitives:
+//!   - [`slab`]: bump-carved single VRAM allocation (`Slab`), span offset map (`Layout`), and
+//!     prefill-borrow synchronization gate (`BorrowGate`).
+//!   - [`host_arena`]: lazy pageable host-RAM slab arena for fixed-size offloaded pages (`HostPageArena`).
+//!   - [`page_table`]: pure host CLOCK-eviction + pin-epoch resident page-slot directory (`PageSlotTable`).
+//!   - [`host_weights`]: Linux huge-page advice and CUDA `cuMemHostRegister` pinning for weight stacks.
+//! - Domain memory:
+//!   - [`moe`]: per-layer GPU expert cache directories, cross-layer staging rings, expert profiles,
+//!     and the Q2_0 resident drafter pool.
+//!
 //! Strictly depends only on Layer 1 (`transport`) and cross-cutting `config` / `stats`.
 //!
-//! # Lock Ordering & Synchronization Invariants
+//! # Lock Ordering & Synchronization Invariants (MoE cache)
 //!
 //! 1. **Lock hierarchy (strict DAG):**
 //!    `BorrowGate::access` → `Layers::lent` → `LayerCache::state` → `Slot::storage`.
@@ -19,32 +28,22 @@
 //!    - Read fences (`ReadFence::record_reads`) are recorded after kernels reading a slot are
 //!      enqueued and before any `Arc<SlotBuf>` is dropped.
 
-mod cache_policy;
-mod cache_updates;
-pub(crate) mod expert;
+pub(crate) mod host_arena;
 pub(crate) mod host_weights;
-mod layer;
-mod layer_registry;
-pub(crate) mod profile;
-pub(crate) mod resident;
+pub(crate) mod moe;
+pub(crate) mod page_table;
 pub(crate) mod slab;
-mod slot;
-mod staging;
-#[cfg(test)]
-mod tests;
 
-pub(crate) use cache_policy::streamed_misses;
-#[cfg(test)]
-pub(in crate::memory) use cache_policy::{fill_candidate, lru_victim, top_k_ids, union_by_votes};
-pub(crate) use expert::{expert_qtensor_on_device, expert_range};
-pub(crate) use layer::{
-    CachedLayer, LayerCache, LayerState, LayerTransport, LayerWeights, MAX_DECODE_ROWS,
-};
-pub(crate) use layer_registry::Layers;
-pub use profile::Profile;
-#[cfg(test)]
-pub(in crate::memory) use slot::slot_bytes_from_qtensor;
-pub(crate) use slot::{slot_bytes_from_stack, Bank, Projections, Slot, SlotBuf, SlotData};
-pub(crate) use staging::{
-    alloc_bank_in, staging_key, staging_ring_slots, StagingRings, STAGING_RING_FIRST,
+#[cfg_attr(not(feature = "cuda"), allow(unused_imports))]
+pub(crate) use host_arena::HostPageArena;
+#[cfg_attr(not(feature = "cuda"), allow(unused_imports))]
+pub(crate) use page_table::PageSlotTable;
+
+// Public & crate-internal MoE cache facade re-exports.
+pub use moe::Profile;
+pub(crate) use moe::{
+    alloc_bank_in, expert, expert_range, profile, resident, slot_bytes_from_stack, staging_key,
+    staging_ring_slots, streamed_misses, Bank, CachedLayer, LayerCache, LayerState,
+    LayerTransport, LayerWeights, Layers, Projections, Slot, SlotBuf, SlotData, StagingRings,
+    MAX_DECODE_ROWS, STAGING_RING_FIRST,
 };

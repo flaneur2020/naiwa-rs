@@ -1,16 +1,17 @@
-//! Host-RAM sparse KV cache offloading (`--kv-offload`) with parallel GPU-resident compute
-//! and staged PCIe streaming over a dedicated non-blocking CUDA copy stream.
+//! Layer 3 (`kv`): Host-RAM sparse KV cache offloading (`--kv-offload`) with parallel
+//! GPU-resident compute and staged PCIe streaming over a dedicated non-blocking CUDA copy stream.
 //!
-//! Component layout:
+//! Composes Layer 1 (`transport::{PinnedHostBuf, MappedHostBuf, cu_check}`) and Layer 2
+//! (`memory::{HostPageArena, PageSlotTable}`):
 //! - [`config`]: model-agnostic [`KvGeometry`], [`KvOffloadConfig`], and atomic [`KvOffloadStats`].
-//! - [`arena`]: lazy 8 MiB pageable host-RAM slabs ([`HostKvArena`]).
-//! - [`transport`]: CUDA pinned buffers, mapped host doorbell, and zero-sync mapped command ring.
-//! - [`layer`]: per-layer GPU resident KV pool, page table, pin epochs, and CLOCK eviction.
-//! - [`shared`]: unified 16 MiB GPU staging pool, dedicated copy stream, and CUDA synchronization events.
+//! - [`channel`]: KV-specific mapped doorbell and zero-sync command ring over `MappedHostBuf`.
+//! - [`layer`]: per-layer GPU resident KV pool binding `PageSlotTable` and `HostPageArena`.
+//! - [`shared`]: unified GPU staging pool, dedicated copy stream, events, and pinned buffers.
 //! - [`manager`]: per-step write preparation, doorbell-driven H2D miss staging, and post-attention D2D/D2H.
 //! - [`snapshot`]: host-RAM prefix snapshot & restore integration.
 
-mod arena;
+#[cfg(feature = "cuda")]
+mod channel;
 pub mod config;
 #[cfg(feature = "cuda")]
 mod layer;
@@ -22,8 +23,6 @@ mod shared;
 mod snapshot;
 #[cfg(not(feature = "cuda"))]
 mod stub;
-#[cfg(feature = "cuda")]
-mod transport;
 
 pub use config::{
     KvGeometry, KvOffloadConfig, KvOffloadStats, KvOffloadStatsSnapshot, DEFAULT_GPU_KV_MB,

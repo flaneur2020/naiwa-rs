@@ -17,9 +17,9 @@ use naiwa_quant::{Activation, MoEExperts};
 use crate::stats;
 use crate::transport::{CopyDone, CopyStream, LookaheadChannel, PassCell, TopkDoorbell};
 
-use super::host_weights::PinnedStack;
+use crate::memory::host_weights::PinnedStack;
+use crate::memory::slab::BorrowGate;
 use super::layer_registry::Layers;
-use super::slab::BorrowGate;
 use super::{Slot, StagingRings};
 
 /// The largest row count the *decode split* may be asked to take, i.e. what every warmup-sized

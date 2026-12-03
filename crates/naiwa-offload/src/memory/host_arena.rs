@@ -1,15 +1,17 @@
-//! Lazily-allocated pageable host-RAM arena for 4-token interleaved KV pages.
+//! Lazily-allocated pageable host-RAM slab arena for fixed-size offloaded pages.
+//!
+//! Backed by normal pageable memory slabs (`1024` pages per slab — e.g. 8 MiB for 8 KiB KV pages)
+//! with zero `mlock` cap, scaling transparently without reserving upfront RAM for unused page IDs.
 
-/// Host-RAM paged KV arena backed by lazily-allocated 8 MiB slabs of normal pageable memory
-/// (zero `mlock` cap, scales transparently from 4K to 256K+ context lengths).
+/// Pageable host-RAM arena storing fixed-size byte pages in lazily-allocated slabs.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-pub(crate) struct HostKvArena {
+pub(crate) struct HostPageArena {
     slabs: Vec<Option<Vec<u8>>>,
     page_bytes: usize,
 }
 
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-impl HostKvArena {
+impl HostPageArena {
     const SLAB_PAGES: usize = 1024;
 
     pub(crate) fn new(page_bytes: usize) -> Self {
@@ -48,11 +50,11 @@ impl HostKvArena {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::HostPageArena;
 
     #[test]
     fn arena_allocates_slabs_lazily_and_round_trips_pages() {
-        let mut arena = HostKvArena::new(64);
+        let mut arena = HostPageArena::new(64);
         assert_eq!(arena.allocated_bytes(), 0);
         assert!(arena.get_page(0).is_none());
 

@@ -9,10 +9,11 @@ use candle_core::{DType, Device, Error, Result, Tensor};
 use naiwa_attn::qwen4_exp as kernels;
 use naiwa_attn::PagedAttnMeta;
 
+use crate::transport::cu_check;
+
 use super::config::{KvGeometry, KvOffloadConfig, KvOffloadStats, KV_PAGE_TOKENS};
 use super::layer::KvLayerOffload;
 use super::shared::{KvOffloadShared, PendingD2h, D2H_RX_PAGES};
-use super::transport::cu_check;
 
 /// Maximum 2-hit host->GPU promotions scheduled per attention layer step.
 const MAX_PROMOTIONS_PER_STEP: usize = 16;
@@ -47,9 +48,7 @@ impl KvOffloadInner {
                 let src = &rx[p.rx_idx * page_bytes..(p.rx_idx + 1) * page_bytes];
                 let dst = layer.host_arena.ensure_page_mut(p.page_id);
                 dst.copy_from_slice(src);
-                if p.page_id < layer.page_in_host.len() {
-                    layer.page_in_host[p.page_id] = true;
-                }
+                layer.table.mark_mirrored(p.page_id);
             }
         }
         Ok(())
@@ -156,7 +155,9 @@ impl KvOffloadCache {
         let pages_per_blk = inner.block_size / KV_PAGE_TOKENS;
         for layer in inner.layers.iter_mut().flatten() {
             for &blk in blocks {
-                layer.invalidate_pages(blk as usize * pages_per_blk, pages_per_blk);
+                layer
+                    .table
+                    .invalidate_pages(blk as usize * pages_per_blk, pages_per_blk);
             }
         }
     }
@@ -213,10 +214,10 @@ impl KvOffloadCache {
             let inner_ref = &mut *inner;
             let layer = inner_ref.layers[layer_idx].as_mut().unwrap();
             layer.ensure_page_capacity(needed_pages, &device)?;
-            layer.next_pin_epoch();
+            layer.table.next_pin_epoch();
 
             // 1) Pin sink pages + recent tail window (bounded to keep headroom for writes).
-            let tail_pin_budget = PIN_TAIL_PAGES.min(layer.gpu_slots / 4);
+            let tail_pin_budget = PIN_TAIL_PAGES.min(layer.table.num_slots() / 4);
             for (seq_idx, bt) in meta.host_block_tables.iter().enumerate() {
                 let kv_len = meta.host_context_lens[seq_idx];
                 let total_seq_pages = kv_len.div_ceil(KV_PAGE_TOKENS);
@@ -225,14 +226,14 @@ impl KvOffloadCache {
                     let tok = p * KV_PAGE_TOKENS;
                     let blk = bt[tok / block_size] as usize;
                     let page_id = blk * pages_per_blk + (tok % block_size) / KV_PAGE_TOKENS;
-                    layer.pin_page(page_id);
+                    layer.table.pin_page(page_id);
                 }
                 let tail_start = total_seq_pages.saturating_sub(tail_pin_budget);
                 for p in tail_start..total_seq_pages {
                     let tok = p * KV_PAGE_TOKENS;
                     let blk = bt[tok / block_size] as usize;
                     let page_id = blk * pages_per_blk + (tok % block_size) / KV_PAGE_TOKENS;
-                    layer.pin_page(page_id);
+                    layer.table.pin_page(page_id);
                 }
             }
 
@@ -247,25 +248,28 @@ impl KvOffloadCache {
                     let page_id = blk * pages_per_blk + off_blk / KV_PAGE_TOKENS;
                     let off4 = off_blk % KV_PAGE_TOKENS;
 
-                    let gpu_slot = if layer.host_gpu_slot_of[page_id] >= 0 {
-                        let s = layer.host_gpu_slot_of[page_id] as usize;
-                        layer.slot_pin_epoch[s] = layer.pin_epoch;
-                        layer.slot_ref[s] = 1;
+                    let gpu_slot = if let Some(s) = layer.table.slot_of(page_id) {
+                        layer.table.pin_slot(s);
                         s
                     } else {
-                        let gpu_slot = if let Some((s, _)) = layer.acquire_slot(false, &stats) {
+                        let gpu_slot = if let Some((s, evicted)) = layer.table.acquire_slot(false) {
+                            if evicted.is_some() {
+                                stats.evictions.fetch_add(1, Ordering::Relaxed);
+                            }
                             s
                         } else {
                             // All unpinned slots are unmirrored: evict one and synchronously mirror it first.
                             let (s, evicted) = layer
-                                .acquire_slot(true, &stats)
+                                .table
+                                .acquire_slot(true)
                                 .ok_or_else(|| {
                                     Error::Msg(format!(
                                         "kv-offload: GPU resident pool exhausted ({} slots) during write of {total_q} tokens; increase --gpu-kv-mb or lower --max-prefill-chunk-tokens",
-                                        layer.gpu_slots
+                                        layer.table.num_slots()
                                     ))
                                 })?;
                             if let Some(ev_pid) = evicted {
+                                stats.evictions.fetch_add(1, Ordering::Relaxed);
                                 compute_stream
                                     .context()
                                     .bind_to_thread()
@@ -282,15 +286,15 @@ impl KvOffloadCache {
                                 };
                                 cu_check(rc, "cuMemcpyDtoHAsync_v2(evict_unmirrored)")?;
                                 compute_stream.synchronize().map_err(Error::wrap)?;
-                                layer.page_in_host[ev_pid] = true;
+                                layer.table.mark_mirrored(ev_pid);
                                 stats
                                     .d2h_bytes
                                     .fetch_add(page_bytes as u64, Ordering::Relaxed);
                             }
                             s
                         };
-                        layer.bind_slot(page_id, gpu_slot);
-                        if off4 != 0 && layer.page_in_host[page_id] {
+                        layer.table.bind_slot(page_id, gpu_slot);
+                        if off4 != 0 && layer.table.is_mirrored(page_id) {
                             reopen_uploads.push((page_id, gpu_slot));
                         }
                         gpu_slot
@@ -529,26 +533,27 @@ impl KvOffloadCache {
             let mut promoted = 0usize;
             for (stage_idx, &pid_i32) in unique_miss_ids.iter().enumerate() {
                 let pid = pid_i32 as usize;
-                if pid >= layer.miss_streak.len() || layer.host_gpu_slot_of[pid] >= 0 {
+                let Some(streak) = layer.table.record_miss(pid) else {
                     continue;
-                }
-                let streak = layer.miss_streak[pid].saturating_add(1);
-                layer.miss_streak[pid] = streak;
-                let should_promote = !layer.free_slots.is_empty() || streak >= 2;
+                };
+                let should_promote = layer.table.has_free_slots() || streak >= 2;
                 if !should_promote || promoted >= MAX_PROMOTIONS_PER_STEP {
                     continue;
                 }
-                let Some((dst_slot, _evicted)) = layer.acquire_slot(false, &stats) else {
+                let Some((dst_slot, evicted)) = layer.table.acquire_slot(false) else {
                     break;
                 };
+                if evicted.is_some() {
+                    stats.evictions.fetch_add(1, Ordering::Relaxed);
+                }
                 let src_ptr = kv_stage_ptr + (stage_idx * page_bytes) as u64;
                 let dst_ptr = layer.gpu_pool_ptr + (dst_slot * page_bytes) as u64;
                 let rc = unsafe {
                     sys::cuMemcpyDtoDAsync_v2(dst_ptr, src_ptr, page_bytes, copy_stream_raw)
                 };
                 cu_check(rc, "cuMemcpyDtoDAsync_v2(promote)")?;
-                layer.bind_slot(pid, dst_slot);
-                layer.slot_pin_epoch[dst_slot] = 0;
+                layer.table.bind_slot(pid, dst_slot);
+                layer.table.unpin_slot(dst_slot);
                 promoted += 1;
             }
             if promoted > 0 {

@@ -51,7 +51,7 @@ pub(crate) fn staging_key(stacks: &(Arc<QTensor>, Arc<QTensor>, Arc<QTensor>)) -
 /// at a time, all shapes can alias a single 16-slot pool (~40 MiB) at 256-byte aligned offsets,
 /// with cross-shape fence waits ensuring prior readers finish before another shape overwrites.
 struct SharedStagingPool {
-    slab: super::slab::Slab,
+    slab: crate::memory::slab::Slab,
     offsets: [usize; 3],
 }
 
@@ -104,7 +104,7 @@ impl StagingRings {
         let p1 = align4k(len * max_proj_bytes[1] + 65_536);
         let p2 = align4k(len * max_proj_bytes[2] + 65_536);
         let total = p0 + p1 + p2;
-        let slab = super::slab::Slab::new(device, total)?;
+        let slab = crate::memory::slab::Slab::new(device, total)?;
         info!(
             "--pcie-frac: unified staging pool {:.1} MiB ({len} slots shared across all quant shapes)",
             total as f64 / (1024.0 * 1024.0)
@@ -294,7 +294,7 @@ pub(super) fn alloc_bank(
 /// can be lent out later. Falls back to its own allocation when the slab cannot take the range.
 pub(crate) fn alloc_bank_in(
     cs: &CopyStream,
-    slab: Option<&super::slab::Slab>,
+    slab: Option<&crate::memory::slab::Slab>,
     stacks: &(Arc<QTensor>, Arc<QTensor>, Arc<QTensor>),
     first: usize,
     len: usize,
