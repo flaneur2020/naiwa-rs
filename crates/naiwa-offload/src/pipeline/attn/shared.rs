@@ -6,6 +6,7 @@ use candle_core::cuda::cudarc::driver::{sys, CudaEvent, CudaStream};
 use candle_core::{DType, Device, Error, Result, Tensor};
 use naiwa_attn::qwen4_exp as kernels;
 
+use crate::pipeline::cuda_ops;
 use crate::transport::PinnedHostBuf;
 
 use super::channel::{MappedCmdRing, MappedDoorbell};
@@ -58,15 +59,11 @@ impl KvOffloadShared {
         dtype: DType,
         device: &Device,
     ) -> Result<Self> {
-        let cuda_dev = device.as_cuda_device()?;
-        let cstream = cuda_dev.cuda_stream();
-        let ctx = cstream.context();
-        ctx.bind_to_thread().map_err(Error::wrap)?;
-        let copy_stream = ctx.new_stream().map_err(Error::wrap)?;
-        let ev_flags = Some(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING);
-        let kv_stage_done = ctx.new_event(ev_flags).map_err(Error::wrap)?;
-        let compute_layer_done = ctx.new_event(ev_flags).map_err(Error::wrap)?;
-        let d2h_done = ctx.new_event(ev_flags).map_err(Error::wrap)?;
+        let cstream = cuda_ops::bind_compute_stream(device)?;
+        let copy_stream = cstream.context().new_stream().map_err(Error::wrap)?;
+        let kv_stage_done = cuda_ops::new_event(&cstream)?;
+        let compute_layer_done = cuda_ops::new_event(&cstream)?;
+        let d2h_done = cuda_ops::new_event(&cstream)?;
 
         let max_stage_pages = offload_cfg.max_stage_pages.max(512);
         let page_bytes = geom.page_bytes(dtype);

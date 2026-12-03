@@ -15,8 +15,8 @@ use crate::memory::{
     alloc_bank_in, slot_bytes_from_stack, CachedLayer, LayerCache, LayerState, LayerTransport,
     LayerWeights, Layers, Slot, StagingRings, MAX_DECODE_ROWS,
 };
-use crate::pipeline::prefill::{PrefillStream, PrefillStreams};
-use crate::pipeline::{CachedExperts, CpuExperts};
+use super::prefill::{PrefillStream, PrefillStreams};
+use super::{CachedExperts, CpuExperts};
 use crate::stats;
 use crate::transport::{CopyDone, CopyStreams, LookaheadChannel, PassCell};
 use naiwa_quant::{ExpertLoadRequest, MoEExperts, RoutedExperts, RoutedExpertsProvider};

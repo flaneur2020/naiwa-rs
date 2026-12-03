@@ -2,13 +2,12 @@
 
 use std::sync::atomic::Ordering;
 
-use candle_core::cuda::cudarc::driver::sys;
 use candle_core::{DType, Device, Error, Result, Tensor};
 
-use crate::transport::cu_check;
+use crate::pipeline::cuda_ops;
 
+use super::cache::{KvOffloadCache, KvOffloadInner};
 use super::config::KV_PAGE_TOKENS;
-use super::manager::{KvOffloadCache, KvOffloadInner};
 
 impl KvOffloadInner {
     /// Copy a single page synchronously from GPU `gpu_pool[slot]` into `HostKvArena[page_id]`
@@ -20,22 +19,21 @@ impl KvOffloadInner {
         slot: usize,
     ) -> Result<()> {
         self.drain_pending_d2h()?;
-        let cuda_dev = self.shared.device.as_cuda_device()?;
-        let compute_stream = cuda_dev.cuda_stream();
-        compute_stream
-            .context()
-            .bind_to_thread()
-            .map_err(Error::wrap)?;
+        let compute_stream = cuda_ops::bind_compute_stream(&self.shared.device)?;
         let page_bytes = self.shared.page_bytes;
         let layer = self.layers[layer_idx]
             .as_mut()
             .ok_or_else(|| Error::Msg(format!("missing offload KV layer {layer_idx}")))?;
         let src_ptr = layer.gpu_pool_ptr + (slot * page_bytes) as u64;
-        let rx_ptr = self.shared.pinned_rx.raw_ptr() as *mut core::ffi::c_void;
-        let rc = unsafe {
-            sys::cuMemcpyDtoHAsync_v2(rx_ptr, src_ptr, page_bytes, compute_stream.cu_stream())
-        };
-        cu_check(rc, "cuMemcpyDtoHAsync_v2(sync_single)")?;
+        unsafe {
+            cuda_ops::memcpy_d2h_async(
+                self.shared.pinned_rx.raw_ptr(),
+                src_ptr,
+                page_bytes,
+                &compute_stream,
+                "cuMemcpyDtoHAsync_v2(sync_single)",
+            )?;
+        }
         compute_stream.synchronize().map_err(Error::wrap)?;
         let src = &self.shared.pinned_rx.as_slice()[..page_bytes];
         layer.host_arena.ensure_page_mut(page_id).copy_from_slice(src);

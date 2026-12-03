@@ -41,8 +41,8 @@ pub struct PrefillStream {
     /// `--prefill-split g`: the layer's experts are consumed in `g` sub-ranges (M34 S2). 1 is the whole layer.
     pub(super) split: usize,
     pub(super) act: Activation,
-    pub(in crate::pipeline::prefill) layers: RwLock<Vec<Option<HostStacks>>>,
-    pub(in crate::pipeline::prefill) bufs: Vec<Mutex<LayerBuf>>,
+    pub(in crate::pipeline::moe::prefill) layers: RwLock<Vec<Option<HostStacks>>>,
+    pub(in crate::pipeline::moe::prefill) bufs: Vec<Mutex<LayerBuf>>,
     /// `--prefill-depth`: the most buffers the plan may use.
     pub(super) depth: usize,
     /// The memory plan in force (buffers and prompt step), from warmup and re-checked at the first long chunk.
@@ -53,7 +53,7 @@ pub struct PrefillStream {
     pub(super) checked: AtomicBool,
     /// Chunks shorter than this stay on the CPU.
     min_tokens: usize,
-    pub(in crate::pipeline::prefill) peak: Mutex<Peak>,
+    pub(in crate::pipeline::moe::prefill) peak: Mutex<Peak>,
     last_entry: Mutex<Option<Instant>>,
     pub(super) slab: Option<Arc<crate::memory::slab::Slab>>,
     pub(super) cache: Option<Arc<crate::memory::Layers>>,
@@ -200,7 +200,7 @@ impl PrefillStream {
             return Ok(None);
         }
         if layer == 0 && !self.borrows() {
-            crate::pipeline::quiesce(true);
+            crate::pipeline::moe::quiesce(true);
         }
         self.begin_chunk(layer)?;
 

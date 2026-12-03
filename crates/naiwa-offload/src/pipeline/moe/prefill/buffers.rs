@@ -169,7 +169,7 @@ impl PrefillStream {
         let stride = self.current().stride.max(1);
         let span = (self.layer_bytes() + (2 << 20) - 1) & !((2 << 20) - 1);
         let loaned = stride * span;
-        crate::pipeline::enter_prefill_loan(
+        crate::pipeline::moe::enter_prefill_loan(
             cache,
             &self.borrow_gate,
             &self.copy,

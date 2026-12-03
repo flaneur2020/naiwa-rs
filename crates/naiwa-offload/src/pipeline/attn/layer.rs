@@ -2,10 +2,11 @@
 //! to device tensors (`gpu_pool`, `gpu_slot_of`) and async promotion synchronization.
 
 use candle_core::cuda::cudarc::driver::{sys, CudaEvent};
-use candle_core::{DType, Device, Error, Result, Tensor};
+use candle_core::{DType, Device, Result, Tensor};
 use naiwa_attn::qwen4_exp as kernels;
 
 use crate::memory::{HostPageArena, PageSlotTable};
+use crate::pipeline::cuda_ops;
 
 use super::channel::MappedCmdRing;
 use super::config::{KvGeometry, KV_PAGE_TOKENS};
@@ -36,12 +37,8 @@ impl KvLayerOffload {
         dtype: DType,
         device: &Device,
     ) -> Result<Self> {
-        let cuda_dev = device.as_cuda_device()?;
-        let cstream = cuda_dev.cuda_stream();
-        let ctx = cstream.context();
-        let promo_done = ctx
-            .new_event(Some(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING))
-            .map_err(Error::wrap)?;
+        let cstream = device.as_cuda_device()?.cuda_stream();
+        let promo_done = cuda_ops::new_event(&cstream)?;
         let gpu_pool = Tensor::zeros(
             (
                 gpu_slots,
