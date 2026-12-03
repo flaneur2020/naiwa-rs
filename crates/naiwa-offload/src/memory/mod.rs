@@ -19,17 +19,17 @@
 //! # Lock Ordering & Synchronization Invariants (MoE cache)
 //!
 //! 1. **Lock hierarchy (strict DAG):**
-//!    `BorrowGate::access` → `Layers::lent` → `LayerCache::state` → `Slot::storage`.
+//!    `BorrowGate::access` → `Layers::lent` → `LayerCache::state` → `Slot::storage` → `RwLock<SlotBuf>`.
 //!    - `StagingRing` is independent and must never be acquired while holding `LayerCache::state`.
-//!    - `memory::wait_for_readers` must **never** be called while holding `LayerCache::state`
-//!      (a background fill holding an `Arc<SlotBuf>` needs `state` to finish).
+//!    - Writers (`SlotHandle::write`) must **never** acquire write access while holding `LayerCache::state`
+//!      (they clear `slot.buf = None` first, drop `state`, then acquire `write()`).
 //!    - Token-thread callers (`promote_staged`) must use `BorrowGate::try_lock_access()` and stand
-//!      down if contended, never blocking on a lookahead fill spinning in `wait_for_readers`.
+//!      down if contended, never blocking behind a lookahead fill.
 //! 2. **Stream ordering:**
 //!    - Preload completion (`Fence::wait_compute_if_armed`) is waited before resident compute.
 //!    - Resident experts run before `wait_staging`; staged experts run after `wait_staging`.
 //!    - Read fences (`Fence::record_compute`) are recorded after kernels reading a slot are
-//!      enqueued and before any `Arc<SlotBuf>` is dropped.
+//!      enqueued and before any [`SlotRead`] lease is dropped.
 
 pub mod attn;
 pub(crate) mod host_arena;
@@ -53,7 +53,7 @@ pub(crate) use vram::trim_device_pool;
 pub use moe::Profile;
 pub(crate) use moe::{
     alloc_bank_in, expert, expert_range, host_weights, profile, resident, slot_bytes_from_stack,
-    staging_key, staging_ring_slots, streamed_misses, wait_for_readers, Bank, CachedLayer,
-    LayerCache, LayerState, LayerTransport, LayerWeights, Layers, Projections, Slot, SlotBuf,
-    SlotData, SlotMemory, StagingRings, MAX_DECODE_ROWS, STAGING_RING_FIRST,
+    staging_key, staging_ring_slots, streamed_misses, Bank, CachedLayer, LayerCache, LayerState,
+    LayerTransport, LayerWeights, Layers, Projections, Slot, SlotData, SlotHandle, SlotMemory,
+    SlotRead, StagingRings, MAX_DECODE_ROWS, STAGING_RING_FIRST,
 };

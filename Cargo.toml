@@ -43,7 +43,7 @@ libc = "0.2"
 memmap2 = "0.9"
 mimalloc = "0.1"
 minijinja = "2.24"
-parking_lot = "0.12"
+parking_lot = { version = "0.12", features = ["arc_lock"] }
 rand = "0.9"
 rayon = "1.12"
 serde = { version = "1.0", features = ["derive"] }

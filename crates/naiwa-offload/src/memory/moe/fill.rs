@@ -12,7 +12,7 @@ use crate::transport::{DmaEngine, Fence};
 
 use super::cache_policy::{fill_candidate, lru_victim, top_k_ids, union_by_votes};
 use super::{
-    expert_qtensor_on_device, expert_range, CachedLayer, Projections, SlotBuf, SlotData,
+    expert_qtensor_on_device, expert_range, CachedLayer, Projections, SlotBuf, SlotData, SlotHandle,
 };
 
 impl CachedLayer {
@@ -92,10 +92,10 @@ impl CachedLayer {
             Some(dma) => self.upload_in_place(dma, expert_id, slot, sync),
             None => self.expert_weights(expert_id).map(|w| {
                 w.map(|proj| {
-                    Arc::new(SlotBuf {
+                    Arc::new(parking_lot::RwLock::new(SlotBuf {
                         data: SlotData::Owned(proj),
                         fence: Fence::noop(),
-                    })
+                    }))
                 })
             }),
         };
@@ -142,7 +142,7 @@ impl CachedLayer {
         expert_id: usize,
         slot: usize,
         sync: bool,
-    ) -> candle_core::Result<Option<Arc<SlotBuf>>> {
+    ) -> candle_core::Result<Option<SlotHandle>> {
         let Some((gate, up, down)) = self.weights.cpu.expert_qtensors() else {
             return Ok(None);
         };
@@ -151,13 +151,13 @@ impl CachedLayer {
             Arc::clone(&st.slots[slot].storage)
         };
         let entry = storage.lock();
-        let Some(buf) = entry.as_ref() else {
+        let Some(handle) = entry.as_ref() else {
             return Ok(None); // lent
         };
+        let buf = handle.write();
         let SlotData::Banked { memory, .. } = &buf.data else {
             return Ok(None);
         };
-        super::wait_for_readers(buf);
         let (g, u, d) = (gate.data()?, up.data()?, down.data()?);
         let parts = [
             (memory[0].span(), &g[expert_range(&gate, expert_id)?]),
@@ -173,6 +173,7 @@ impl CachedLayer {
             // SAFETY: sources are page-locked stacks outliving the copies; caller records batch completion.
             unsafe { dma.queue_async(&buf.fence, &parts)? };
         }
+        drop(buf);
         if crate::stats::schedule::enabled() {
             let bytes = parts.iter().map(|(_, src)| src.len() as u64).sum();
             let tick = self.cache.state.lock().unwrap().tick;
@@ -185,7 +186,7 @@ impl CachedLayer {
                 Some(slot),
             );
         }
-        Ok(Some(Arc::clone(buf)))
+        Ok(Some(Arc::clone(handle)))
     }
 
     /// Predict this layer's routed experts for CPU activation `x` (`[rows, hidden]`).

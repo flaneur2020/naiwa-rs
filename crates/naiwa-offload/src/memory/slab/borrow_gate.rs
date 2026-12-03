@@ -21,7 +21,7 @@ impl BorrowGate {
     }
 
     /// Non-blocking [`Self::lock_access`] for token-thread callers (e.g. promotion) that must
-    /// never block behind a lookahead fill spinning in `wait_for_readers`.
+    /// never block behind a lookahead fill waiting on a slot write lock.
     #[inline]
     pub(crate) fn try_lock_access(&self) -> Option<MutexGuard<'_, ()>> {
         self.access.try_lock().ok()

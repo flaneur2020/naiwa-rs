@@ -1,21 +1,21 @@
 //! Slot storage, quantized bank views (`SlotMemory`), and per-layer slot state for the MoE cache.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use candle_core::quantized::QTensor;
+use parking_lot::{ArcRwLockReadGuard, RawRwLock, RwLock};
 
 #[cfg(not(feature = "cuda"))]
 use crate::transport::DeviceSpan;
 use crate::transport::Fence;
 
-/// Block until `owner` is the only reference to its value (every reader has dropped its clone and
-/// recorded its [`Fence`]).
-pub(crate) fn wait_for_readers<T>(owner: &Arc<T>) {
-    while Arc::strong_count(owner) > 1 {
-        std::thread::sleep(Duration::from_micros(50));
-    }
-}
+/// Shared handle to a [`SlotBuf`] synchronized by an `RwLock` (multiple concurrent GPU readers,
+/// exclusive writer before DMA overwrite or slab loan).
+pub(crate) type SlotHandle = Arc<RwLock<SlotBuf>>;
+
+/// Owned reader lease on a [`SlotBuf`]; prevents any writer from overwriting the slot's VRAM
+/// until the reader has queued its kernels, recorded its [`Fence`], and dropped this lease.
+pub(crate) type SlotRead = ArcRwLockReadGuard<RawRwLock, SlotBuf>;
 
 #[cfg(feature = "cuda")]
 mod cuda_slot {
@@ -196,11 +196,11 @@ impl SlotMemory {
 pub(crate) struct Slot {
     /// Reserved (weights copying) or published expert; `None` = empty.
     pub(crate) expert: Option<usize>,
-    /// Published contents. Readers clone this `Arc` under the state lock, so a later fill never
-    /// changes what an in-flight token computes with.
-    pub(crate) buf: Option<Arc<SlotBuf>>,
+    /// Published contents. Readers acquire a [`SlotRead`] under the state lock, so a later fill
+    /// waits on the `RwLock` until in-flight readers finish fencing and drop their leases.
+    pub(crate) buf: Option<SlotHandle>,
     /// Copy-stream mode: the slot's permanent buffer; `None` while lent.
-    pub(crate) storage: Arc<parking_lot::Mutex<Option<Arc<SlotBuf>>>>,
+    pub(crate) storage: Arc<parking_lot::Mutex<Option<SlotHandle>>>,
     /// `tick` of the last decode hit or fill; drives LRU replacement.
     pub(crate) last_use: u64,
 }
@@ -294,21 +294,24 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use super::wait_for_readers;
+    use parking_lot::RwLock;
 
     #[test]
-    fn wait_for_readers_returns_once_clones_are_dropped() {
-        let owner = Arc::new(());
-        let reader = Arc::clone(&owner);
-        let t = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(20));
-            drop(reader);
-        });
+    fn writer_waits_for_slot_read_guards_to_drop() {
+        let slot = Arc::new(RwLock::new(42u32));
+        let r1 = RwLock::read_arc_recursive(&slot);
+        let r2 = RwLock::read_arc_recursive(&slot);
+        assert_eq!(*r1, 42);
+        let writer_slot = Arc::clone(&slot);
         let start = Instant::now();
-        wait_for_readers(&owner);
-        assert!(start.elapsed() >= Duration::from_millis(15));
-        assert_eq!(Arc::strong_count(&owner), 1);
-        t.join().unwrap();
-        wait_for_readers(&owner);
+        let t = std::thread::spawn(move || {
+            *writer_slot.write() = 99;
+            start.elapsed()
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        drop((r1, r2));
+        let waited = t.join().unwrap();
+        assert!(waited >= Duration::from_millis(15));
+        assert_eq!(*slot.read(), 99);
     }
 }

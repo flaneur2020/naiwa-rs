@@ -27,10 +27,10 @@ fn published_slot(expert: usize, last_use: u64) -> Slot {
         down: qt,
     };
     let mut s = slot(Some(expert), last_use);
-    s.buf = Some(Arc::new(SlotBuf {
+    s.buf = Some(Arc::new(parking_lot::RwLock::new(SlotBuf {
         data: SlotData::Owned(proj),
         fence: Fence::noop(),
-    }));
+    })));
     s
 }
 

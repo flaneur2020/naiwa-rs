@@ -15,4 +15,4 @@ pub(crate) use gpu::Gpu;
 pub(crate) use preload::Preload;
 pub(crate) use route::{Route, RoutePlan};
 
-pub(crate) type Hit = (std::sync::Arc<crate::memory::SlotBuf>, usize, f32);
+pub(crate) type Hit = (crate::memory::SlotRead, usize, f32);

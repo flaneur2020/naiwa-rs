@@ -81,8 +81,8 @@ impl Route {
             )
         };
 
-        let mut resident: Vec<Vec<Hit>> = vec![Vec::new(); rows];
-        let staged: Vec<Vec<Hit>> = vec![Vec::new(); rows];
+        let mut resident: Vec<Vec<Hit>> = (0..rows).map(|_| Vec::new()).collect();
+        let staged: Vec<Vec<Hit>> = (0..rows).map(|_| Vec::new()).collect();
         let mut misses: Vec<Vec<(u32, f32)>> = vec![Vec::new(); rows];
         let trace_enabled = crate::config::diag().work_trace;
         let mut work_trace = None;
@@ -117,7 +117,14 @@ impl Route {
                         .slots
                         .iter()
                         .position(|s| s.expert == Some(id as usize) && s.buf.is_some())
-                        .map(|slot| (slot, st.slots[slot].buf.clone().unwrap()));
+                        .map(|slot| {
+                            (
+                                slot,
+                                parking_lot::RwLock::read_arc_recursive(
+                                    st.slots[slot].buf.as_ref().unwrap(),
+                                ),
+                            )
+                        });
                     match found {
                         Some((slot, buf)) => {
                             st.slots[slot].last_use = tick;

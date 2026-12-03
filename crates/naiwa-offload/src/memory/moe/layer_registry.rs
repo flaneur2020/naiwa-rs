@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, Weak};
 use parking_lot::RwLock;
 use tracing::{debug, warn};
 
-use super::{CachedLayer, SlotBuf, SlotData};
+use super::{CachedLayer, SlotData, SlotHandle};
 
 /// Every cached layer of one model, by decoder-layer index.
 /// Weak references: the model owns the layers, not this index.
@@ -43,17 +43,17 @@ impl Layers {
 
     /// Empty every slot whose bank overlaps `[base, end)`, and report how many were emptied.
     ///
-    /// Three-phase protocol to respect lock ordering (`access -> lent -> state -> storage`, and
-    /// `wait_for_readers` never under `state`):
+    /// Three-phase protocol to respect lock ordering (`access -> lent -> state -> storage -> RwLock`,
+    /// never calling `write()` under `state`):
     /// 1. Under `state` + `storage`, take overlapping slot buffers out and clear metadata.
-    /// 2. With all locks released, `wait_for_readers` on every taken buffer.
+    /// 2. With all locks released, acquire `write()` on every taken buffer so in-flight readers drop.
     /// 3. Return the buffers to their slots and clear metadata a second time so an in-flight fill
     ///    that raced phase 1 cannot leave a stale reservation pointing at overwritten bytes.
     pub(crate) fn empty_range(&self, base: u64, end: u64) -> usize {
         let layers = self.all();
         let mut ledger = self.lent.lock().unwrap();
         ledger.clear();
-        let mut held: Vec<(usize, usize, Arc<SlotBuf>)> = Vec::new();
+        let mut held: Vec<(usize, usize, SlotHandle)> = Vec::new();
         let mut skipped = 0usize;
         for (li, layer) in layers.iter().enumerate() {
             let mut state = layer.cache.state.lock().unwrap();
@@ -66,6 +66,7 @@ impl Layers {
                         }
                         continue;
                     };
+                    let buf = buf.read();
                     let SlotData::Banked { memory, .. } = &buf.data else {
                         continue;
                     };
@@ -89,9 +90,9 @@ impl Layers {
                 held.push((li, si, buf));
             }
         }
-        // Phase 2: wait for readers/fills with no lock held.
+        // Phase 2: wait for in-flight readers with no lock held.
         for (_, _, buf) in &held {
-            super::wait_for_readers(buf);
+            let _ = buf.write();
         }
         let emptied = held.len();
         if skipped > 0 {
@@ -106,6 +107,7 @@ impl Layers {
                     let Some(buf) = storage.as_ref() else {
                         continue;
                     };
+                    let buf = buf.read();
                     let SlotData::Banked { memory, .. } = &buf.data else {
                         continue;
                     };

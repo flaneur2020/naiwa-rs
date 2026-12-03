@@ -30,8 +30,8 @@ pub use profile::Profile;
 #[cfg(test)]
 pub(in crate::memory::moe) use slot::slot_bytes_from_qtensor;
 pub(crate) use slot::{
-    slot_bytes_from_stack, wait_for_readers, Bank, Projections, Slot, SlotBuf, SlotData,
-    SlotMemory,
+    slot_bytes_from_stack, Bank, Projections, Slot, SlotBuf, SlotData, SlotHandle, SlotMemory,
+    SlotRead,
 };
 pub(crate) use staging::{
     alloc_bank_in, staging_key, staging_ring_slots, StagingRings, STAGING_RING_FIRST,

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use crate::stats;
 
-use super::{CachedLayer, SlotBuf, SlotData};
+use super::{CachedLayer, SlotData, SlotHandle, SlotRead};
 
 impl CachedLayer {
     #[inline]
@@ -23,11 +23,11 @@ impl CachedLayer {
 
     /// Promote this step's staged experts into the cache, up to `NAIWA_PROMOTE_MAX` per layer per step.
     ///
-    /// Consumes `staged` by value so every staging-ring `Arc<SlotBuf>` is dropped before the step
-    /// returns (making cross-step refcount retention impossible by construction).
+    /// Consumes `staged` by value so every staging-ring [`SlotRead`] lease is dropped before the
+    /// step returns (making cross-step lease retention impossible by construction).
     pub(crate) fn promote_staged(
         &self,
-        mut staged: Vec<(u32, Arc<SlotBuf>)>,
+        mut staged: Vec<(u32, SlotRead)>,
     ) -> candle_core::Result<usize> {
         let cap = Self::promote_cap();
         // Sort by expert id so promotion is a deterministic function of demand.
@@ -101,11 +101,12 @@ impl CachedLayer {
                 let st = self.cache.state.lock().unwrap();
                 Arc::clone(&st.slots[slot].storage)
             };
-            let copied: candle_core::Result<Arc<SlotBuf>> = 'copy: {
+            let copied: candle_core::Result<Option<SlotHandle>> = 'copy: {
                 let entry = storage.lock();
-                let Some(dst) = entry.as_ref() else {
-                    break 'copy Ok(Arc::clone(src_buf));
+                let Some(dst_handle) = entry.as_ref() else {
+                    break 'copy Ok(None);
                 };
+                let dst = dst_handle.write();
                 match (&dst.data, &src_buf.data) {
                     (
                         SlotData::Banked { memory: dmem, .. },
@@ -134,14 +135,14 @@ impl CachedLayer {
                             }
                         }
                         dst.fence.record_compute(&self.weights.slot_device)?;
-                        Ok(Arc::clone(dst))
+                        Ok(Some(Arc::clone(dst_handle)))
                     }
-                    _ => Ok(Arc::clone(src_buf)),
+                    _ => Ok(None),
                 }
             };
             let mut st = self.cache.state.lock().unwrap();
             match copied {
-                Ok(buf) => {
+                Ok(Some(buf)) => {
                     let tick = st.tick;
                     let s = &mut st.slots[slot];
                     s.buf = Some(buf);
@@ -155,6 +156,9 @@ impl CachedLayer {
                         Some(slot),
                     );
                     promoted += 1;
+                }
+                Ok(None) => {
+                    st.slots[slot].expert = None;
                 }
                 Err(e) => {
                     st.slots[slot].expert = None;

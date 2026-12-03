@@ -11,7 +11,7 @@ use tracing::{debug, info};
 
 use crate::transport::{DmaEngine, Fence};
 
-use super::{expert_range, Bank, Projections, SlotBuf, SlotData, SlotMemory};
+use super::{expert_range, Bank, Projections, SlotBuf, SlotData, SlotHandle, SlotMemory};
 
 /// With `--pcie-frac`, a decode step DMAs its highest-weight misses into a staging ring shared
 /// by every layer of the model (Strata's `kStagingBlobs` shape), instead of a per-layer staging
@@ -61,11 +61,11 @@ struct SharedStagingPool {
 /// `acquire(n)` runs under the provider's staging-ring lock, so consecutive layers get disjoint slots even
 /// though all steps are on the token thread (the lock also covers a future multi-threaded
 /// caller). Round-robin keeps the reuse distance at one full revolution of the ring: by the
-/// time the cursor returns to a slot, several layers' readers have long recorded their fences,
-/// so `wait_for_readers` never spins in practice.
+/// time the cursor returns to a slot, several layers' readers have long recorded their fences and
+/// dropped their `SlotRead` leases, so `slot.write()` is uncontended in practice.
 /// Ring slots' `Bank.first` is `STAGING_RING_FIRST`, past every resident slot.
 pub(crate) struct StagingRing {
-    slots: Vec<Arc<SlotBuf>>,
+    slots: Vec<SlotHandle>,
     cursor: usize,
 }
 
@@ -153,8 +153,8 @@ impl StagingRings {
         for prev_ring in rings {
             let guard = prev_ring.lock().unwrap();
             for slot in &guard.slots {
-                super::wait_for_readers(slot);
-                dma.wait_fence(&slot.fence)?;
+                let buf = slot.write();
+                dma.wait_fence(&buf.fence)?;
             }
         }
         Ok(())
@@ -227,7 +227,7 @@ fn alloc_bank_pooled(
     first: usize,
     len: usize,
     device: &Device,
-) -> candle_core::Result<Vec<Arc<SlotBuf>>> {
+) -> candle_core::Result<Vec<SlotHandle>> {
     let borrow = |stack: &QTensor, offset: usize| {
         let dims = stack.shape().dims();
         let (n, k) = (dims[dims.len() - 2], dims[dims.len() - 1]);
@@ -248,13 +248,13 @@ fn alloc_bank_pooled(
         .zip(up_views)
         .zip(down_views)
         .map(|((g, u), d)| {
-            Ok(Arc::new(SlotBuf {
+            Ok(Arc::new(parking_lot::RwLock::new(SlotBuf {
                 data: SlotData::Banked {
                     bank: Arc::clone(&bank),
                     memory: [g, u, d],
                 },
                 fence: Fence::new(device)?,
-            }))
+            })))
         })
         .collect()
 }
@@ -274,21 +274,21 @@ impl StagingRing {
     }
 
     /// The `n` slots starting at `from`, wrapping past the end, in that order.
-    pub(crate) fn take<'a>(&'a self, from: usize, n: usize) -> Vec<&'a Arc<SlotBuf>> {
+    pub(crate) fn take<'a>(&'a self, from: usize, n: usize) -> Vec<&'a SlotHandle> {
         let len = self.slots.len();
         (0..n).map(|i| &self.slots[(from + i) % len]).collect()
     }
 }
 
 /// Allocate the device memory of slots `[first, first + len)` as one bank on the copy stream's
-/// device. The caller orders the copy stream after the allocation (`after_device_work`).
+/// device. The caller orders the copy stream after the allocation (`handoff_from_compute`).
 pub(super) fn alloc_bank(
     dma: &DmaEngine,
     stacks: &(Arc<QTensor>, Arc<QTensor>, Arc<QTensor>),
     first: usize,
     len: usize,
     device: &Device,
-) -> candle_core::Result<Vec<Arc<SlotBuf>>> {
+) -> candle_core::Result<Vec<SlotHandle>> {
     alloc_bank_in(dma, None, stacks, first, len, device)
 }
 
@@ -302,7 +302,7 @@ pub(crate) fn alloc_bank_in(
     first: usize,
     len: usize,
     device: &Device,
-) -> candle_core::Result<Vec<Arc<SlotBuf>>> {
+) -> candle_core::Result<Vec<SlotHandle>> {
     let storage = |stack: &QTensor| -> candle_core::Result<candle_core::quantized::cuda::QCudaStorage> {
         if let Some(slab) = slab {
             let dims = stack.shape().dims();
@@ -332,13 +332,13 @@ pub(crate) fn alloc_bank_in(
         .zip(up_views)
         .zip(down_views)
         .map(|((g, u), d)| {
-            Ok(Arc::new(SlotBuf {
+            Ok(Arc::new(parking_lot::RwLock::new(SlotBuf {
                 data: SlotData::Banked {
                     bank: Arc::clone(&bank),
                     memory: [g, u, d],
                 },
                 fence: Fence::new(device)?,
-            }))
+            })))
         })
         .collect()
 }
