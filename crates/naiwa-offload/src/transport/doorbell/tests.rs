@@ -1,9 +1,8 @@
-//! Doorbell tests: the D2H/H2D round trips, the result ring's backpressure and the preload
-//! handoff.
+//! Doorbell GPU round-trip and backpressure tests.
+
+use candle_core::{DType, Device, Tensor};
 
 use super::*;
-use crate::transport::copy_stream::{CopyDone, CopyStream};
-use candle_core::{DType, Device, Tensor};
 
 #[test]
 fn topk_doorbell_round_trips_ids_and_weights() {
@@ -21,19 +20,33 @@ fn topk_doorbell_round_trips_ids_and_weights() {
 }
 
 #[test]
-fn activation_doorbell_uses_seq_to_pick_the_ring_slot() {
+fn activation_doorbell_round_trips_and_drops_superseded() {
     let Ok(dev) = Device::new_cuda(0) else {
         return;
     };
     let Ok(Some(bell)) = ActivationDoorbell::acquire(&dev, 4) else {
         return;
     };
-    for seq in 0..3 {
-        let values: Vec<f32> = (0..4).map(|i| seq as f32 * 10.0 + i as f32).collect();
+    for expected in 0u32..3 {
+        let values: Vec<f32> = (0..4).map(|i| expected as f32 * 10.0 + i as f32).collect();
         let src = Tensor::from_vec(values.clone(), 4, &dev).unwrap();
-        bell.publish(&src, 4, seq).unwrap();
-        assert_eq!(bell.wait_publish(seq, 4).unwrap(), values);
+        let (sh, seq) = bell.publish(&src, 4).unwrap().expect("ring has space");
+        assert_eq!(seq, expected);
+        assert_eq!(sh.read(seq, 4).unwrap(), values);
     }
+    // Superseding: publish two jobs before reading the first -> first is skipped, second returns.
+    let v1 = vec![1.0f32, 2.0, 3.0, 4.0];
+    let v2 = vec![5.0f32, 6.0, 7.0, 8.0];
+    let (sh1, seq1) = bell
+        .publish(&Tensor::from_vec(v1, 4, &dev).unwrap(), 4)
+        .unwrap()
+        .unwrap();
+    let (sh2, seq2) = bell
+        .publish(&Tensor::from_vec(v2.clone(), 4, &dev).unwrap(), 4)
+        .unwrap()
+        .unwrap();
+    assert!(sh1.read(seq1, 4).is_none());
+    assert_eq!(sh2.read(seq2, 4).unwrap(), v2);
 }
 
 #[test]
@@ -46,12 +59,13 @@ fn result_doorbell_copies_host_payload_to_the_device() {
     };
     let dst = Tensor::zeros(4, DType::F32, &dev).unwrap();
     let values = [1.0f32, 2.0, 3.0, 4.0];
-    assert!(bell.publish(Some(&values), 1), "an empty ring always takes the payload");
-    bell.wait_copy(1, 4, &dst).unwrap();
+    let seq = bell.next_seq();
+    assert_eq!(seq, 1);
+    assert!(bell.publish(Some(&values), seq));
+    bell.wait_copy(seq, 4, &dst).unwrap();
     dev.synchronize().unwrap();
     assert_eq!(dst.to_vec1::<f32>().unwrap(), values);
-    // The copy kernel publishes `consumed` once it has read the slot out.
-    assert!(bell.consumed() >= 1, "consumed = {}", bell.consumed());
+    assert!(bell.consumed() >= seq, "consumed = {}", bell.consumed());
 }
 
 #[test]
@@ -64,42 +78,16 @@ fn result_doorbell_backpressure_waits_for_consumed_and_then_drops() {
     };
     let depth = bell.depth() as u32;
     let values = [1.0f32, 2.0, 3.0, 4.0];
-    // Fill the whole ring without ever queueing a copy: the slots are unpublished but their
-    // previous lap does not exist, so they are all free.
     for seq in 1..=depth {
-        assert!(bell.publish(Some(&values), seq), "seq {seq} is inside the first lap");
+        assert!(bell.publish(Some(&values), seq));
     }
-    // The next lap's first slot belongs to seq 1, which the device never consumed.
     assert!(
         !bell.publish(Some(&values), depth + 1),
         "a full ring must refuse the payload instead of overwriting an unread slot"
     );
-    // ... and the seq bump still happened, so the stream cannot hang waiting for it.
     let dst = Tensor::zeros(4, DType::F32, &dev).unwrap();
     bell.wait_copy(depth + 1, 4, &dst).unwrap();
     dev.synchronize().unwrap();
     assert!(bell.consumed() >= depth + 1);
-    // Slot 1 is consumed now, so the next lap is accepted again.
     assert!(bell.publish(Some(&values), depth + 2));
-}
-
-#[test]
-fn pass_cell_hands_the_latest_claim_to_the_consumer() {
-    let Ok(dev) = Device::new_cuda(0) else {
-        return;
-    };
-    let Ok(Some(cs)) = CopyStream::new(&dev) else {
-        return;
-    };
-    let cell = PassCell::new(std::sync::Arc::new(CopyDone::new(&cs).unwrap()));
-    assert_eq!(cell.wait_latest(&dev).unwrap(), None, "no claim, no CUDA work");
-
-    assert_eq!(cell.claim(&cs).unwrap(), 1);
-    dev.synchronize().unwrap();
-    assert_eq!(cell.wait_latest(&dev).unwrap(), Some(1));
-
-    assert_eq!(cell.claim(&cs).unwrap(), 2);
-    assert_eq!(cell.claimed(), 2);
-    dev.synchronize().unwrap();
-    assert_eq!(cell.wait_latest(&dev).unwrap(), Some(2));
 }

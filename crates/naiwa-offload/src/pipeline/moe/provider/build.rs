@@ -13,7 +13,7 @@ use crate::memory::{
     alloc_bank_in, slot_bytes_from_stack, CachedLayer, LayerCache, LayerState, LayerTransport,
     LayerWeights, Slot,
 };
-use crate::transport::{CopyDone, LookaheadChannel, PassCell};
+use crate::transport::{ActivationDoorbell, CopyDone, PassCell};
 
 use super::super::{CachedExperts, CpuExperts};
 use super::{attach_prefill, GpuCacheMoeProvider};
@@ -218,14 +218,14 @@ impl RoutedExpertsProvider for GpuCacheMoeProvider {
             None => None,
         };
         let lookahead_chan = if slot_device.is_cuda() && router.is_some() {
-            match LookaheadChannel::new(&slot_device, 5, hidden) {
+            match ActivationDoorbell::for_lookahead(&slot_device, 5, hidden) {
                 Ok(Some(c)) => Some(c),
                 Ok(None) => {
-                    debug!("expert cache: no mapped memory for the lookahead channel");
+                    debug!("expert cache: no mapped memory for the lookahead doorbell");
                     None
                 }
                 Err(e) => {
-                    debug!("expert cache: lookahead channel failed: {e}");
+                    debug!("expert cache: lookahead doorbell failed: {e}");
                     None
                 }
             }

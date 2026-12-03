@@ -16,7 +16,7 @@ use candle_core::{Device, Tensor};
 use naiwa_quant::{Activation, MoEExperts};
 
 use crate::stats;
-use crate::transport::{CopyDone, CopyStream, LookaheadChannel, PassCell, TopkDoorbell};
+use crate::transport::{ActivationDoorbell, CopyDone, CopyStream, PassCell, TopkDoorbell};
 
 use crate::memory::host_weights::PinnedStack;
 use crate::memory::slab::BorrowGate;
@@ -71,8 +71,8 @@ pub(crate) struct LayerTransport {
     pub(crate) staging_done: Option<Arc<CopyDone>>,
     /// Preload completion handoff between the lookahead thread and the token thread.
     pub(crate) preload: Option<PassCell>,
-    /// Advisory GPU -> host activation channel for lookahead prediction.
-    pub(crate) lookahead_chan: Option<Arc<LookaheadChannel>>,
+    /// Advisory GPU -> host activation doorbell for lookahead prediction.
+    pub(crate) lookahead_chan: Option<Arc<ActivationDoorbell>>,
     pub(crate) pcie_frac: f32,
     pub(crate) lookahead_swaps: usize,
     pub(crate) lookahead: bool,
@@ -131,7 +131,7 @@ impl CachedLayer {
     }
 
     #[inline]
-    pub(crate) fn lookahead_chan(&self) -> Option<&Arc<LookaheadChannel>> {
+    pub(crate) fn lookahead_chan(&self) -> Option<&Arc<ActivationDoorbell>> {
         self.transport.lookahead_chan.as_ref()
     }
 

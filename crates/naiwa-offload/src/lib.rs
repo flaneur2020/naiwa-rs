@@ -2,7 +2,7 @@
 //!
 //! Strict 3-layer unidirectional DAG (+ cross-cutting `config` / `stats`):
 //! - `transport` (L1): tensor-agnostic hardware async primitives (`cuda_ops`, `copy_stream`,
-//!   `device_mem`, `pinned`, unified `mapped`, `doorbell`, `activation_channel`, `executor`, `spin_pool`).
+//!   `device_mem`, `pinned`, unified `mapped`, `doorbell`, `executor`, `spin_pool`).
 //! - `memory`    (L2): general VRAM/host building blocks (`slab`, `host_arena`, `page_table`,
 //!   `host_pin`) and symmetric domain memory subsystems (`memory::moe`, `memory::attn`).
 //! - `pipeline`  (L3): symmetric staged execution pipelines:

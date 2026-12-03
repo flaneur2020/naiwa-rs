@@ -5,6 +5,7 @@
 //! ([`DeviceSpan`]), host byte slices, CUDA events, and streams. Quantized tensor / bank views
 //! live in Layer 2 (`memory::moe::slot::SlotMemory`).
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -450,6 +451,43 @@ mod stub {
 #[cfg(not(feature = "cuda"))]
 pub use stub::{CopyDone, CopyStream, ReadFence};
 
+/// Cross-thread completion handoff: pairs one persistent [`CopyDone`] event with a monotonic
+/// claim counter so the consumer waits for whatever completion was most recently recorded.
+pub struct PassCell {
+    done: Arc<CopyDone>,
+    claims: AtomicU32,
+}
+
+impl PassCell {
+    pub fn new(done: Arc<CopyDone>) -> Self {
+        Self {
+            done,
+            claims: AtomicU32::new(0),
+        }
+    }
+
+    /// Producer: record completion of every copy queued on `cs` so far, then publish the claim.
+    pub fn claim(&self, cs: &CopyStream) -> candle_core::Result<u32> {
+        self.done.record(cs)?;
+        Ok(self.claims.fetch_add(1, Ordering::AcqRel).wrapping_add(1))
+    }
+
+    /// Consumer: enqueue a GPU-side wait on `device`'s stream for the latest claim (no-op if none).
+    pub fn wait_latest(&self, device: &candle_core::Device) -> candle_core::Result<Option<u32>> {
+        let claims = self.claims.load(Ordering::Acquire);
+        if claims == 0 {
+            return Ok(None);
+        }
+        self.done.wait_on(device)?;
+        Ok(Some(claims))
+    }
+
+    #[cfg(all(test, feature = "cuda"))]
+    pub fn claimed(&self) -> u32 {
+        self.claims.load(Ordering::Acquire)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -471,5 +509,30 @@ mod tests {
         assert_eq!(Arc::strong_count(&owner), 1);
         t.join().unwrap();
         wait_for_readers(&owner);
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn pass_cell_hands_the_latest_claim_to_the_consumer() {
+        use super::{CopyDone, CopyStream, PassCell};
+        use candle_core::Device;
+
+        let Ok(dev) = Device::new_cuda(0) else {
+            return;
+        };
+        let Ok(Some(cs)) = CopyStream::new(&dev) else {
+            return;
+        };
+        let cell = PassCell::new(Arc::new(CopyDone::new(&cs).unwrap()));
+        assert_eq!(cell.wait_latest(&dev).unwrap(), None, "no claim, no CUDA work");
+
+        assert_eq!(cell.claim(&cs).unwrap(), 1);
+        dev.synchronize().unwrap();
+        assert_eq!(cell.wait_latest(&dev).unwrap(), Some(1));
+
+        assert_eq!(cell.claim(&cs).unwrap(), 2);
+        assert_eq!(cell.claimed(), 2);
+        dev.synchronize().unwrap();
+        assert_eq!(cell.wait_latest(&dev).unwrap(), Some(2));
     }
 }

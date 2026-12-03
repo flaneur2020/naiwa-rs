@@ -1,7 +1,7 @@
 //! Unified device-mapped pinned host memory owner and volatile host-polling helpers.
 //!
 //! Used by every zero-sync GPU↔CPU mapped channel in `naiwa-offload`:
-//! - MoE doorbells (`TopkDoorbell`, `ActivationDoorbell`, `ResultDoorbell`, `PayloadRing`)
+//! - MoE doorbells (`TopkDoorbell`, `ActivationDoorbell`, `ResultDoorbell`)
 //! - Attention KV offload channels (`MappedDoorbell`, `MappedCmdRing`)
 
 use std::ffi::c_void;

@@ -122,10 +122,10 @@ impl Executor {
         #[cfg(feature = "cuda")]
         if let Device::Cuda(dev) = device {
             cuda::take_error()?;
-            let chan = cuda::ensure_channel(dev, rows * cols)?;
-            let seq = chan.next_job();
+            let bell = cuda::ensure_channel(dev, rows * cols)?;
+            let seq = bell.next_seq();
             let len = rows * cols;
-            let done = cuda::SetFlag::new(Arc::clone(chan.doorbell()), seq);
+            let done = cuda::SetFlag::new(Arc::clone(&bell), seq);
             self.submit(Box::new(move || {
                 let mut done = done;
                 let result = compute();
@@ -151,7 +151,7 @@ impl Executor {
                 device: device.clone(),
                 rows,
                 cols,
-                inner: Inner::Running(cuda::Running { chan, seq, len }),
+                inner: Inner::Running(cuda::Running { bell, seq, len }),
             });
         }
         Ok(Pending {
@@ -249,48 +249,23 @@ mod cuda {
         }
     }
 
-    /// The engine-wide CPU-return channel: one result doorbell plus its seq allocator. Sized once
-    /// at warmup for the largest result window, so the decode path never allocates.
-    pub(super) struct Channel {
-        doorbell: Arc<ResultDoorbell>,
-        next: Mutex<u32>,
-    }
-
-    impl Channel {
-        pub(super) fn doorbell(&self) -> &Arc<ResultDoorbell> {
-            &self.doorbell
-        }
-
-        pub(super) fn max_n(&self) -> usize {
-            self.doorbell.max_n()
-        }
-
-        pub(super) fn next_job(&self) -> u32 {
-            let mut seq = self.next.lock().unwrap();
-            *seq = seq.wrapping_add(1);
-            *seq
-        }
-    }
-
-    /// The one channel, plus any earlier channel a queued wait kernel may still point at. Growth
-    /// only happens for the startup shape-check run, i.e. before warmup has sized the ring for the
-    /// real decode window.
-    static CHANNEL: Mutex<(Option<Arc<Channel>>, Vec<Arc<Channel>>)> =
+    /// The engine-wide CPU-return doorbell, plus any earlier instances a queued wait kernel may
+    /// still point at. Growth only happens before warmup has sized the ring for the decode window.
+    static CHANNEL: Mutex<(Option<Arc<ResultDoorbell>>, Vec<Arc<ResultDoorbell>>)> =
         Mutex::new((None, Vec::new()));
     static WARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     /// Allocate the mapped result ring now, for `max_n` f32 per job, so the decode path never
-    /// allocates one. A failure is a warmup error: the decode path has no fallback and must not
-    /// discover that at the first CPU miss.
+    /// allocates one.
     pub(super) fn warmup_channel(dev: &CudaDevice, max_n: usize) -> Result<()> {
         let _ = ensure_channel(dev, max_n)?;
         WARMED.store(true, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
-    /// The channel, grown to hold `min_n` f32 per job. Retired channels are kept alive because a
-    /// queued wait kernel may still hold their raw mapped pointers.
-    pub(super) fn ensure_channel(dev: &CudaDevice, min_n: usize) -> Result<Arc<Channel>> {
+    /// The channel, grown to hold `min_n` f32 per job. Retired doorbells are kept alive because
+    /// a queued wait kernel may still hold their raw mapped pointers.
+    pub(super) fn ensure_channel(dev: &CudaDevice, min_n: usize) -> Result<Arc<ResultDoorbell>> {
         let mut guard = CHANNEL.lock().unwrap();
         let (chan, retired) = &mut *guard;
         if let Some(current) = chan {
@@ -305,21 +280,17 @@ mod cuda {
                 );
             }
         }
-        // Headroom so a verify window a few rows larger does not allocate again.
         let want = min_n.max(chan.as_ref().map_or(0, |c| 2 * c.max_n()));
         let doorbell = ResultDoorbell::acquire(&Device::Cuda(dev.clone()), want)?
             .ok_or_else(|| Error::Msg("no mapped memory for the CPU-result doorbell".into()))?;
-        if let Some(old) = chan.replace(Arc::new(Channel {
-            doorbell: Arc::new(doorbell),
-            next: Mutex::new(0),
-        })) {
+        if let Some(old) = chan.replace(doorbell) {
             retired.push(old);
         }
         Ok(Arc::clone(chan.as_ref().expect("just set")))
     }
 
     pub(super) struct Running {
-        pub(super) chan: Arc<Channel>,
+        pub(super) bell: Arc<ResultDoorbell>,
         pub(super) seq: u32,
         pub(super) len: usize,
     }
@@ -380,11 +351,11 @@ mod cuda {
         rows: usize,
         cols: usize,
     ) -> Result<Tensor> {
-        let Running { chan, seq, len } = running;
+        let Running { bell, seq, len } = running;
         debug_assert_eq!(len, rows * cols);
         // SAFETY: fully overwritten by the copy kernel before anything reads it.
         let out = unsafe { Tensor::empty((rows, cols), DType::F32, &Device::Cuda(dev.clone()))? };
-        chan.doorbell().wait_copy(seq, len, &out)?;
+        bell.wait_copy(seq, len, &out)?;
         Ok(out)
     }
 }
