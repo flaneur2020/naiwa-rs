@@ -1,13 +1,13 @@
 //! `naiwa-offload`: edge heterogeneous MoE and sparse KV offloading engine.
 //!
 //! Strict 3-layer unidirectional DAG (+ cross-cutting `config` / `stats`):
-//! - `transport` (L1): hardware async primitives (copy stream, pinned/mapped host buffers, mapped
-//!   doorbells, CPU executor, spin pool).
+//! - `transport` (L1): tensor-agnostic hardware async primitives (`cuda_ops`, `copy_stream`,
+//!   `device_mem`, `pinned`, unified `mapped`, `doorbell`, `activation_channel`, `executor`, `spin_pool`).
 //! - `memory`    (L2): general VRAM/host building blocks (`slab`, `host_arena`, `page_table`,
-//!   `host_weights`) and domain memory subsystems (`moe` expert cache, staging rings, drafter pool).
-//! - `pipeline`  (L3): staged execution pipelines sharing `cuda_ops`:
-//!   - `pipeline::moe`  — MoE Decode (`stages/`) & Prefill (`prefill/`) pipelines + provider factory.
-//!   - `pipeline::attn` — Sparse KV Attention offload pipeline (`stages/`, `cache`, `snapshot`),
+//!   `host_pin`) and symmetric domain memory subsystems (`memory::moe`, `memory::attn`).
+//! - `pipeline`  (L3): symmetric staged execution pipelines:
+//!   - `pipeline::moe`  — MoE Decode (`stages/`) & Prefill (`prefill/`) + `provider/`.
+//!   - `pipeline::attn` — Sparse KV Attention offload (`channel`, `stages/`, `cache`, `snapshot`),
 //!     also re-exported at `crate::kv`.
 
 pub mod config;

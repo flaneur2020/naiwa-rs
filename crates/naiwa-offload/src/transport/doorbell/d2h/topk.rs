@@ -6,8 +6,8 @@ use std::time::Duration;
 use candle_core::cuda_backend::cudarc::driver::DevicePtr;
 use candle_core::{DType, Device, Result, Tensor};
 
-use crate::transport::doorbell::ffi;
-use crate::transport::doorbell::mapped::{load_f32, load_u32, wait_host_ge, MappedBuf, HEADER_BYTES};
+use crate::transport::doorbell::{ffi, HEADER_BYTES};
+use crate::transport::mapped::{load_f32, load_u32, wait_host_ge, MappedHostBuf};
 
 const IDS_OFF: usize = HEADER_BYTES;
 
@@ -18,7 +18,7 @@ const IDS_OFF: usize = HEADER_BYTES;
 /// outstanding, so "the value before I published, plus one" is exactly the publish to wait for,
 /// with no host-side mirror to keep in sync.
 pub struct TopkDoorbell {
-    buf: MappedBuf,
+    buf: MappedHostBuf,
     max_n: usize,
 }
 
@@ -32,7 +32,7 @@ impl TopkDoorbell {
         let Some(bytes) = max_n.checked_mul(8).and_then(|n| n.checked_add(IDS_OFF)) else {
             return Ok(None);
         };
-        Ok(MappedBuf::alloc_zeroed(device, bytes)?.map(|buf| Self { buf, max_n }))
+        Ok(MappedHostBuf::alloc_zeroed(device, bytes)?.map(|buf| Self { buf, max_n }))
     }
 
     /// Queue a publish, wait for its seq, and return the ids/weights. This is the whole public
@@ -115,7 +115,7 @@ impl TopkDoorbell {
         );
         // SAFETY: seq read orders these payload reads (the device fenced before the bump).
         let ids_ptr = self.buf.host_u32(IDS_OFF);
-        let w_ptr = unsafe { self.buf.host().add(IDS_OFF + self.max_n * 4).cast::<f32>() };
+        let w_ptr = unsafe { self.buf.host_ptr().add(IDS_OFF + self.max_n * 4).cast::<f32>() };
         let ids = (0..n)
             .map(|i| load_u32(unsafe { ids_ptr.add(i) }))
             .collect();

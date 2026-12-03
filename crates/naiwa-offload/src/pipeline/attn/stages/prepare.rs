@@ -8,10 +8,10 @@ use candle_core::{Error, Result, Tensor};
 use naiwa_attn::qwen4_exp as kernels;
 use naiwa_attn::PagedAttnMeta;
 
-use crate::pipeline::cuda_ops;
+use crate::memory::attn::KV_PAGE_TOKENS;
+use crate::transport::cuda_ops;
 
 use super::super::cache::KvOffloadInner;
-use super::super::config::KV_PAGE_TOKENS;
 use super::PostStep;
 
 /// Sink pages pinned at the beginning of every active sequence (`4 * 4 = 16` tokens).
@@ -43,9 +43,9 @@ impl PrepareWrite {
         PostStep::drain_pending_d2h(inner)?;
         let block_size = inner.block_size;
         let pages_per_blk = block_size / KV_PAGE_TOKENS;
-        let device = inner.shared.device.clone();
-        let page_bytes = inner.shared.page_bytes;
-        let stats = Arc::clone(&inner.shared.stats);
+        let device = inner.pool.device.clone();
+        let page_bytes = inner.pool.page_bytes;
+        let stats = Arc::clone(&inner.pool.stats);
 
         let compute_stream = cuda_ops::bind_compute_stream(&device)?;
 
@@ -165,7 +165,8 @@ impl PrepareWrite {
                 }
             }
 
-            layer.flush_patches(&mut inner.shared.cmd_ring, &device)?;
+            let cmd_ring = &mut inner.channel.cmd_ring;
+            layer.flush_patches(&device, |dirty, tbl| cmd_ring.write_patches(dirty, tbl))?;
         }
 
         // Upload any reopened mid-block host pages on compute_stream BEFORE `kv_write_paged4`.
@@ -189,7 +190,7 @@ impl PrepareWrite {
         }
 
         let (write_slots_4_dev, _write_slots_4_guard) =
-            if let Some(dev_ptr) = inner.shared.cmd_ring.write_slots(&write_slots_4) {
+            if let Some(dev_ptr) = inner.channel.cmd_ring.write_slots(&write_slots_4) {
                 (dev_ptr, None)
             } else {
                 let t = Tensor::from_vec(write_slots_4, (total_q,), &device)?;
@@ -203,9 +204,9 @@ impl PrepareWrite {
             gpu_pool: layer.gpu_pool.clone(),
             gpu_slot_of: layer.gpu_slot_of.clone(),
             completed_pages,
-            doorbell_hdr_dev: inner.shared.doorbell.hdr_dev_ptr(),
-            doorbell_pages_dev: inner.shared.doorbell.pages_dev_ptr(),
-            max_stage_pages: inner.shared.max_stage_pages,
+            doorbell_hdr_dev: inner.channel.doorbell.hdr_dev_ptr(),
+            doorbell_pages_dev: inner.channel.doorbell.pages_dev_ptr(),
+            max_stage_pages: inner.pool.max_stage_pages,
         })
     }
 }

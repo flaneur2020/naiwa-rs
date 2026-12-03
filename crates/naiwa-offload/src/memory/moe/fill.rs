@@ -1,4 +1,5 @@
-//! Cache mutation, promotion, lookahead prediction, and background fill paths on [`CachedLayer`].
+//! Cache slot admission, LRU replacement, lookahead prediction, and background fill paths on
+//! [`CachedLayer`].
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -6,8 +7,8 @@ use std::sync::Arc;
 use candle_core::{DType, Tensor};
 use tracing::debug;
 
-use crate::transport::copy_stream::{self, CopyStream, ReadFence};
 use crate::stats;
+use crate::transport::copy_stream::{self, CopyStream, ReadFence};
 
 use super::cache_policy::{fill_candidate, lru_victim, top_k_ids, union_by_votes};
 use super::{
@@ -26,181 +27,6 @@ impl CachedLayer {
             up: expert_qtensor_on_device(&up, expert_id, &self.weights.slot_device)?,
             down: expert_qtensor_on_device(&down, expert_id, &self.weights.slot_device)?,
         }))
-    }
-
-    #[inline]
-    fn promote_cap() -> usize {
-        crate::config::runtime().promote_max
-    }
-
-    /// Whether promotion is switched on at all.
-    #[inline]
-    pub(crate) fn promoting(&self) -> bool {
-        Self::promote_cap() > 0
-    }
-
-    /// Promote this step's staged experts into the cache, up to `NAIWA_PROMOTE_MAX` per layer per step.
-    ///
-    /// Consumes `staged` by value so every staging-ring `Arc<SlotBuf>` is dropped before the step
-    /// returns (making cross-step refcount retention impossible by construction).
-    pub(crate) fn promote_staged(
-        &self,
-        candle_stream: &Arc<candle_core::cuda_backend::cudarc::driver::CudaStream>,
-        mut staged: Vec<(u32, Arc<SlotBuf>)>,
-    ) -> candle_core::Result<usize> {
-        let cap = Self::promote_cap();
-        // Sort by expert id so promotion is a deterministic function of demand.
-        staged.sort_unstable_by_key(|(id, _)| *id);
-        if crate::config::diag().promote_trace {
-            eprintln!(
-                "PROMOTE_ENTER layer {} cap {} staged {} promoting {}",
-                self.weights.layer,
-                cap,
-                staged.len(),
-                self.promoting()
-            );
-        }
-        if cap == 0 || staged.is_empty() {
-            return Ok(0);
-        }
-        // Never block the token thread here: the lookahead holds `access` while waiting for our readers.
-        let Some(_access) = self.cache.borrow_gate.try_lock_access() else {
-            return Ok(0);
-        };
-        if self.cache.borrow_gate.borrowed() {
-            return Ok(0);
-        }
-        let min_sightings = crate::config::runtime().promote_min_hits;
-        let mut promoted = 0usize;
-        let mut skipped = 0usize;
-        let mut cold = 0usize;
-        let mut seen: Vec<u32> = Vec::with_capacity(cap);
-        for (expert, src_buf) in staged.iter() {
-            if promoted >= cap {
-                break;
-            }
-            if seen.contains(expert) {
-                skipped += 1;
-                continue;
-            }
-            seen.push(*expert);
-            let expert = *expert as usize;
-            let slot = {
-                let mut st = self.cache.state.lock().unwrap();
-                if st.slots.iter().any(|s| s.expert == Some(expert)) {
-                    skipped += 1;
-                    continue;
-                }
-                if st.hit_counts[expert] < min_sightings {
-                    cold += 1;
-                    continue;
-                }
-                // Empty slot first, then LRU with `last_use < tick` (never a slot this step touched).
-                let usable = st.usable;
-                let tick = st.tick;
-                let empty = st.slots[..usable].iter().position(|s| s.expert.is_none());
-                let victim = st.slots[..usable]
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, s)| s.expert.is_some() && s.buf.is_some() && s.last_use < tick)
-                    .min_by_key(|(slot, s)| (s.last_use, *slot))
-                    .map(|(slot, _)| slot);
-                let Some(slot) = empty.or(victim) else {
-                    skipped += 1;
-                    continue;
-                };
-                st.slots[slot].expert = Some(expert);
-                st.slots[slot].buf = None;
-                slot
-            };
-            let storage = {
-                let st = self.cache.state.lock().unwrap();
-                Arc::clone(&st.slots[slot].storage)
-            };
-            let copied: candle_core::Result<Arc<SlotBuf>> = 'copy: {
-                let entry = storage.lock();
-                let Some(dst) = entry.as_ref() else {
-                    break 'copy Ok(Arc::clone(src_buf));
-                };
-                match (&dst.data, &src_buf.data) {
-                    (
-                        SlotData::Banked { memory: dmem, .. },
-                        SlotData::Banked { memory: smem, .. },
-                    ) => {
-                        for (d, s2) in [
-                            (&dmem[0], &smem[0]),
-                            (&dmem[1], &smem[1]),
-                            (&dmem[2], &smem[2]),
-                        ] {
-                            if s2.len() < d.len() {
-                                candle_core::bail!(
-                                    "promotion of {} bytes into a {}-byte slot",
-                                    s2.len(),
-                                    d.len()
-                                );
-                            }
-                            // SAFETY: both are live device allocations; copy is stream-ordered on candle's stream.
-                            unsafe {
-                                candle_core::cuda_backend::cudarc::driver::result::memcpy_dtod_async(
-                                    d.ptr(),
-                                    s2.ptr(),
-                                    d.len(),
-                                    candle_stream.cu_stream(),
-                                )
-                            }
-                            .map_err(candle_core::Error::wrap)?;
-                        }
-                        dst.fence.record_reads(&self.weights.slot_device)?;
-                        Ok(Arc::clone(dst))
-                    }
-                    _ => Ok(Arc::clone(src_buf)),
-                }
-            };
-            let mut st = self.cache.state.lock().unwrap();
-            match copied {
-                Ok(buf) => {
-                    let tick = st.tick;
-                    let s = &mut st.slots[slot];
-                    s.buf = Some(buf);
-                    s.last_use = tick;
-                    crate::stats::schedule::detail(
-                        self.weights.layer,
-                        tick,
-                        "promotion_publish",
-                        0,
-                        Some(expert),
-                        Some(slot),
-                    );
-                    promoted += 1;
-                }
-                Err(e) => {
-                    st.slots[slot].expert = None;
-                    return Err(e);
-                }
-            }
-        }
-        if promoted > 0 {
-            stats::record_promotions(promoted);
-        }
-        if crate::config::diag().promote_trace {
-            eprintln!(
-                "PROMOTE layer {} staged {} promoted {} skipped {} cold {} filled {}",
-                self.weights.layer,
-                staged.len(),
-                promoted,
-                skipped,
-                cold,
-                self.cache
-                    .state
-                    .lock()
-                    .unwrap()
-                    .slots
-                    .iter()
-                    .filter(|s| s.expert.is_some())
-                    .count()
-            );
-        }
-        Ok(promoted)
     }
 
     /// Put `expert_id` into an empty slot. The slot is reserved under the lock before the copy
@@ -334,9 +160,9 @@ impl CachedLayer {
         copy_stream::wait_for_readers(buf);
         let (g, u, d) = (gate.data()?, up.data()?, down.data()?);
         let parts = [
-            (&memory[0], &g[expert_range(&gate, expert_id)?]),
-            (&memory[1], &u[expert_range(&up, expert_id)?]),
-            (&memory[2], &d[expert_range(&down, expert_id)?]),
+            (memory[0].span(), &g[expert_range(&gate, expert_id)?]),
+            (memory[1].span(), &u[expert_range(&up, expert_id)?]),
+            (memory[2].span(), &d[expert_range(&down, expert_id)?]),
         ];
         if self.cache.borrow_gate.borrowed() {
             return Ok(None);

@@ -10,7 +10,8 @@ use candle_core::Device;
 use naiwa_quant::MoEExperts;
 use tracing::{debug, info, warn};
 
-use crate::transport::copy_stream::{trim_device_pool, CopyDone, ReadFence, SlotMemory};
+use crate::memory::SlotMemory;
+use crate::transport::copy_stream::{trim_device_pool, CopyDone, ReadFence};
 
 use super::planner::{
     activation_bytes, chunk_scratch, kv_reserve, log_plan, plan_with_lend_depth, plan_with_reserve,
@@ -131,7 +132,7 @@ impl PrefillStream {
             let storage = slab.borrow_at(offset, padded, stack.dtype(), &self.device)?;
             // 256-byte aligned, matching `alloc_like` (M35 §16).
             offset = (offset + storage.allocated_bytes() + 255) & !255;
-            out.push(self.copy.like_from_storage(stack, storage)?);
+            out.push(SlotMemory::from_storage(stack, storage)?);
         }
         if crate::config::diag().layer_dbg {
             let used = offset - buf * span;
@@ -361,9 +362,9 @@ impl PrefillStream {
                 self.borrow_buffers(layer, which, &stacks)?
             } else {
                 [
-                    self.copy.alloc_like(&stacks[0])?,
-                    self.copy.alloc_like(&stacks[1])?,
-                    self.copy.alloc_like(&stacks[2])?,
+                    SlotMemory::alloc_like(&self.device, &stacks[0])?,
+                    SlotMemory::alloc_like(&self.device, &stacks[1])?,
+                    SlotMemory::alloc_like(&self.device, &stacks[2])?,
                 ]
             };
             self.copy.after_device_work()?;
@@ -391,9 +392,9 @@ impl PrefillStream {
         buf.copies = data.len();
         let memory = buf.memory.as_ref().expect("allocated above");
         let parts = [
-            (&memory[0], &data[0][..]),
-            (&memory[1], &data[1][..]),
-            (&memory[2], &data[2][..]),
+            (memory[0].span(), &data[0][..]),
+            (memory[1].span(), &data[1][..]),
+            (memory[2].span(), &data[2][..]),
         ];
         let queued = Instant::now();
         crate::dbg_note(

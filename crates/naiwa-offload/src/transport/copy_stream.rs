@@ -1,24 +1,24 @@
-//! Slot uploads on a dedicated CUDA copy stream, so they overlap the model's compute.
+//! Asynchronous CUDA copy stream, completion events, and read fences shared by both MoE and
+//! Attention offload engines.
 //!
-//! candle runs all work for a device on one stream. Uploading a slot through candle
-//! (`qtensor_from_ggml`) allocates and copies on that stream, behind every kernel already queued.
-//! Instead, each cached layer allocates its slot memory once at load and overwrites it from a
-//! second stream, which runs on the copy engine alongside compute.
-//!
-//! Overwriting memory that queued kernels may still read needs two guards:
-//! - Each slot has a [`ReadFence`]. A reader records it on candle's stream after enqueueing the
-//!   kernels that read the slot, and the copy stream waits on it before overwriting.
-//! - No upload may start while a reader holds the slot between capturing it and recording its
-//!   fence; see [`wait_for_readers`].
-//!
-//! [`CopyStream::upload`] returns only after its copies have landed. A slot is therefore
-//! published fully written, and candle's stream never waits on the copy stream.
+//! Strictly tensor-format-agnostic (L1 `transport`): operates on raw device byte spans
+//! ([`DeviceSpan`]), host byte slices, CUDA events, and streams. Quantized tensor / bank views
+//! live in Layer 2 (`memory::moe::slot::SlotMemory`).
 
 use std::sync::Arc;
 use std::time::Duration;
 
+pub use super::device_mem::{free_bytes, trim_device_pool};
+
+/// A contiguous writable device memory range (`ptr`, `len`) for asynchronous copy-stream DMA.
+#[derive(Clone, Copy, Debug)]
+pub struct DeviceSpan {
+    pub ptr: u64,
+    pub len: usize,
+}
+
 /// Block until `owner` is the only reference to its value, i.e. every reader that captured a
-/// clone has finished with it (and, by the protocol above, recorded its fence).
+/// clone has finished with it (and recorded its [`ReadFence`]).
 pub fn wait_for_readers<T>(owner: &Arc<T>) {
     while Arc::strong_count(owner) > 1 {
         std::thread::sleep(Duration::from_micros(50));
@@ -58,9 +58,10 @@ mod cuda {
     use std::sync::{Arc, Mutex};
 
     use candle_core::cuda::cudarc::driver::{result, sys, CudaEvent, CudaStream};
-    use candle_core::quantized::cuda::QCudaStorage;
-    use candle_core::quantized::{QStorage, QTensor};
     use candle_core::{Device, Error, Result};
+
+    use super::DeviceSpan;
+    use crate::transport::cuda_ops;
 
     /// Marks the point on candle's stream after which a slot is no longer read.
     pub struct ReadFence {
@@ -71,12 +72,7 @@ mod cuda {
     impl ReadFence {
         pub fn new(device: &Device) -> Result<Self> {
             let event = match device {
-                Device::Cuda(dev) => Some(
-                    dev.cuda_stream()
-                        .context()
-                        .new_event(Some(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING))
-                        .map_err(Error::wrap)?,
-                ),
+                Device::Cuda(dev) => Some(cuda_ops::new_event(&dev.cuda_stream())?),
                 _ => None,
             };
             Ok(Self {
@@ -101,52 +97,7 @@ mod cuda {
         }
     }
 
-    /// One expert projection's device memory, overwritten in place.
-    pub struct SlotMemory {
-        tensor: Arc<QTensor>,
-        /// The slot's storage, kept so a *sub-range* of it can be viewed without a copy: `QCudaStorage::borrow_from`
-        /// takes the base storage, and `QTensor` does not expose one (M34 S2). `None` when the slot's last bytes are
-        /// inside the bank's row padding, i.e. when no view can be validated - the caller then uses the whole layer,
-        /// which is always correct.
-        storage: Option<QCudaStorage>,
-        ptr: sys::CUdeviceptr,
-        len: usize,
-    }
-
-    impl SlotMemory {
-        pub fn tensor(&self) -> &Arc<QTensor> {
-            &self.tensor
-        }
-
-        /// The expert's first byte on the device: what a borrow range is compared against.
-        pub fn ptr(&self) -> sys::CUdeviceptr {
-            self.ptr
-        }
-
-        pub fn len(&self) -> usize {
-            self.len
-        }
-
-        /// A view of `el_count` elements at `byte_offset` inside this slot's bytes, shaped `shape`. No copy: it is the
-        /// same device memory, which is what lets a layer be consumed in expert sub-ranges (M34 S2) - and it is the
-        /// same call the loan uses to carve its ranges out of the pool.
-        pub fn sub_view(
-            &self,
-            byte_offset: usize,
-            el_count: usize,
-            shape: candle_core::Shape,
-            dev: &candle_core::CudaDevice,
-        ) -> Result<QTensor> {
-            let base = self
-                .storage
-                .as_ref()
-                .ok_or_else(|| Error::Msg("this slot has no viewable storage".into()))?;
-            let storage =
-                QCudaStorage::borrow_from(base, byte_offset, el_count, self.tensor.dtype(), dev)?;
-            QTensor::new(QStorage::Cuda(storage), shape)
-        }
-    }
-
+    /// Dedicated non-blocking CUDA copy stream overlapping PCIe DMA with compute.
     pub struct CopyStream {
         stream: Arc<CudaStream>,
         device: Device,
@@ -158,93 +109,19 @@ mod cuda {
             let Device::Cuda(dev) = device else {
                 return Ok(None);
             };
-            let stream = dev
-                .cuda_stream()
-                .context()
-                .new_stream()
-                .map_err(Error::wrap)?;
+            let cstream = dev.cuda_stream();
+            cuda_ops::bind_stream_ctx(&cstream)?;
+            let stream = cstream.context().new_stream().map_err(Error::wrap)?;
             Ok(Some(Self {
                 stream,
                 device: device.clone(),
             }))
         }
 
-        /// A bank's storage as its own allocation, sized and typed from `stack`.
-        pub fn bank_storage(&self, stack: &QTensor, slots: usize) -> Result<QCudaStorage> {
-            let Device::Cuda(dev) = &self.device else {
-                candle_core::bail!("copy stream on a non-CUDA device");
-            };
-            let dims = stack.shape().dims();
-            let (n, k) = (dims[dims.len() - 2], dims[dims.len() - 1]);
-            QCudaStorage::zeros(dev, slots * n * k, stack.dtype())
-        }
-
-        /// Assemble a bank over a storage someone else chose - the slab, whose range is a view of one allocation.
-        /// Everything else is what `alloc_bank` does: one `[slots, n, k]` quantised tensor per projection, plus a
-        /// `SlotMemory` view per slot so a fill can DMA into one expert.
-        pub fn bank_from_storage(
-            &self,
-            stack: &QTensor,
-            slots: usize,
-            storage: QCudaStorage,
-        ) -> Result<(Arc<QTensor>, Vec<SlotMemory>)> {
-            let dims = stack.shape().dims();
-            let (n, k) = (dims[dims.len() - 2], dims[dims.len() - 1]);
-            let dtype = stack.dtype();
-            let stride = n * (k / dtype.block_size()) * dtype.type_size();
-            if storage.storage_size_in_bytes() < slots * stride {
-                candle_core::bail!(
-                    "bank of {slots} experts got {} bytes, needs {}",
-                    storage.storage_size_in_bytes(),
-                    slots * stride
-                );
-            }
-            let base = storage.device_ptr()? as sys::CUdeviceptr;
-            let views_storage = storage.clone();
-            let dev = self.device.as_cuda_device()?;
-            let tensor = Arc::new(QTensor::new(QStorage::Cuda(storage), (slots, n, k))?);
-            let views = (0..slots)
-                .map(|i| {
-                    // Each slot is a view of the bank's storage, so a slot can later be sub-divided again into
-                    // expert sub-ranges without another allocation (M34 S2).
-                    // Best effort: the last slot's range can run into the bank's row padding, which `borrow_from`
-                    // counts against the slab. That costs the sub-view, not the bank.
-                    let storage =
-                        QCudaStorage::borrow_from(&views_storage, i * stride, n * k, dtype, dev).ok();
-                    Ok(SlotMemory {
-                        tensor: Arc::clone(&tensor),
-                        storage,
-                        ptr: base + (i * stride) as sys::CUdeviceptr,
-                        len: stride,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            Ok((tensor, views))
-        }
-
-        /// Device memory shaped like the whole of `stack`.
-        pub fn alloc_like(&self, stack: &QTensor) -> Result<SlotMemory> {
-            let Device::Cuda(dev) = &self.device else {
-                candle_core::bail!("copy stream on a non-CUDA device");
-            };
-            let storage = QCudaStorage::zeros(dev, stack.shape().elem_count(), stack.dtype())?;
-            self.like_from_storage(stack, storage)
-        }
-
-        /// A `SlotMemory` over a storage someone else chose - the slab's borrow range.
-        pub fn like_from_storage(&self, stack: &QTensor, storage: QCudaStorage) -> Result<SlotMemory> {
-            let len = storage.storage_size_in_bytes();
-            let ptr = storage.device_ptr()? as sys::CUdeviceptr;
-            let tensor = Arc::new(QTensor::new(
-                QStorage::Cuda(storage.clone()),
-                stack.shape().clone(),
-            )?);
-            Ok(SlotMemory {
-                tensor,
-                storage: Some(storage),
-                ptr,
-                len,
-            })
+        #[inline]
+        #[allow(dead_code)]
+        pub fn device(&self) -> &Device {
+            &self.device
         }
 
         /// Wait for everything queued on this stream so far.
@@ -252,13 +129,19 @@ mod cuda {
             self.stream.synchronize().map_err(Error::wrap)
         }
 
-        /// Order this stream after everything already queued on candle's stream, i.e. the slot
-        /// allocations and their zero-fill.
-        /// The raw stream, for a diagnostic that queues a copy of its own.
-        pub fn cuda_stream(&self) -> &std::sync::Arc<candle_core::cuda_backend::cudarc::driver::CudaStream> {
+        /// Bind this stream's CUDA context to the calling thread.
+        #[inline]
+        pub(crate) fn bind_ctx(&self) -> Result<()> {
+            cuda_ops::bind_stream_ctx(&self.stream)
+        }
+
+        /// The raw `CudaStream`, for diagnostics and low-level interop.
+        #[inline]
+        pub fn cuda_stream(&self) -> &Arc<CudaStream> {
             &self.stream
         }
 
+        /// Order this stream after everything already queued on candle's stream.
         pub fn after_device_work(&self) -> Result<()> {
             let Device::Cuda(dev) = &self.device else {
                 return Ok(());
@@ -267,28 +150,87 @@ mod cuda {
             self.stream.wait(&done).map_err(Error::wrap)
         }
 
+        /// Record `event` on this copy stream and make `compute` wait on it (GPU-side barrier).
+        #[inline]
+        pub(crate) fn handoff_to(&self, compute: &CudaStream, event: &CudaEvent) -> Result<()> {
+            cuda_ops::handoff(&self.stream, compute, event)
+        }
+
+        /// Record `event` on `compute` and make this copy stream wait on it (GPU-side barrier).
+        #[inline]
+        pub(crate) fn handoff_from(&self, compute: &CudaStream, event: &CudaEvent) -> Result<()> {
+            cuda_ops::handoff(compute, &self.stream, event)
+        }
+
+        /// Record `event` on this copy stream.
+        #[inline]
+        pub(crate) fn record_event(&self, event: &CudaEvent) -> Result<()> {
+            event.record(&self.stream).map_err(Error::wrap)
+        }
+
         /// Order subsequent work on this copy stream after `fence` (GPU-side event wait, no host sync).
         pub fn wait_fence(&self, fence: &ReadFence) -> Result<()> {
-            self.stream
-                .context()
-                .bind_to_thread()
-                .map_err(Error::wrap)?;
+            cuda_ops::bind_stream_ctx(&self.stream)?;
             if let Some(event) = fence.event.lock().unwrap().as_ref() {
                 self.stream.wait(event).map_err(Error::wrap)?;
             }
             Ok(())
         }
 
-        /// Queue async copies of each `src` into its `dst` once prior readers finish (`fence`),
-        /// then record `done`.
+        /// Enqueue an async H2D copy on this copy stream.
         ///
         /// # Safety
-        /// Every `src` must be page-locked (or the call blocks until it is staged) and must stay
-        /// alive and unmodified until `done` completes.
+        /// `src_host` must stay valid until this copy completes; `dst_dev` must cover `bytes`.
+        #[inline]
+        pub(crate) unsafe fn memcpy_h2d_async(
+            &self,
+            dst_dev: sys::CUdeviceptr,
+            src_host: *const u8,
+            bytes: usize,
+            label: &str,
+        ) -> Result<()> {
+            cuda_ops::memcpy_h2d_async(dst_dev, src_host, bytes, &self.stream, label)
+        }
+
+        /// Enqueue an async D2H copy on this copy stream.
+        ///
+        /// # Safety
+        /// `dst_host` must stay valid and unaliased until this copy completes; `src_dev` must cover `bytes`.
+        #[inline]
+        pub(crate) unsafe fn memcpy_d2h_async(
+            &self,
+            dst_host: *mut u8,
+            src_dev: sys::CUdeviceptr,
+            bytes: usize,
+            label: &str,
+        ) -> Result<()> {
+            cuda_ops::memcpy_d2h_async(dst_host, src_dev, bytes, &self.stream, label)
+        }
+
+        /// Enqueue an async D2D copy on this copy stream.
+        ///
+        /// # Safety
+        /// `src_dev` and `dst_dev` must each cover at least `bytes` of device memory.
+        #[inline]
+        pub(crate) unsafe fn memcpy_d2d_async(
+            &self,
+            dst_dev: sys::CUdeviceptr,
+            src_dev: sys::CUdeviceptr,
+            bytes: usize,
+            label: &str,
+        ) -> Result<()> {
+            cuda_ops::memcpy_d2d_async(dst_dev, src_dev, bytes, &self.stream, label)
+        }
+
+        /// Queue async copies of each `src` into its `dst` once prior readers finish (`fence`),
+        /// then record `done`. Allows `src.len() <= dst.len` for padded borrowed buffers.
+        ///
+        /// # Safety
+        /// Every `src` must be page-locked and must stay alive and unmodified until `done` completes.
         pub unsafe fn upload_async(
             &self,
             fence: &ReadFence,
-            parts: &[(&SlotMemory, &[u8])],
+            parts: &[(DeviceSpan, &[u8])],
             done: &CopyDone,
         ) -> Result<()> {
             done.start_timing(self)?;
@@ -297,42 +239,30 @@ mod cuda {
             done.event.record(&self.stream).map_err(Error::wrap)
         }
 
-        /// Queue the copies and return at once, **without** recording a completion event — for a
-        /// producer that records one event for a whole batch of copies after queueing them all
-        /// (the doorbell preload claims its pass only once the event exists).
+        /// Queue the copies and return at once without recording a completion event.
         ///
         /// # Safety
-        /// As [`Self::upload_async`], minus the event: the caller must record one after the last
-        /// copy and order every consumer after it.
+        /// As [`Self::upload_async`], minus the event: the caller must record one after the last copy.
         pub unsafe fn queue_async(
             &self,
             fence: &ReadFence,
-            parts: &[(&SlotMemory, &[u8])],
+            parts: &[(DeviceSpan, &[u8])],
         ) -> Result<()> {
             self.queue_copies(fence, parts)
         }
 
-        /// Copy each `src` into its `dst` once the slot's readers are done (`fence`), and return
-        /// after the copies have landed.
-        pub fn upload(&self, fence: &ReadFence, parts: &[(&SlotMemory, &[u8])]) -> Result<()> {
+        /// Copy each `src` into its `dst` once prior readers finish (`fence`), then synchronize.
+        pub fn upload(&self, fence: &ReadFence, parts: &[(DeviceSpan, &[u8])]) -> Result<()> {
             self.queue_copies(fence, parts)?;
             self.stream.synchronize().map_err(Error::wrap)
         }
 
-        /// Like [`Self::queue_copies`], allowing `src.len() <= dst.len` because borrowed prefill
-        /// buffers include `MATRIX_ROW_PADDING` extra elements for sub-range views.
         fn queue_copies_bounded(
             &self,
             fence: &ReadFence,
-            parts: &[(&SlotMemory, &[u8])],
+            parts: &[(DeviceSpan, &[u8])],
         ) -> Result<()> {
-            self.stream
-                .context()
-                .bind_to_thread()
-                .map_err(Error::wrap)?;
-            if let Some(event) = fence.event.lock().unwrap().as_ref() {
-                self.stream.wait(event).map_err(Error::wrap)?;
-            }
+            self.wait_fence(fence)?;
             for (dst, src) in parts {
                 if src.len() > dst.len {
                     candle_core::bail!(
@@ -341,21 +271,15 @@ mod cuda {
                         dst.len
                     );
                 }
-                // SAFETY: caller guarantees `dst` and `src` stay live until `done` completes.
+                // SAFETY: caller guarantees `dst` and `src` stay live until completion.
                 unsafe { result::memcpy_htod_async(dst.ptr, src, self.stream.cu_stream()) }
                     .map_err(Error::wrap)?;
             }
             Ok(())
         }
 
-        fn queue_copies(&self, fence: &ReadFence, parts: &[(&SlotMemory, &[u8])]) -> Result<()> {
-            self.stream
-                .context()
-                .bind_to_thread()
-                .map_err(Error::wrap)?;
-            if let Some(event) = fence.event.lock().unwrap().as_ref() {
-                self.stream.wait(event).map_err(Error::wrap)?;
-            }
+        fn queue_copies(&self, fence: &ReadFence, parts: &[(DeviceSpan, &[u8])]) -> Result<()> {
+            self.wait_fence(fence)?;
             for (dst, src) in parts {
                 if src.len() != dst.len {
                     candle_core::bail!(
@@ -364,8 +288,7 @@ mod cuda {
                         dst.len
                     );
                 }
-                // SAFETY: `dst.ptr` is a live allocation of `dst.len` bytes owned by the slot;
-                // the callers keep `src` alive until the copy completes.
+                // SAFETY: caller guarantees `dst` and `src` stay live until completion.
                 unsafe { result::memcpy_htod_async(dst.ptr, src, self.stream.cu_stream()) }
                     .map_err(Error::wrap)?;
             }
@@ -373,82 +296,17 @@ mod cuda {
         }
     }
 
-    /// Free and total device bytes (the driver's view, after any pool trim).
-    pub fn free_bytes(device: &Device) -> Option<usize> {
-        let Device::Cuda(dev) = device else {
-            return None;
-        };
-        let stream = dev.cuda_stream();
-        stream.context().mem_get_info().ok().map(|(free, _)| free)
-    }
-
-    /// Return this device's unused pool blocks to the driver.
-    ///
-    /// candle allocates through CUDA's stream-ordered pool, which keeps a freed block for reuse
-    /// *at the same size*. A mixed-quant GGUF has one expert shape per layer group, so a caller
-    /// that frees a whole-layer buffer and then allocates the next shape's (the prefill stream)
-    /// accumulates one ~500 MB block per shape and OOMs.
-    ///
-    /// Synchronises the **context** first, not just candle's stream: `cuMemFreeAsync` runs on
-    /// cudarc's dealloc stream, so a free is still pending after `Device::synchronize()` and
-    /// `cuMemPoolTrimTo` would not release it.
-    pub fn trim_device_pool(device: &Device) -> Result<()> {
-        let Device::Cuda(dev) = device else {
-            return Ok(());
-        };
-        let stream = dev.cuda_stream();
-        let context = stream.context();
-        context.synchronize().map_err(Error::wrap)?;
-        // Both pools: the device's *default* pool and the one it is currently set to. A stream's
-        // `cuMemAllocAsync` takes blocks from the device's current pool, which is the default
-        // unless something set another; trimming only the default released 288 MiB of 1863 in the
-        // prefill stream's hand-over, so trim both and never guess.
-        let dev = context.ordinal() as i32;
-        let mut pools: [sys::CUmemoryPool; 2] = [std::ptr::null_mut(); 2];
-        // SAFETY: `context` is live and bound to this device; both handles are owned by CUDA.
-        let rc = unsafe { sys::cuDeviceGetDefaultMemPool(&mut pools[0], dev) };
-        if rc != sys::CUresult::CUDA_SUCCESS {
-            candle_core::bail!("cuDeviceGetDefaultMemPool failed: {rc:?}");
-        }
-        let rc = unsafe { sys::cuDeviceGetMemPool(&mut pools[1], dev) };
-        if rc != sys::CUresult::CUDA_SUCCESS {
-            candle_core::bail!("cuDeviceGetMemPool failed: {rc:?}");
-        }
-        for pool in pools {
-            if pool.is_null() {
-                continue;
-            }
-            // SAFETY: live pool of this context; the caller synchronised, so no block is in use.
-            let rc = unsafe { sys::cuMemPoolTrimTo(pool, 0) };
-            if rc != sys::CUresult::CUDA_SUCCESS {
-                candle_core::bail!("cuMemPoolTrimTo failed: {rc:?}");
-            }
-        }
-        Ok(())
-    }
-
     /// Completion of an asynchronous upload, recorded on the copy stream.
     pub struct CopyDone {
         event: CudaEvent,
-        /// `NAIWA_COPY_TIME=1`: a timing pair recorded around one batch of copies, so the copy's **own** duration is
-        /// readable. It exists because the per-layer `copy=` in `NAIWA_STREAM_DBG` measures from the enqueue to the
-        /// *consumer's* start, which folds in whatever the layer did first - so the QSA layers here (every fourth)
-        /// looked 35% slower at an unchanged copy until this was measured (M34 §14). Per buffer, not per stream: the
-        /// pipeline queues the next layer before the consumer reads this one, so a shared pair would be overwritten.
         timing: Option<Mutex<(CudaEvent, CudaEvent)>>,
     }
 
     impl CopyDone {
         pub fn new(cs: &CopyStream) -> Result<Self> {
-            let event = cs
-                .stream
-                .context()
-                .new_event(Some(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING))
-                .map_err(Error::wrap)?;
+            let event = cuda_ops::new_event(&cs.stream)?;
             let timing = if crate::config::diag().copy_time {
                 let ctx = cs.stream.context();
-                // `CU_EVENT_DEFAULT`, not `None`: cudarc's `new_event(None)` means DISABLE_TIMING, and an event
-                // without timing answers `cuEventElapsedTime` with CUDA_ERROR_INVALID_HANDLE.
                 let ev = || {
                     ctx.new_event(Some(sys::CUevent_flags::CU_EVENT_DEFAULT))
                         .map_err(Error::wrap)
@@ -460,21 +318,11 @@ mod cuda {
             Ok(Self { event, timing })
         }
 
-        /// Record this completion on the copy stream, after everything queued on it so far.
-        /// Used by a producer that queues its copies first and records one event for the batch
-        /// (the doorbell preload), rather than one event per batch member.
-        ///
-        /// Binds the context: a producer that queued nothing has not bound it on this thread yet
-        /// (`queue_copies` is the other caller), and `cuEventRecord` needs it.
         pub fn record(&self, cs: &CopyStream) -> Result<()> {
-            cs.stream
-                .context()
-                .bind_to_thread()
-                .map_err(Error::wrap)?;
+            cuda_ops::bind_stream_ctx(&cs.stream)?;
             self.event.record(&cs.stream).map_err(Error::wrap)
         }
 
-        /// Make candle's stream wait for the upload (a GPU-side wait; the host does not block).
         pub fn wait_on(&self, device: &Device) -> Result<()> {
             let Device::Cuda(dev) = device else {
                 return Ok(());
@@ -482,8 +330,6 @@ mod cuda {
             dev.cuda_stream().wait(&self.event).map_err(Error::wrap)
         }
 
-        /// The batch's own duration in microseconds (`NAIWA_COPY_TIME=1`), or `None` when the probe is off. Only
-        /// meaningful after the completion event was waited for, which is exactly where `forward` reads it.
         pub fn micros(&self) -> Option<f32> {
             let t = self.timing.as_ref()?;
             let (start, stop) = &*t.lock().unwrap();
@@ -515,16 +361,14 @@ mod cuda {
 }
 
 #[cfg(feature = "cuda")]
-pub use cuda::{free_bytes, trim_device_pool, CopyDone, CopyStream, ReadFence, SlotMemory};
+pub use cuda::{CopyDone, CopyStream, ReadFence};
 
 #[cfg(not(feature = "cuda"))]
 mod stub {
-    use std::sync::Arc;
-
-    use candle_core::quantized::QTensor;
     use candle_core::{Device, Result};
 
-    /// Without CUDA there is nothing to fence.
+    use super::DeviceSpan;
+
     pub struct ReadFence;
 
     impl ReadFence {
@@ -541,24 +385,6 @@ mod stub {
         }
     }
 
-    /// Never constructed without CUDA.
-    pub enum SlotMemory {}
-
-    impl SlotMemory {
-        pub fn tensor(&self) -> &Arc<QTensor> {
-            match *self {}
-        }
-
-        pub fn ptr(&self) -> u64 {
-            match *self {}
-        }
-
-        pub fn len(&self) -> usize {
-            match *self {}
-        }
-    }
-
-    /// Never constructed without CUDA.
     pub enum CopyDone {}
 
     impl CopyDone {
@@ -579,23 +405,9 @@ mod stub {
         }
     }
 
-    /// Nothing to trim without CUDA.
-    pub fn trim_device_pool(_device: &Device) -> Result<()> {
-        Ok(())
-    }
-
-    pub fn free_bytes(_device: &Device) -> Option<usize> {
-        None
-    }
-
-    /// Never constructed without CUDA.
     pub enum CopyStream {}
 
     impl CopyStream {
-        pub fn alloc_like(&self, _stack: &QTensor) -> Result<SlotMemory> {
-            match *self {}
-        }
-
         pub fn synchronize(&self) -> Result<()> {
             match *self {}
         }
@@ -605,7 +417,7 @@ mod stub {
         pub unsafe fn upload_async(
             &self,
             _fence: &ReadFence,
-            _parts: &[(&SlotMemory, &[u8])],
+            _parts: &[(DeviceSpan, &[u8])],
             _done: &CopyDone,
         ) -> Result<()> {
             match *self {}
@@ -616,7 +428,7 @@ mod stub {
         pub unsafe fn queue_async(
             &self,
             _fence: &ReadFence,
-            _parts: &[(&SlotMemory, &[u8])],
+            _parts: &[(DeviceSpan, &[u8])],
         ) -> Result<()> {
             match *self {}
         }
@@ -629,14 +441,14 @@ mod stub {
             match *self {}
         }
 
-        pub fn upload(&self, _fence: &ReadFence, _parts: &[(&SlotMemory, &[u8])]) -> Result<()> {
+        pub fn upload(&self, _fence: &ReadFence, _parts: &[(DeviceSpan, &[u8])]) -> Result<()> {
             match *self {}
         }
     }
 }
 
 #[cfg(not(feature = "cuda"))]
-pub use stub::{free_bytes, trim_device_pool, CopyDone, CopyStream, ReadFence, SlotMemory};
+pub use stub::{CopyDone, CopyStream, ReadFence};
 
 #[cfg(test)]
 mod tests {
@@ -644,51 +456,6 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::wait_for_readers;
-
-    /// Does a candle free land back in the driver after `trim_device_pool`, and is the pool
-    /// retention real in the first place?
-    #[test]
-    fn pool_trim_returns_freed_tensors() {
-        use candle_core::quantized::QTensor;
-        use candle_core::quantized::cuda::QCudaStorage;
-        use candle_core::quantized::QStorage;
-        let Ok(dev) = candle_core::Device::new_cuda(0) else {
-            return;
-        };
-        let candle_core::Device::Cuda(cdev) = &dev else {
-            return;
-        };
-        let free = |d: &candle_core::Device| -> usize {
-            let c = d.as_cuda_device().unwrap().cuda_stream().context().clone();
-            c.mem_get_info().unwrap().0
-        };
-        let mib = |b: usize| b as f64 / (1u64 << 20) as f64;
-        let bytes = 400 << 20; // ~400 MiB of f16
-        let before = free(&dev);
-        let t = {
-            let s =
-                QCudaStorage::zeros(cdev, bytes / 2, candle_core::quantized::GgmlDType::F16).unwrap();
-            QTensor::new(QStorage::Cuda(s), (bytes / 2,)).unwrap()
-        };
-        let held = free(&dev);
-        drop(t);
-        super::trim_device_pool(&dev).unwrap();
-        let after = free(&dev);
-        println!(
-            "before {:.0} MiB, with tensor {:.0} MiB, after drop+trim {:.0} MiB",
-            mib(before),
-            mib(held),
-            mib(after)
-        );
-        // Compare against the *held* measurement, not `before`: other tests in this binary
-        // allocate on the same card and run in parallel.
-        assert!(
-            after.saturating_sub(held) >= bytes * 3 / 4,
-            "trim returned {:.0} MiB of the {:.0} MiB tensor",
-            mib(after.saturating_sub(held)),
-            mib(bytes)
-        );
-    }
 
     #[test]
     fn wait_for_readers_returns_once_clones_are_dropped() {
@@ -703,7 +470,6 @@ mod tests {
         assert!(start.elapsed() >= Duration::from_millis(15));
         assert_eq!(Arc::strong_count(&owner), 1);
         t.join().unwrap();
-        // already sole owner: returns at once
         wait_for_readers(&owner);
     }
 }

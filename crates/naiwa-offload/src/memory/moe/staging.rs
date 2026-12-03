@@ -11,7 +11,7 @@ use tracing::{debug, info};
 
 use crate::transport::copy_stream::{CopyStream, ReadFence};
 
-use super::{expert_range, Bank, Projections, SlotBuf, SlotData};
+use super::{expert_range, Bank, Projections, SlotBuf, SlotData, SlotMemory};
 
 /// With `--pcie-frac`, a decode step DMAs its highest-weight misses into a staging ring shared
 /// by every layer of the model (Strata's `kStagingBlobs` shape), instead of a per-layer staging
@@ -221,7 +221,7 @@ impl StagingRings {
 }
 
 fn alloc_bank_pooled(
-    cs: &CopyStream,
+    _cs: &CopyStream,
     pool: &SharedStagingPool,
     stacks: &(Arc<QTensor>, Arc<QTensor>, Arc<QTensor>),
     first: usize,
@@ -233,9 +233,12 @@ fn alloc_bank_pooled(
         let (n, k) = (dims[dims.len() - 2], dims[dims.len() - 1]);
         pool.slab.borrow_at(offset, len * n * k, stack.dtype(), device)
     };
-    let (gate, gate_views) = cs.bank_from_storage(&stacks.0, len, borrow(&stacks.0, pool.offsets[0])?)?;
-    let (up, up_views) = cs.bank_from_storage(&stacks.1, len, borrow(&stacks.1, pool.offsets[1])?)?;
-    let (down, down_views) = cs.bank_from_storage(&stacks.2, len, borrow(&stacks.2, pool.offsets[2])?)?;
+    let (gate, gate_views) =
+        SlotMemory::bank_from_storage(device, &stacks.0, len, borrow(&stacks.0, pool.offsets[0])?)?;
+    let (up, up_views) =
+        SlotMemory::bank_from_storage(device, &stacks.1, len, borrow(&stacks.1, pool.offsets[1])?)?;
+    let (down, down_views) =
+        SlotMemory::bank_from_storage(device, &stacks.2, len, borrow(&stacks.2, pool.offsets[2])?)?;
     let bank = Arc::new(Bank {
         first,
         proj: Projections { gate, up, down },
@@ -293,7 +296,7 @@ pub(super) fn alloc_bank(
 /// still contiguous and every projection still one `[slots, n, k]` tensor, but the bytes belong to the slab and
 /// can be lent out later. Falls back to its own allocation when the slab cannot take the range.
 pub(crate) fn alloc_bank_in(
-    cs: &CopyStream,
+    _cs: &CopyStream,
     slab: Option<&crate::memory::slab::Slab>,
     stacks: &(Arc<QTensor>, Arc<QTensor>, Arc<QTensor>),
     first: usize,
@@ -315,11 +318,11 @@ pub(crate) fn alloc_bank_in(
                 slab.bytes()
             );
         }
-        cs.bank_storage(stack, len)
+        SlotMemory::bank_storage(device, stack, len)
     };
-    let (gate, gate_views) = cs.bank_from_storage(&stacks.0, len, storage(&stacks.0)?)?;
-    let (up, up_views) = cs.bank_from_storage(&stacks.1, len, storage(&stacks.1)?)?;
-    let (down, down_views) = cs.bank_from_storage(&stacks.2, len, storage(&stacks.2)?)?;
+    let (gate, gate_views) = SlotMemory::bank_from_storage(device, &stacks.0, len, storage(&stacks.0)?)?;
+    let (up, up_views) = SlotMemory::bank_from_storage(device, &stacks.1, len, storage(&stacks.1)?)?;
+    let (down, down_views) = SlotMemory::bank_from_storage(device, &stacks.2, len, storage(&stacks.2)?)?;
     let bank = Arc::new(Bank {
         first,
         proj: Projections { gate, up, down },

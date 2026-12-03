@@ -7,7 +7,7 @@ use candle_core::quantized::QTensor;
 use candle_core::{DType, Shape, Tensor};
 use naiwa_quant::MoEExperts;
 
-use crate::transport::copy_stream::SlotMemory;
+use crate::memory::SlotMemory;
 
 use super::buffers::LayerBuf;
 use super::PrefillStream;

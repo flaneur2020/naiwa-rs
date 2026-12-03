@@ -1,15 +1,12 @@
-//! CUDA driver page-locked and device-mapped host memory primitives.
+//! CUDA driver page-locked host memory primitive (`PinnedHostBuf`) and error checking (`cu_check`).
 //!
-//! Reusable Layer 1 transport allocations backed directly by `cuMemHostAlloc` / `cuMemFreeHost`
-//! (portable across CUDA contexts, zeroed on creation, freed on drop):
-//! - [`PinnedHostBuf`]: page-locked host buffer for async H2D / D2H DMA over copy streams.
-//! - [`MappedHostBuf`]: device-mapped (`CU_MEMHOSTALLOC_DEVICEMAP`) pinned buffer exposing both a
-//!   host pointer and a GPU device pointer for zero-sync doorbells and command rings.
+//! For device-mapped pinned buffers (`CU_MEMHOSTALLOC_DEVICEMAP`), see [`super::mapped::MappedHostBuf`].
 
 use candle_core::cuda::cudarc::driver::sys;
 use candle_core::Result;
 
 /// Convert a CUDA driver return code into a `candle_core::Result`.
+#[inline]
 pub(crate) fn cu_check(rc: sys::CUresult, ctx: &str) -> Result<()> {
     if rc == sys::CUresult::CUDA_SUCCESS {
         Ok(())
@@ -18,7 +15,8 @@ pub(crate) fn cu_check(rc: sys::CUresult, ctx: &str) -> Result<()> {
     }
 }
 
-/// Page-locked host buffer allocated via `cuMemHostAlloc(CU_MEMHOSTALLOC_PORTABLE)`.
+/// Page-locked host buffer allocated via `cuMemHostAlloc(CU_MEMHOSTALLOC_PORTABLE)`
+/// for asynchronous H2D / D2H DMA transfers over copy streams.
 pub(crate) struct PinnedHostBuf {
     ptr: *mut u8,
     len: usize,
@@ -66,63 +64,6 @@ impl Drop for PinnedHostBuf {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
             let _ = unsafe { sys::cuMemFreeHost(self.ptr.cast()) };
-        }
-    }
-}
-
-/// Device-mapped pinned host buffer (`CU_MEMHOSTALLOC_DEVICEMAP | CU_MEMHOSTALLOC_PORTABLE`)
-/// exposing coherent host and GPU device pointers to the same backing bytes.
-pub(crate) struct MappedHostBuf {
-    host: *mut u8,
-    dev: sys::CUdeviceptr,
-    len: usize,
-}
-
-// SAFETY: Mapped pinned memory shared with CUDA; callers enforce single-writer / fence protocols.
-unsafe impl Send for MappedHostBuf {}
-unsafe impl Sync for MappedHostBuf {}
-
-impl MappedHostBuf {
-    pub(crate) fn alloc(len: usize, label: &str) -> Result<Self> {
-        let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
-        let flags = sys::CU_MEMHOSTALLOC_DEVICEMAP | sys::CU_MEMHOSTALLOC_PORTABLE;
-        let rc = unsafe { sys::cuMemHostAlloc(&mut raw, len, flags) };
-        cu_check(rc, label)?;
-        let mut dev: sys::CUdeviceptr = 0;
-        let rc2 = unsafe { sys::cuMemHostGetDevicePointer_v2(&mut dev, raw, 0) };
-        if rc2 != sys::CUresult::CUDA_SUCCESS {
-            let _ = unsafe { sys::cuMemFreeHost(raw) };
-            cu_check(rc2, label)?;
-        }
-        unsafe { std::ptr::write_bytes(raw, 0, len) };
-        Ok(Self {
-            host: raw.cast(),
-            dev,
-            len,
-        })
-    }
-
-    #[inline]
-    pub(crate) fn host_ptr(&self) -> *mut u8 {
-        self.host
-    }
-
-    #[inline]
-    pub(crate) fn dev_ptr(&self) -> sys::CUdeviceptr {
-        self.dev
-    }
-
-    #[inline]
-    #[allow(dead_code)]
-    pub(crate) fn len(&self) -> usize {
-        self.len
-    }
-}
-
-impl Drop for MappedHostBuf {
-    fn drop(&mut self) {
-        if !self.host.is_null() {
-            let _ = unsafe { sys::cuMemFreeHost(self.host.cast()) };
         }
     }
 }

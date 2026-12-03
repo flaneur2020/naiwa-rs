@@ -5,10 +5,33 @@
 //! - [`MappedCmdRing`]: 32-slot CPU→GPU command ring for `write_slots_4` and `gpu_slot_of` patches.
 
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use candle_core::Result;
 
-use crate::transport::MappedHostBuf;
+use crate::transport::mapped::{load_u32, wait_host_ge_spin, MappedHostBuf};
+
+/// Combined mapped doorbell + command ring channel owned by [`KvOffloadInner`](super::cache::KvOffloadInner).
+pub(crate) struct KvChannel {
+    pub(crate) doorbell: MappedDoorbell,
+    pub(crate) cmd_ring: MappedCmdRing,
+    next_doorbell_seq: u32,
+}
+
+impl KvChannel {
+    pub(crate) fn alloc(max_stage_pages: usize) -> Result<Self> {
+        Ok(Self {
+            doorbell: MappedDoorbell::alloc(max_stage_pages)?,
+            cmd_ring: MappedCmdRing::alloc()?,
+            next_doorbell_seq: 0,
+        })
+    }
+
+    pub(crate) fn alloc_doorbell_seq(&mut self) -> u32 {
+        self.next_doorbell_seq = self.next_doorbell_seq.wrapping_add(1).max(1);
+        self.next_doorbell_seq
+    }
+}
 
 /// Device-mapped pinned doorbell (`[seq, n_unique, overflow, total_hits]` + `page_ids[max_stage]`).
 pub(crate) struct MappedDoorbell {
@@ -39,26 +62,16 @@ impl MappedDoorbell {
     /// Spin-wait until the partition kernel publishes `seq >= target_seq`.
     /// Returns `(n_unique_misses, overflow, total_hits)`.
     pub(crate) fn wait_seq(&self, target_seq: u32) -> (usize, bool, u32) {
-        let host = self.buf.host_ptr();
-        let seq_ptr = host as *const u32;
-        let mut spins = 0u32;
-        loop {
-            let cur = unsafe { std::ptr::read_volatile(seq_ptr) };
-            if cur >= target_seq {
-                break;
-            }
-            if spins < 200_000 {
-                spins += 1;
-                std::hint::spin_loop();
-            } else {
-                std::thread::sleep(std::time::Duration::from_micros(5));
-            }
-        }
-        std::sync::atomic::fence(Ordering::Acquire);
-        let hdr = host as *const u32;
-        let n_unique = unsafe { std::ptr::read_volatile(hdr.add(1)) } as usize;
-        let overflow = unsafe { std::ptr::read_volatile(hdr.add(2)) } != 0;
-        let total_hits = unsafe { std::ptr::read_volatile(hdr.add(3)) };
+        let _ = wait_host_ge_spin(
+            self.buf.host_u32(0),
+            target_seq,
+            200_000,
+            None,
+            Duration::from_micros(5),
+        );
+        let n_unique = load_u32(self.buf.host_u32(4)) as usize;
+        let overflow = load_u32(self.buf.host_u32(8)) != 0;
+        let total_hits = load_u32(self.buf.host_u32(12));
         (n_unique.min(self.max_stage_pages), overflow, total_hits)
     }
 

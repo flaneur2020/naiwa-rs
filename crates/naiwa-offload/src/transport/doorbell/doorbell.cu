@@ -32,19 +32,6 @@ __global__ void doorbell_ring_kernel(
     }
 }
 
-extern "C" int doorbell_alloc_mapped(void** out, size_t bytes) {
-    // cudaHostAllocMapped: the same bytes are visible from host and device.
-    return (int)cudaHostAlloc(out, bytes, cudaHostAllocMapped);
-}
-
-extern "C" int doorbell_free_host(void* p) {
-    return (int)cudaFreeHost(p);
-}
-
-extern "C" void doorbell_get_device_ptr(void* host, void** dev) {
-    cudaHostGetDevicePointer(dev, host, 0);
-}
-
 extern "C" void doorbell_ring(
     void* d_seq,             // mapped seq counter, device view (also host-visible)
     void* d_ids,             // mapped ids buffer, device view

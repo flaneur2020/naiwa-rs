@@ -7,7 +7,9 @@ use std::ffi::c_void;
 
 use candle_core::{Device, Result};
 
-use super::mapped::{MappedBuf, HEADER_BYTES};
+use crate::transport::mapped::MappedHostBuf;
+
+use super::HEADER_BYTES;
 
 /// Slots in the ring. One slot is being consumed while the others absorb publishes the consumer
 /// has not picked up yet.
@@ -23,7 +25,7 @@ const CONSUMED_OFF: usize = 4;
 const SLOTS_OFF: usize = HEADER_BYTES;
 
 pub(super) struct PayloadRing {
-    buf: MappedBuf,
+    buf: MappedHostBuf,
     max_n: usize,
 }
 
@@ -39,7 +41,7 @@ impl PayloadRing {
         else {
             return Ok(None);
         };
-        Ok(MappedBuf::alloc_zeroed(device, bytes)?.map(|buf| Self { buf, max_n }))
+        Ok(MappedHostBuf::alloc_zeroed(device, bytes)?.map(|buf| Self { buf, max_n }))
     }
 
     pub(super) fn max_n(&self) -> usize {
@@ -70,7 +72,7 @@ impl PayloadRing {
         let offset = SLOTS_OFF + self.slot_offset(seq);
         debug_assert!(offset + self.max_n * 4 <= self.buf.len());
         // SAFETY: offset is inside the allocation and covers `max_n` f32s.
-        unsafe { self.buf.host().add(offset).cast() }
+        unsafe { self.buf.host_ptr().add(offset).cast() }
     }
 
     pub(super) fn slot_dev(&self, seq: u32) -> *mut c_void {

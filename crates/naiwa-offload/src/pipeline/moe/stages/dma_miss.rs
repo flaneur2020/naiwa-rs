@@ -126,9 +126,9 @@ fn stage_misses(
                 cs.queue_async(
                     &buf.fence,
                     &[
-                        (&memory[0], &g[er]),
-                        (&memory[1], &u[expert_range(&up, e)?]),
-                        (&memory[2], &d[expert_range(&down, e)?]),
+                        (memory[0].span(), &g[er]),
+                        (memory[1].span(), &u[expert_range(&up, e)?]),
+                        (memory[2].span(), &d[expert_range(&down, e)?]),
                     ],
                 )?;
             }

@@ -9,8 +9,8 @@ use candle_core::cuda_backend::cudarc::driver::{CudaEvent, CudaStream, DevicePtr
 use candle_core::{DType, Device, Result, Tensor};
 
 use crate::transport::doorbell::ffi;
-use crate::transport::doorbell::mapped::{load_f32, wait_host_ge};
 use crate::transport::doorbell::payload_ring::{PayloadRing, DEPTH};
+use crate::transport::mapped::{load_f32, wait_host_ge};
 
 /// `[seq u32][pad][ring: DEPTH * max_n f32]`. The device publish kernel is the only writer; the
 /// host only reads after seq advances.

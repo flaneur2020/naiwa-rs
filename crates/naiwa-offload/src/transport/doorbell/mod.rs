@@ -26,15 +26,16 @@
 //! [`MappedBuf`](mapped::MappedBuf) is the single allocation owner and is private, so the unsafe
 //! mapped-memory surface stays inside this module.
 
+/// Bytes reserved at the front of every MoE doorbell layout for its counters (`seq`, `consumed`),
+/// so every payload starts 8-byte aligned and the offsets stay one number instead of one per file.
+pub(super) const HEADER_BYTES: usize = 8;
+
 /// The doorbell kernels' `extern "C"` surface. Module-private: everything above it is safe.
 #[allow(dead_code)]
 mod ffi {
     use std::ffi::c_void;
 
     extern "C" {
-        pub(crate) fn doorbell_alloc_mapped(out: *mut *mut c_void, bytes: usize) -> i32;
-        pub(crate) fn doorbell_free_host(p: *mut c_void) -> i32;
-        pub(crate) fn doorbell_get_device_ptr(host: *mut c_void, dev: *mut *mut c_void);
         pub(crate) fn doorbell_ring(
             d_seq: *mut c_void,         // mapped seq counter
             d_ids: *mut c_void,         // mapped buffer, [rows, topk] u32
@@ -67,7 +68,6 @@ mod ffi {
 mod d2h;
 mod handoff;
 mod h2d;
-mod mapped;
 mod payload_ring;
 
 #[cfg(all(test, feature = "cuda"))]

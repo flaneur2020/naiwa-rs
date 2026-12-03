@@ -56,7 +56,7 @@ pub(crate) fn enter_prefill_loan(
     // SAFETY: the span is inside the live slab; memset is queued before any upload.
     #[cfg(feature = "cuda")]
     unsafe {
-        crate::pipeline::cuda_ops::memset_d8_async(
+        crate::transport::cuda_ops::memset_d8_async(
             base,
             0,
             zeroed,

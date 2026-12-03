@@ -9,14 +9,17 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use candle_core::{DType, Device, Result};
 use naiwa_attn::PagedAttnMeta;
 
-use super::config::{KvGeometry, KvOffloadConfig, KvOffloadStats, KV_PAGE_TOKENS};
-use super::layer::KvLayerOffload;
-use super::shared::KvOffloadShared;
+use crate::memory::attn::{
+    KvGeometry, KvLayerPool, KvOffloadConfig, KvOffloadStats, KvStagingPool, KV_PAGE_TOKENS,
+};
+
+use super::channel::KvChannel;
 use super::stages::{PostStep, PrepareWrite, PreparedKvStep, StageMiss, StagedMissBatch};
 
 pub(crate) struct KvOffloadInner {
-    pub(crate) shared: KvOffloadShared,
-    pub(crate) layers: Vec<Option<KvLayerOffload>>,
+    pub(crate) pool: KvStagingPool,
+    pub(crate) channel: KvChannel,
+    pub(crate) layers: Vec<Option<KvLayerPool>>,
     pub(crate) block_size: usize,
 }
 
@@ -47,15 +50,16 @@ impl KvOffloadCache {
                 geom.block_size
             );
         }
-        let shared = KvOffloadShared::new(geom, offload_cfg, dtype, device)?;
-        let stats = Arc::clone(&shared.stats);
+        let pool = KvStagingPool::new(geom, offload_cfg, dtype, device)?;
+        let channel = KvChannel::alloc(pool.max_stage_pages)?;
+        let stats = Arc::clone(&pool.stats);
         let gpu_slots = offload_cfg.gpu_slots_per_layer(geom, dtype);
-        let page_bytes = shared.page_bytes;
+        let page_bytes = pool.page_bytes;
 
         let mut layers = Vec::with_capacity(geom.attn_layer_mask.len());
         for &is_attn in &geom.attn_layer_mask {
             if is_attn {
-                layers.push(Some(KvLayerOffload::new(
+                layers.push(Some(KvLayerPool::new(
                     geom, gpu_slots, page_bytes, dtype, device,
                 )?));
             } else {
@@ -66,7 +70,8 @@ impl KvOffloadCache {
         Ok(Self {
             config: offload_cfg,
             inner: Mutex::new(KvOffloadInner {
-                shared,
+                pool,
+                channel,
                 layers,
                 block_size: geom.block_size,
             }),
@@ -114,7 +119,7 @@ impl KvOffloadCache {
 
     /// Allocate a monotonically increasing doorbell sequence token.
     pub fn next_doorbell_seq(&self) -> u32 {
-        self.lock_inner().shared.alloc_doorbell_seq()
+        self.lock_inner().channel.alloc_doorbell_seq()
     }
 
     /// Stage 1: prepare GPU write slots, pin sinks + recent tail, and flush page-table patches.

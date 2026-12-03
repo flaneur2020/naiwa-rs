@@ -5,11 +5,13 @@
 //! the Q2_0 resident drafter pool.
 
 mod cache_policy;
-mod cache_updates;
 pub(crate) mod expert;
+mod fill;
+pub(crate) mod host_weights;
 mod layer;
 mod layer_registry;
 pub(crate) mod profile;
+mod promotion;
 pub(crate) mod resident;
 mod slot;
 mod staging;
@@ -27,7 +29,9 @@ pub(crate) use layer_registry::Layers;
 pub use profile::Profile;
 #[cfg(test)]
 pub(in crate::memory::moe) use slot::slot_bytes_from_qtensor;
-pub(crate) use slot::{slot_bytes_from_stack, Bank, Projections, Slot, SlotBuf, SlotData};
+pub(crate) use slot::{
+    slot_bytes_from_stack, Bank, Projections, Slot, SlotBuf, SlotData, SlotMemory,
+};
 pub(crate) use staging::{
     alloc_bank_in, staging_key, staging_ring_slots, StagingRings, STAGING_RING_FIRST,
 };

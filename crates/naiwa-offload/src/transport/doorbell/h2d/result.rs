@@ -7,10 +7,10 @@ use candle_core::cuda_backend::cudarc::driver::DevicePtr;
 use candle_core::{Device, Result, Tensor};
 
 use crate::transport::doorbell::ffi;
-#[cfg(all(test, feature = "cuda"))]
-use crate::transport::doorbell::mapped::load_u32;
-use crate::transport::doorbell::mapped::{store_release_u32, wait_host_ge};
 use crate::transport::doorbell::payload_ring::{PayloadRing, DEPTH};
+#[cfg(all(test, feature = "cuda"))]
+use crate::transport::mapped::load_u32;
+use crate::transport::mapped::{store_release_u32, wait_host_ge};
 
 /// The longest a publish waits for the device to free its slot. Copying one result slot is tens of
 /// microseconds of PCIe; 2 ms is two orders of margin, and short enough that a stalled stream is

@@ -6,7 +6,8 @@
 //! Companion modules:
 //! - [`super::layer_registry`] — model-wide `Layers` registry and loan empty/refill.
 //! - [`super::cache_policy`] — pure selection/ranking/victim functions (`#[inline]`).
-//! - [`super::cache_updates`] — `admit`, `replace`, `promote_staged`, `prefetch_predicted`, `spawn_fill`.
+//! - [`super::fill`] — `admit`, `replace`, `prefetch_predicted`, `spawn_fill`.
+//! - [`super::promotion`] — `promote_staged` (token-thread D2D staging-to-cache promotion).
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};

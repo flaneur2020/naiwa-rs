@@ -7,10 +7,10 @@ use std::sync::Arc;
 
 use candle_core::{Error, Result};
 
-use crate::pipeline::cuda_ops;
+use crate::memory::attn::{PendingD2h, D2H_RX_PAGES};
+use crate::transport::cuda_ops;
 
 use super::super::cache::KvOffloadInner;
-use super::super::shared::{PendingD2h, D2H_RX_PAGES};
 
 /// Maximum 2-hit host->GPU promotions scheduled per attention layer step.
 const MAX_PROMOTIONS_PER_STEP: usize = 16;
@@ -21,14 +21,14 @@ impl PostStep {
     /// Wait for any in-flight D2H write-through mirrors on `copy_stream` and copy them from
     /// `pinned_rx` into their owning layer's `HostPageArena`.
     pub(crate) fn drain_pending_d2h(inner: &mut KvOffloadInner) -> Result<()> {
-        if inner.shared.pending_d2h.is_empty() {
+        if inner.pool.pending_d2h.is_empty() {
             return Ok(());
         }
-        cuda_ops::bind_stream_ctx(&inner.shared.copy_stream)?;
-        inner.shared.d2h_done.synchronize().map_err(Error::wrap)?;
-        let page_bytes = inner.shared.page_bytes;
-        let rx = inner.shared.pinned_rx.as_slice();
-        for p in inner.shared.pending_d2h.drain(..) {
+        inner.pool.copy_stream.bind_ctx()?;
+        inner.pool.d2h_done.synchronize().map_err(Error::wrap)?;
+        let page_bytes = inner.pool.page_bytes;
+        let rx = inner.pool.pinned_rx.as_slice();
+        for p in inner.pool.pending_d2h.drain(..) {
             if let Some(Some(layer)) = inner.layers.get_mut(p.layer_idx) {
                 let src = &rx[p.rx_idx * page_bytes..(p.rx_idx + 1) * page_bytes];
                 let dst = layer.host_arena.ensure_page_mut(p.page_id);
@@ -50,20 +50,19 @@ impl PostStep {
         unique_miss_ids: &[i32],
         enable_promotions: bool,
     ) -> Result<()> {
-        let compute_stream = cuda_ops::bind_compute_stream(&inner.shared.device)?;
-        cuda_ops::handoff(
-            &compute_stream,
-            &inner.shared.copy_stream,
-            &inner.shared.compute_layer_done,
-        )?;
+        let compute_stream = cuda_ops::bind_compute_stream(&inner.pool.device)?;
+        inner
+            .pool
+            .copy_stream
+            .handoff_from(&compute_stream, &inner.pool.compute_layer_done)?;
 
-        let page_bytes = inner.shared.page_bytes;
-        let kv_stage_ptr = inner.shared.kv_stage_ptr;
-        let stats = Arc::clone(&inner.shared.stats);
+        let page_bytes = inner.pool.page_bytes;
+        let kv_stage_ptr = inner.pool.kv_stage_ptr;
+        let stats = Arc::clone(&inner.pool.stats);
 
         // 1) Async 2-hit promotion (D2D kv_stage -> victim GPU slot).
         if enable_promotions && !unique_miss_ids.is_empty() {
-            let copy_stream = Arc::clone(&inner.shared.copy_stream);
+            let copy_stream = &inner.pool.copy_stream;
             let layer = inner.layers[layer_idx]
                 .as_mut()
                 .ok_or_else(|| Error::Msg(format!("missing offload KV layer {layer_idx}")))?;
@@ -86,11 +85,10 @@ impl PostStep {
                 let src_ptr = kv_stage_ptr + (stage_idx * page_bytes) as u64;
                 let dst_ptr = layer.gpu_pool_ptr + (dst_slot * page_bytes) as u64;
                 unsafe {
-                    cuda_ops::memcpy_d2d_async(
+                    copy_stream.memcpy_d2d_async(
                         dst_ptr,
                         src_ptr,
                         page_bytes,
-                        &copy_stream,
                         "cuMemcpyDtoDAsync_v2(promote)",
                     )?;
                 }
@@ -99,10 +97,7 @@ impl PostStep {
                 promoted += 1;
             }
             if promoted > 0 {
-                layer
-                    .promo_done
-                    .record(&copy_stream)
-                    .map_err(Error::wrap)?;
+                copy_stream.record_event(&layer.promo_done)?;
                 layer.has_pending_promo = true;
                 stats.promotions.fetch_add(promoted as u64, Ordering::Relaxed);
             }
@@ -115,31 +110,26 @@ impl PostStep {
             let num_chunks = chunks.len();
             for (c_idx, chunk) in chunks.enumerate() {
                 let layer_pool_ptr = inner.layers[layer_idx].as_ref().unwrap().gpu_pool_ptr;
-                let rx_base = inner.shared.pinned_rx.raw_ptr();
+                let rx_base = inner.pool.pinned_rx.raw_ptr();
                 for (i, &(page_id, gpu_slot)) in chunk.iter().enumerate() {
                     let src_ptr = layer_pool_ptr + (gpu_slot * page_bytes) as u64;
                     let dst_ptr = unsafe { rx_base.add(i * page_bytes) };
                     unsafe {
-                        cuda_ops::memcpy_d2h_async(
+                        inner.pool.copy_stream.memcpy_d2h_async(
                             dst_ptr,
                             src_ptr,
                             page_bytes,
-                            &inner.shared.copy_stream,
                             "cuMemcpyDtoHAsync_v2(write_through)",
                         )?;
                     }
-                    inner.shared.pending_d2h.push(PendingD2h {
+                    inner.pool.pending_d2h.push(PendingD2h {
                         layer_idx,
                         page_id,
                         rx_idx: i,
                     });
                 }
-                inner
-                    .shared
-                    .d2h_done
-                    .record(&inner.shared.copy_stream)
-                    .map_err(Error::wrap)?;
-                inner.shared.stats.d2h_bytes.fetch_add(
+                inner.pool.copy_stream.record_event(&inner.pool.d2h_done)?;
+                inner.pool.stats.d2h_bytes.fetch_add(
                     (chunk.len() * page_bytes) as u64,
                     Ordering::Relaxed,
                 );

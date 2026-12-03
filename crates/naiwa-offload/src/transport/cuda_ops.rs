@@ -1,12 +1,11 @@
-//! Shared Layer 3 CUDA stream-coordination and async DMA helpers used by both
-//! [`super::moe`] and [`super::attn`] offload pipelines.
+//! Low-level CUDA driver stream-coordination and async DMA helpers shared across L1/L2/L3.
 
 use std::sync::Arc;
 
 use candle_core::cuda::cudarc::driver::{sys, CudaEvent, CudaStream};
 use candle_core::{Device, Error, Result};
 
-use crate::transport::cu_check;
+use super::pinned::cu_check;
 
 /// Return `device`'s default compute stream with its CUDA context bound to the current thread.
 #[inline]

@@ -6,15 +6,14 @@ use candle_core::{DType, Device, Result, Tensor};
 use naiwa_attn::qwen4_exp as kernels;
 
 use crate::memory::{HostPageArena, PageSlotTable};
-use crate::pipeline::cuda_ops;
+use crate::transport::cuda_ops;
 
-use super::channel::MappedCmdRing;
 use super::config::{KvGeometry, KV_PAGE_TOKENS};
 
 /// Initial per-layer `gpu_slot_of` table capacity in 4-token pages (16,384 tokens = 16 KiB).
 const INITIAL_PAGE_TABLE_CAP: usize = 4096;
 
-pub(crate) struct KvLayerOffload {
+pub(crate) struct KvLayerPool {
     /// Resident GPU KV pool `[gpu_slots, 2, n_kv_heads, 4, head_dim]`.
     pub(crate) gpu_pool: Tensor,
     pub(crate) gpu_pool_ptr: sys::CUdeviceptr,
@@ -29,7 +28,7 @@ pub(crate) struct KvLayerOffload {
     pub(crate) host_arena: HostPageArena,
 }
 
-impl KvLayerOffload {
+impl KvLayerPool {
     pub(crate) fn new(
         geom: &KvGeometry,
         gpu_slots: usize,
@@ -77,21 +76,22 @@ impl KvLayerOffload {
         Ok(())
     }
 
+    /// Flush deduplicated dirty `gpu_slot_of` entries to the device via `write_patches` (fast
+    /// mapped command ring) or full-table upload fallback when `write_patches` returns `None`.
     pub(crate) fn flush_patches(
         &mut self,
-        cmd_ring: &mut MappedCmdRing,
         device: &Device,
+        write_patches: impl FnOnce(&[i32], &[i32]) -> Option<(*const i32, *const i32)>,
     ) -> Result<()> {
         let (dirty, host_tbl) = self.table.dedup_dirty_with_table();
         if dirty.is_empty() {
             return Ok(());
         }
         let n = dirty.len();
-        if let Some((p_dev, v_dev)) = cmd_ring.write_patches(dirty, host_tbl) {
+        if let Some((p_dev, v_dev)) = write_patches(dirty, host_tbl) {
             self.table.clear_dirty();
             unsafe { kernels::kv_patch_table_raw(&self.gpu_slot_of, p_dev, v_dev, n) }
         } else {
-            // Bulk invalidation (>1024 pages): upload full host mirror in one shot.
             let cap = host_tbl.len();
             self.gpu_slot_of = Tensor::from_slice(host_tbl, (cap,), device)?;
             self.table.clear_dirty();
