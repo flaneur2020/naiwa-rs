@@ -13,7 +13,7 @@ use crate::memory::{
     alloc_bank_in, slot_bytes_from_stack, CachedLayer, LayerCache, LayerState, LayerTransport,
     LayerWeights, Slot,
 };
-use crate::transport::{DmaEngine, Doorbell, Fence};
+use crate::transport::{DmaEngine, Doorbell};
 
 use super::super::{CachedExperts, CpuExperts};
 use super::{attach_prefill, GpuCacheMoeProvider};
@@ -241,20 +241,13 @@ impl RoutedExpertsProvider for GpuCacheMoeProvider {
             {
                 *slots[i].storage.lock() = Some(buf);
             }
-            dma.handoff_from_compute()?;
+            dma.compute_before_copy()?;
         }
         if slots.iter().all(|s| s.storage.lock().is_none()) {
             dma = None;
         }
 
-        let staging_done = match (&dma, self.pcie_frac > 0.0) {
-            (Some(_), true) => Some(Arc::new(Fence::new(&slot_device)?)),
-            _ => None,
-        };
-        let preload = match &dma {
-            Some(_) => Some(Fence::new(&slot_device)?),
-            None => None,
-        };
+        let staging_enabled = dma.is_some() && self.pcie_frac > 0.0;
 
         let cached = Arc::new(CachedLayer {
             weights: LayerWeights {
@@ -283,8 +276,9 @@ impl RoutedExpertsProvider for GpuCacheMoeProvider {
             transport: LayerTransport {
                 dma,
                 staging: Arc::clone(&self.staging),
-                staging_done,
-                preload,
+                staging_enabled,
+                staging_done: parking_lot::Mutex::new(None),
+                preload: parking_lot::Mutex::new(None),
                 lookahead_chan,
                 pcie_frac: self.pcie_frac,
                 lookahead_swaps: self.lookahead_swaps,

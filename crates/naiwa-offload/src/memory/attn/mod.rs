@@ -1,6 +1,6 @@
 //! Sparse KV attention VRAM/host memory subsystem (L2 `memory::attn`).
 //!
-//! Mirrors [`crate::memory::moe`], composing Layer 1 (`transport::{DmaEngine, Fence, HostBuf}`)
+//! Mirrors [`crate::memory::moe`], composing Layer 1 (`transport::{DmaEngine, DmaHandle, HostBuf}`)
 //! and general Layer 2 primitives (`HostPageArena`, `PageSlotTable`) into:
 //! - [`config`]: model-agnostic [`KvGeometry`], [`KvOffloadConfig`], and atomic [`KvOffloadStats`].
 //! - [`layer_pool`]: per-layer GPU resident KV pool (`KvLayerPool`).

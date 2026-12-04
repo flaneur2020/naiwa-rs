@@ -11,7 +11,7 @@ use naiwa_quant::MoEExperts;
 use tracing::{debug, info, warn};
 
 use crate::memory::{trim_device_pool, SlotMemory};
-use crate::transport::Fence;
+use crate::transport::DmaHandle;
 
 use super::planner::{
     activation_bytes, chunk_scratch, kv_reserve, log_plan, plan_with_lend_depth, plan_with_reserve,
@@ -32,10 +32,10 @@ pub(super) struct LayerBuf {
     pub(super) copies: usize,
     pub(super) memory: Option<[SlotMemory; 3]>,
     pub(super) experts: Option<MoEExperts>,
-    /// Recorded on candle's stream after the kernels that read this buffer.
-    pub(super) released: Fence,
-    /// Recorded on the copy stream after the upload into this buffer.
-    pub(super) ready: Fence,
+    /// Compute-stream checkpoint recorded after kernels that read this buffer.
+    pub(super) released: Option<DmaHandle>,
+    /// Copy-stream checkpoint recorded after the upload into this buffer.
+    pub(super) ready: Option<DmaHandle>,
 }
 
 impl PrefillStream {
@@ -341,7 +341,9 @@ impl PrefillStream {
                     "prefill_load",
                     &format!("layer {layer}: waiting for the old upload"),
                 );
-                buf.ready.wait_compute(&self.device)?;
+                if let Some(ready) = buf.ready.take() {
+                    ready.wait_on_compute()?;
+                }
                 crate::dbg_note(
                     "prefill_load",
                     &format!("layer {layer}: old upload settled"),
@@ -367,7 +369,7 @@ impl PrefillStream {
                     SlotMemory::alloc_like(&self.device, &stacks[2])?,
                 ]
             };
-            self.copy.handoff_from_compute()?;
+            self.copy.compute_before_copy()?;
             let bytes: usize = stacks.iter().map(|s| s.storage_size_in_bytes()).sum();
             debug!(
                 "prefill stream: {} MiB buffer for layer {layer}'s experts",
@@ -390,21 +392,25 @@ impl PrefillStream {
         let data = [stacks[0].data()?, stacks[1].data()?, stacks[2].data()?];
         buf.bytes = data.iter().map(|d| d.len()).sum();
         buf.copies = data.len();
-        let memory = buf.memory.as_ref().expect("allocated above");
         let queued = Instant::now();
         crate::dbg_note(
             "prefill_load",
             &format!("layer {layer}: queueing {} bytes", buf.bytes),
         );
-        buf.ready.start_timing(&self.copy)?;
-        buf.released.wait_copy(&self.copy)?;
-        // SAFETY: registered stacks are page-locked, and `self.layers` keeps them alive
-        // past `Drop` (`self.copy.sync_copy()`).
-        for (mem, src) in memory.iter().zip(&data) {
-            unsafe { mem.upload_async(&self.copy, src, false)? };
-        }
-        buf.ready.stop_timing(&self.copy)?;
-        buf.ready.record_copy(&self.copy)?;
+        let released = buf.released.take();
+        let ready = self.copy.timed_copy(|| {
+            if let Some(rel) = released {
+                rel.wait_on_copy(&self.copy)?;
+            }
+            let memory = buf.memory.as_ref().expect("allocated above");
+            // SAFETY: registered stacks are page-locked, and `self.layers` keeps them alive
+            // past `Drop` (`self.copy.sync()`).
+            for (mem, src) in memory.iter().zip(&data) {
+                unsafe { mem.upload_async(&self.copy, src, false)? };
+            }
+            Ok(())
+        })?;
+        buf.ready = Some(ready);
         buf.queued = Some(queued);
         buf.loaded = Some(layer);
         Ok(true)

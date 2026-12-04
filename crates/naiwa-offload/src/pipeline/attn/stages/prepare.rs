@@ -9,7 +9,7 @@ use naiwa_attn::qwen4_exp as kernels;
 use naiwa_attn::PagedAttnMeta;
 
 use crate::memory::attn::KV_PAGE_TOKENS;
-use crate::transport::DmaTask;
+use crate::transport::DmaLane;
 
 use super::super::cache::KvOffloadInner;
 use super::PostStep;
@@ -52,9 +52,8 @@ impl PrepareWrite {
             let layer = inner.layers[layer_idx]
                 .as_mut()
                 .ok_or_else(|| Error::Msg(format!("missing offload KV layer {layer_idx}")))?;
-            if layer.has_pending_promo {
-                layer.promo_done.wait_compute(&device)?;
-                layer.has_pending_promo = false;
+            if let Some(done) = layer.promo_done.take() {
+                done.wait_on_compute()?;
             }
         }
 
@@ -133,13 +132,14 @@ impl PrepareWrite {
                                 let src_ptr = layer.gpu_pool_ptr + (s * page_bytes) as u64;
                                 let dst = layer.host_arena.ensure_page_mut(ev_pid);
                                 unsafe {
-                                    inner.pool.dma.submit_compute(DmaTask::D2h {
-                                        dst: dst.as_mut_ptr(),
-                                        src: src_ptr,
-                                        bytes: page_bytes,
-                                    })?;
+                                    inner.pool.dma.d2h(
+                                        DmaLane::Compute,
+                                        dst.as_mut_ptr(),
+                                        src_ptr,
+                                        page_bytes,
+                                    )?;
                                 }
-                                inner.pool.dma.sync_compute()?;
+                                inner.pool.dma.sync(DmaLane::Compute)?;
                                 layer.table.mark_mirrored(ev_pid);
                                 stats
                                     .d2h_bytes
@@ -172,15 +172,16 @@ impl PrepareWrite {
                 if let Some(src) = layer.host_arena.get_page(page_id) {
                     let dst_ptr = layer.gpu_pool_ptr + (gpu_slot * page_bytes) as u64;
                     unsafe {
-                        inner.pool.dma.submit_compute(DmaTask::H2d {
-                            dst: dst_ptr,
-                            src: src.as_ptr(),
-                            bytes: page_bytes,
-                        })?;
+                        inner.pool.dma.h2d(
+                            DmaLane::Compute,
+                            dst_ptr,
+                            src.as_ptr(),
+                            page_bytes,
+                        )?;
                     }
                 }
             }
-            inner.pool.dma.sync_compute()?;
+            inner.pool.dma.sync(DmaLane::Compute)?;
         }
 
         let (write_slots_4_dev, _write_slots_4_guard) =

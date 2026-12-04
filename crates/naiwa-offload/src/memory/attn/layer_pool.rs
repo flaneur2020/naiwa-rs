@@ -6,7 +6,7 @@ use candle_core::{DType, Device, Result, Tensor};
 use naiwa_attn::qwen4_exp as kernels;
 
 use crate::memory::{HostPageArena, PageSlotTable};
-use crate::transport::Fence;
+use crate::transport::DmaHandle;
 
 use super::config::{KvGeometry, KV_PAGE_TOKENS};
 
@@ -21,9 +21,8 @@ pub(crate) struct KvLayerPool {
     pub(crate) gpu_slot_of: Tensor,
     /// Host page-slot directory, CLOCK eviction state, pin epochs, and dirty patch queue.
     pub(crate) table: PageSlotTable,
-    /// Signaled on `dma` when async D2D promotions into `gpu_pool` finish.
-    pub(crate) promo_done: Fence,
-    pub(crate) has_pending_promo: bool,
+    /// Checkpoint handle from `dma` when async D2D promotions into `gpu_pool` are in flight.
+    pub(crate) promo_done: Option<DmaHandle>,
     /// Pageable host RAM KV arena for this layer.
     pub(crate) host_arena: HostPageArena,
 }
@@ -36,7 +35,6 @@ impl KvLayerPool {
         dtype: DType,
         device: &Device,
     ) -> Result<Self> {
-        let promo_done = Fence::new(device)?;
         let gpu_pool = Tensor::zeros(
             (
                 gpu_slots,
@@ -61,8 +59,7 @@ impl KvLayerPool {
             gpu_pool_ptr,
             gpu_slot_of,
             table,
-            promo_done,
-            has_pending_promo: false,
+            promo_done: None,
             host_arena: HostPageArena::new(page_bytes),
         })
     }

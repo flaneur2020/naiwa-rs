@@ -16,7 +16,7 @@ use candle_core::{Device, Tensor};
 use naiwa_quant::{Activation, MoEExperts};
 
 use crate::stats;
-use crate::transport::{DmaEngine, Doorbell, Fence};
+use crate::transport::{DmaEngine, DmaHandle, Doorbell};
 
 use crate::memory::host_weights::PinnedStack;
 use crate::memory::slab::BorrowGate;
@@ -67,10 +67,12 @@ pub(crate) struct LayerTransport {
     /// Uploads fills alongside compute; `None` off CUDA.
     pub(crate) dma: Option<Arc<DmaEngine>>,
     pub(crate) staging: Arc<StagingRings>,
-    /// Staging DMA completion fence on the DMA engine; `None` disables staging for this layer.
-    pub(crate) staging_done: Option<Arc<Fence>>,
-    /// Preload completion handoff between the lookahead thread and the token thread.
-    pub(crate) preload: Option<Fence>,
+    /// True when `--pcie-frac > 0` and a DMA engine is active for this layer.
+    pub(crate) staging_enabled: bool,
+    /// Latest staging DMA completion handle on the DMA engine.
+    pub(crate) staging_done: parking_lot::Mutex<Option<DmaHandle>>,
+    /// Latest preload completion handle between the lookahead thread and the token thread.
+    pub(crate) preload: parking_lot::Mutex<Option<DmaHandle>>,
     /// Advisory GPU -> host activation doorbell for lookahead prediction.
     pub(crate) lookahead_chan: Option<Arc<Doorbell>>,
     pub(crate) pcie_frac: f32,
@@ -146,8 +148,8 @@ impl CachedLayer {
     }
 
     #[inline]
-    pub(crate) fn staging_done(&self) -> Option<&Arc<Fence>> {
-        self.transport.staging_done.as_ref()
+    pub(crate) fn set_staging_done(&self, handle: DmaHandle) {
+        *self.transport.staging_done.lock() = Some(handle);
     }
 
     #[inline]
@@ -165,30 +167,28 @@ impl CachedLayer {
         self.weights.layer
     }
 
-    /// True only when staging copies have a completion event (`--pcie-frac > 0` and event created).
+    /// True only when staging copies are enabled (`--pcie-frac > 0` with an active DMA engine).
     #[inline]
     pub(crate) fn staging_enabled(&self) -> bool {
-        self.transport.staging_done.is_some()
+        self.transport.staging_enabled
     }
 
-    /// Wait on the calling stream for this layer's staging DMA (GPU-side fence wait).
+    /// Wait on the compute stream for this layer's latest staging DMA, if any.
     #[inline]
     pub(crate) fn wait_staging(&self) -> candle_core::Result<()> {
-        let Some(done) = &self.transport.staging_done else {
-            return Ok(());
-        };
-        stats::record_cache_sync_wait();
-        done.wait_compute(&self.weights.slot_device)
+        if let Some(done) = self.transport.staging_done.lock().take() {
+            stats::record_cache_sync_wait();
+            done.wait_on_compute()?;
+        }
+        Ok(())
     }
 
-    /// Wait on the calling stream for the latest preload claim, if any.
+    /// Wait on the compute stream for the latest preload checkpoint, if any.
     #[inline]
     pub(crate) fn wait_preload(&self) -> candle_core::Result<()> {
-        let Some(fence) = &self.transport.preload else {
-            return Ok(());
-        };
-        if fence.wait_compute_if_armed(&self.weights.slot_device)? {
+        if let Some(done) = self.transport.preload.lock().take() {
             stats::record_cache_sync_wait();
+            done.wait_on_compute()?;
         }
         Ok(())
     }

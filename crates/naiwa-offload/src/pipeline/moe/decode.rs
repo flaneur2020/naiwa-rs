@@ -32,12 +32,19 @@ fn run_and_fence_gpu(
     act: Activation,
 ) -> candle_core::Result<Tensor> {
     let out = Gpu::submit(layer, &hits, x2d, act);
-    let mut fenced = Ok(());
-    for (buf, _, _) in hits.iter().flatten() {
-        if let Err(e) = buf.fence.record_compute(layer.slot_device()) {
-            fenced = fenced.and(Err(e));
+    let fenced = if let Some(dma) = layer.dma() {
+        match dma.mark(crate::transport::DmaLane::Compute) {
+            Ok(done) => {
+                for (buf, _, _) in hits.iter().flatten() {
+                    *buf.read_done.lock() = Some(done.clone());
+                }
+                Ok(())
+            }
+            Err(e) => Err(e),
         }
-    }
+    } else {
+        Ok(())
+    };
     if fenced.is_err() {
         let _ = layer.slot_device().synchronize();
     }
@@ -223,8 +230,9 @@ mod tests {
             transport: LayerTransport {
                 dma: None,
                 staging: Arc::default(),
-                staging_done: None,
-                preload: None,
+                staging_enabled: false,
+                staging_done: parking_lot::Mutex::new(None),
+                preload: parking_lot::Mutex::new(None),
                 lookahead_chan: None,
                 pcie_frac: 0.0,
                 lookahead_swaps: 2,

@@ -1,5 +1,5 @@
 //! Unified GPU KV staging pool, pinned TX/RX DMA buffers, dedicated L1 [`DmaEngine`], and
-//! D2H completion [`Fence`].
+//! D2H completion [`DmaHandle`].
 
 use std::sync::Arc;
 
@@ -7,7 +7,7 @@ use candle_core::cuda::cudarc::driver::sys;
 use candle_core::{DType, Device, Error, Result, Tensor};
 use naiwa_attn::qwen4_exp as kernels;
 
-use crate::transport::{DmaEngine, Fence, HostBuf};
+use crate::transport::{DmaEngine, DmaHandle, HostBuf};
 
 use super::config::{KvGeometry, KvOffloadConfig, KvOffloadStats, KV_PAGE_TOKENS};
 
@@ -33,8 +33,8 @@ pub(crate) struct KvStagingPool {
     pub(crate) pinned_rx: HostBuf,
     /// Dedicated non-blocking L1 DMA engine overlapping KV PCIe/D2D transfers with compute.
     pub(crate) dma: DmaEngine,
-    /// Recorded on `dma` when pending D2H mirrors into `pinned_rx` finish.
-    pub(crate) d2h_done: Fence,
+    /// Checkpoint handle from `dma` for pending D2H mirrors into `pinned_rx`.
+    pub(crate) d2h_done: Option<DmaHandle>,
     /// In-flight D2H page copies waiting to be drained from `pinned_rx` into `HostPageArena`.
     pub(crate) pending_d2h: Vec<PendingD2h>,
     /// Reusable scratch for reading unique miss page IDs from the doorbell.
@@ -51,7 +51,6 @@ impl KvStagingPool {
     ) -> Result<Self> {
         let dma = DmaEngine::new(device)?
             .ok_or_else(|| Error::Msg("kv-offload requires a CUDA device".into()))?;
-        let d2h_done = Fence::new(device)?;
 
         let max_stage_pages = offload_cfg.max_stage_pages.max(512);
         let page_bytes = geom.page_bytes(dtype);
@@ -79,7 +78,7 @@ impl KvStagingPool {
             pinned_tx,
             pinned_rx,
             dma,
-            d2h_done,
+            d2h_done: None,
             pending_d2h: Vec::new(),
             miss_ids_scratch: Vec::with_capacity(max_stage_pages),
             stats: Arc::new(KvOffloadStats::default()),

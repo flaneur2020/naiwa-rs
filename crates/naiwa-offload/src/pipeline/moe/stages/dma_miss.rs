@@ -8,7 +8,7 @@ use crate::memory::{
     STAGING_RING_FIRST,
 };
 use crate::stats;
-use crate::transport::DmaEngine;
+use crate::transport::{DmaEngine, DmaLane};
 
 use super::Hit;
 
@@ -18,13 +18,14 @@ fn stream_pcie(
     hits: &mut [Vec<Hit>],
     before_dma: &mut dyn FnMut(&[Vec<(u32, f32)>], &[u32]) -> candle_core::Result<()>,
 ) -> candle_core::Result<Vec<(u32, SlotRead)>> {
-    let (Some(dma), Some(done)) = (layer.dma(), layer.staging_done()) else {
+    let Some(dma) = layer.dma() else {
         return Ok(Vec::new());
     };
-    // Every path records the layer's completion fence: even when nothing was staged, so the
-    // consumer's wait is satisfied either way (a wait on an unrecorded event would hang).
+    if !layer.staging_enabled() {
+        return Ok(Vec::new());
+    }
     let staged = stage_misses(layer, dma, misses, hits, before_dma);
-    done.record_copy(dma)?;
+    layer.set_staging_done(dma.mark(DmaLane::Copy)?);
     staged
 }
 
@@ -116,7 +117,9 @@ fn stage_misses(
             };
             let (er, e) = (expert_range(&gate, expert as usize)?, expert as usize);
             let bytes = er.len() + expert_range(&up, e)?.len() + expert_range(&down, e)?.len();
-            buf.fence.wait_copy(dma)?;
+            if let Some(done) = buf.read_done.lock().take() {
+                done.wait_on_copy(dma)?;
+            }
             // SAFETY: the stacks are page-locked, and `layer.cpu()` keeps them alive and
             // unmodified for the model's lifetime, well past `done`.
             unsafe {

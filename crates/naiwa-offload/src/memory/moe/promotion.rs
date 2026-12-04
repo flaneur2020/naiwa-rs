@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use crate::stats;
-use crate::transport::DmaTask;
+use crate::transport::DmaLane;
 
 use super::{CachedLayer, SlotData, SlotHandle, SlotRead};
 
@@ -127,14 +127,10 @@ impl CachedLayer {
                             }
                             // SAFETY: both are live device allocations; copy is stream-ordered on compute stream.
                             unsafe {
-                                dma.submit_compute(DmaTask::D2d {
-                                    dst: d.ptr(),
-                                    src: s2.ptr(),
-                                    bytes: d.len(),
-                                })?;
+                                dma.d2d(DmaLane::Compute, d.ptr(), s2.ptr(), d.len())?;
                             }
                         }
-                        dst.fence.record_compute(&self.weights.slot_device)?;
+                        *dst.read_done.lock() = Some(dma.mark(DmaLane::Compute)?);
                         Ok(Some(Arc::clone(dst_handle)))
                     }
                     _ => Ok(None),

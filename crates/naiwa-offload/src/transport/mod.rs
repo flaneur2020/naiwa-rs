@@ -1,20 +1,18 @@
-//! Layer 1 (`transport`): minimal 5-concept hardware async I/O facade.
+//! Layer 1 (`transport`): minimal hardware async I/O facade.
 //!
-//! All submodules are private; callers interact exclusively through 5 concepts:
-//! - [`DmaEngine`] + [`DmaTask`]: async Copy/Compute DMA transfers and lane handoffs.
-//! - [`Fence`]: persistent GPU↔GPU and GPU→Host stream synchronization barrier.
+//! All submodules are private; callers interact exclusively through:
+//! - [`DmaEngine`] (+ [`DmaLane`], [`DmaHandle`]): async DMA transfers on `Copy` / `Compute`
+//!   lanes, stream handoffs, and pooled `mark()` completion handles.
 //! - [`HostBuf`]: page-locked / device-mapped host buffer with volatile polling.
 //! - [`Doorbell`]: unified GPU↔CPU zero-sync mapped ring (`topk`, `activation`, `result`).
 
 mod dma_engine;
 mod doorbell;
-mod fence;
 #[cfg(feature = "cuda")]
 mod host_buf;
 
-pub(crate) use dma_engine::{DmaEngine, DmaTask};
+pub(crate) use dma_engine::{DmaEngine, DmaHandle, DmaLane};
 pub(crate) use doorbell::Doorbell;
-pub(crate) use fence::Fence;
 #[cfg(feature = "cuda")]
 pub(crate) use host_buf::HostBuf;
 

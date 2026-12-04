@@ -6,8 +6,6 @@ use candle_core::quantized::{GgmlDType, QTensor};
 use candle_core::{Device, Tensor};
 use std::sync::Arc;
 
-use crate::transport::Fence;
-
 fn slot(expert: Option<usize>, last_use: u64) -> Slot {
     let mut s = Slot::empty();
     s.expert = expert;
@@ -29,7 +27,7 @@ fn published_slot(expert: usize, last_use: u64) -> Slot {
     let mut s = slot(Some(expert), last_use);
     s.buf = Some(Arc::new(parking_lot::RwLock::new(SlotBuf {
         data: SlotData::Owned(proj),
-        fence: Fence::noop(),
+        read_done: parking_lot::Mutex::new(None),
     })));
     s
 }

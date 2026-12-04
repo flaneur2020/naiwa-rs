@@ -9,7 +9,7 @@ use candle_core::quantized::QTensor;
 use candle_core::Device;
 use tracing::{debug, info};
 
-use crate::transport::{DmaEngine, Fence};
+use crate::transport::DmaEngine;
 
 use super::{expert_range, Bank, Projections, SlotBuf, SlotData, SlotHandle, SlotMemory};
 
@@ -153,8 +153,10 @@ impl StagingRings {
         for prev_ring in rings {
             let guard = prev_ring.lock().unwrap();
             for slot in &guard.slots {
-                let buf = slot.write();
-                buf.fence.wait_copy(dma)?;
+                let done = slot.write().read_done.lock().take();
+                if let Some(done) = done {
+                    done.wait_on_copy(dma)?;
+                }
             }
         }
         Ok(())
@@ -196,7 +198,7 @@ impl StagingRings {
         };
         // Order the DMA stream after `alloc_bank`'s `QCudaStorage::zeros` on compute stream,
         // otherwise the first lazy ring's H2D copy can race with its zero-initialization.
-        dma.handoff_from_compute()?;
+        dma.compute_before_copy()?;
         let per_slot: usize = bytes.iter().sum();
         let pooled = self.pool.lock().unwrap().is_some();
         let ring = Arc::new(Mutex::new(StagingRing { slots, cursor: 0 }));
@@ -253,7 +255,7 @@ fn alloc_bank_pooled(
                     bank: Arc::clone(&bank),
                     memory: [g, u, d],
                 },
-                fence: Fence::new(device)?,
+                read_done: parking_lot::Mutex::new(None),
             })))
         })
         .collect()
@@ -337,7 +339,7 @@ pub(crate) fn alloc_bank_in(
                     bank: Arc::clone(&bank),
                     memory: [g, u, d],
                 },
-                fence: Fence::new(device)?,
+                read_done: parking_lot::Mutex::new(None),
             })))
         })
         .collect()

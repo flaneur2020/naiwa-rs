@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 
 use candle_core::{Error, Result, Tensor};
 
-use crate::transport::DmaTask;
+use crate::transport::DmaLane;
 
 use super::super::cache::KvOffloadInner;
 
@@ -30,7 +30,7 @@ impl StageMiss {
         target_seq: u32,
     ) -> Result<StagedMissBatch> {
         // Kick the CUDA pushbuffer so `partition_hits_misses` + `Q/K/V` + `hit_attn` start immediately.
-        inner.pool.dma.kick_compute()?;
+        inner.pool.dma.kick(DmaLane::Compute)?;
 
         let (n_unique, overflow, total_hits) = inner.channel.doorbell.wait_seq(target_seq);
         inner
@@ -82,13 +82,14 @@ impl StageMiss {
 
         let total_bytes = n_unique * page_bytes;
         unsafe {
-            inner.pool.dma.submit(DmaTask::H2d {
-                dst: inner.pool.kv_stage_ptr,
-                src: inner.pool.pinned_tx.host_ptr(),
-                bytes: total_bytes,
-            })?;
+            inner.pool.dma.h2d(
+                DmaLane::Copy,
+                inner.pool.kv_stage_ptr,
+                inner.pool.pinned_tx.host_ptr(),
+                total_bytes,
+            )?;
         }
-        inner.pool.dma.handoff_to_compute()?;
+        inner.pool.dma.copy_before_compute()?;
 
         inner
             .pool
@@ -114,6 +115,6 @@ impl StageMiss {
     /// Record compute-stream completion of a staging tile so `copy_stream` will not overwrite
     /// `kv_stage` before `attention_partial(misses)` finishes reading it.
     pub(crate) fn fence_tile_read(inner: &KvOffloadInner) -> Result<()> {
-        inner.pool.dma.handoff_from_compute()
+        inner.pool.dma.compute_before_copy()
     }
 }

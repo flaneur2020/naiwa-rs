@@ -8,7 +8,7 @@ use candle_core::{DType, Tensor};
 use tracing::debug;
 
 use crate::stats;
-use crate::transport::{DmaEngine, Fence};
+use crate::transport::{DmaEngine, DmaLane};
 
 use super::cache_policy::{fill_candidate, lru_victim, top_k_ids, union_by_votes};
 use super::{
@@ -94,7 +94,7 @@ impl CachedLayer {
                 w.map(|proj| {
                     Arc::new(parking_lot::RwLock::new(SlotBuf {
                         data: SlotData::Owned(proj),
-                        fence: Fence::noop(),
+                        read_done: parking_lot::Mutex::new(None),
                     }))
                 })
             }),
@@ -167,14 +167,16 @@ impl CachedLayer {
         if self.cache.borrow_gate.borrowed() {
             return Ok(None);
         }
-        buf.fence.wait_copy(dma)?;
+        if let Some(done) = buf.read_done.lock().take() {
+            done.wait_on_copy(dma)?;
+        }
         let bytes: u64 = parts.iter().map(|(_, src)| src.len() as u64).sum();
         // SAFETY: sources are page-locked stacks outliving the copies (or synced immediately below).
         for (mem, src) in parts {
             unsafe { mem.upload_async(dma, src, true)? };
         }
         if sync {
-            dma.sync_copy()?;
+            dma.sync(DmaLane::Copy)?;
         }
         drop(buf);
         if crate::stats::schedule::enabled() {
@@ -229,9 +231,7 @@ impl CachedLayer {
                 stats::record_cache_swap();
             }
         }
-        if let Some(fence) = &self.transport.preload {
-            fence.record_copy(dma)?;
-        }
+        *self.transport.preload.lock() = Some(dma.mark(DmaLane::Copy)?);
         Ok(())
     }
 

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use candle_core::{Error, Result};
 
 use crate::memory::attn::{PendingD2h, D2H_RX_PAGES};
-use crate::transport::DmaTask;
+use crate::transport::DmaLane;
 
 use super::super::cache::KvOffloadInner;
 
@@ -24,7 +24,9 @@ impl PostStep {
         if inner.pool.pending_d2h.is_empty() {
             return Ok(());
         }
-        inner.pool.d2h_done.sync_host()?;
+        if let Some(done) = inner.pool.d2h_done.take() {
+            done.wait_host()?;
+        }
         let page_bytes = inner.pool.page_bytes;
         let rx = inner.pool.pinned_rx.as_slice();
         for p in inner.pool.pending_d2h.drain(..) {
@@ -49,7 +51,7 @@ impl PostStep {
         unique_miss_ids: &[i32],
         enable_promotions: bool,
     ) -> Result<()> {
-        inner.pool.dma.handoff_from_compute()?;
+        inner.pool.dma.compute_before_copy()?;
 
         let page_bytes = inner.pool.page_bytes;
         let kv_stage_ptr = inner.pool.kv_stage_ptr;
@@ -80,19 +82,14 @@ impl PostStep {
                 let src_ptr = kv_stage_ptr + (stage_idx * page_bytes) as u64;
                 let dst_ptr = layer.gpu_pool_ptr + (dst_slot * page_bytes) as u64;
                 unsafe {
-                    dma.submit(DmaTask::D2d {
-                        dst: dst_ptr,
-                        src: src_ptr,
-                        bytes: page_bytes,
-                    })?;
+                    dma.d2d(DmaLane::Copy, dst_ptr, src_ptr, page_bytes)?;
                 }
                 layer.table.bind_slot(pid, dst_slot);
                 layer.table.unpin_slot(dst_slot);
                 promoted += 1;
             }
             if promoted > 0 {
-                layer.promo_done.record_copy(dma)?;
-                layer.has_pending_promo = true;
+                layer.promo_done = Some(dma.mark(DmaLane::Copy)?);
                 stats.promotions.fetch_add(promoted as u64, Ordering::Relaxed);
             }
         }
@@ -109,11 +106,7 @@ impl PostStep {
                     let src_ptr = layer_pool_ptr + (gpu_slot * page_bytes) as u64;
                     let dst_ptr = unsafe { rx_base.add(i * page_bytes) };
                     unsafe {
-                        inner.pool.dma.submit(DmaTask::D2h {
-                            dst: dst_ptr,
-                            src: src_ptr,
-                            bytes: page_bytes,
-                        })?;
+                        inner.pool.dma.d2h(DmaLane::Copy, dst_ptr, src_ptr, page_bytes)?;
                     }
                     inner.pool.pending_d2h.push(PendingD2h {
                         layer_idx,
@@ -121,7 +114,7 @@ impl PostStep {
                         rx_idx: i,
                     });
                 }
-                inner.pool.d2h_done.record_copy(&inner.pool.dma)?;
+                inner.pool.d2h_done = Some(inner.pool.dma.mark(DmaLane::Copy)?);
                 inner.pool.stats.d2h_bytes.fetch_add(
                     (chunk.len() * page_bytes) as u64,
                     Ordering::Relaxed,

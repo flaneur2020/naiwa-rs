@@ -21,7 +21,7 @@ use naiwa_quant::{Activation, ExpertLoadRequest, MoEExperts};
 use parking_lot::RwLock;
 use tracing::{info, warn};
 
-use crate::transport::{DmaEngine, Fence};
+use crate::transport::{DmaEngine, DmaLane};
 
 use self::buffers::{is_out_of_memory, HostStacks, LayerBuf};
 use self::diagnostics::Peak;
@@ -87,8 +87,8 @@ impl PrefillStream {
                 copies: 0,
                 memory: None,
                 experts: None,
-                released: Fence::new(device)?,
-                ready: Fence::timed(&copy)?,
+                released: None,
+                ready: None,
             }))
         };
         let depth = depth.clamp(1, MAX_DEPTH);
@@ -234,12 +234,14 @@ impl PrefillStream {
             prefetch = t.elapsed();
         }
 
-        let buf = self.bufs[layer % stride].lock().unwrap();
-        let experts = buf.experts.as_ref().expect("loaded");
+        let mut buf = self.bufs[layer % stride].lock().unwrap();
         let t_wait = Instant::now();
-        buf.ready.wait_compute(&self.device)?;
+        let ready = buf.ready.take();
+        if let Some(ready) = &ready {
+            ready.wait_on_compute()?;
+        }
         let waited = t_wait.elapsed();
-        if let Some(us) = buf.ready.micros() {
+        if let Some(us) = ready.as_ref().and_then(|r| r.micros()) {
             crate::dbg_note(
                 "prefill_copy",
                 &format!(
@@ -252,15 +254,16 @@ impl PrefillStream {
             );
         }
 
+        let experts = buf.experts.as_ref().expect("loaded");
         let t_compute = Instant::now();
         let out = self.dispatch(experts, &buf, xs, topk_weights, topk_ids);
         self.log_copy_and_layer_timing(layer, rows, stride, gap, prefetch, waited, t_compute, &buf);
 
-        // Fence even on error: kernels reading the buffer may already be queued.
-        buf.released.record_compute(&self.device)?;
+        // Mark even on error: kernels reading the buffer may already be queued.
+        buf.released = Some(self.copy.mark(DmaLane::Compute)?);
         if self.borrows() {
-            self.copy.handoff_from_compute()?;
-            self.copy.sync_copy()?;
+            self.copy.compute_before_copy()?;
+            self.copy.sync(DmaLane::Copy)?;
         }
         out.map(Some)
     }
@@ -369,7 +372,7 @@ impl PrefillStreams {
 impl Drop for PrefillStream {
     fn drop(&mut self) {
         // In-flight uploads read the host stacks this struct keeps alive.
-        let _ = self.copy.sync_copy();
+        let _ = self.copy.sync(DmaLane::Copy);
     }
 }
 

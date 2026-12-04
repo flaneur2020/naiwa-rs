@@ -7,14 +7,14 @@ use parking_lot::{ArcRwLockReadGuard, RawRwLock, RwLock};
 
 #[cfg(not(feature = "cuda"))]
 use crate::transport::DmaEngine;
-use crate::transport::Fence;
+use crate::transport::DmaHandle;
 
 /// Shared handle to a [`SlotBuf`] synchronized by an `RwLock` (multiple concurrent GPU readers,
 /// exclusive writer before DMA overwrite or slab loan).
 pub(crate) type SlotHandle = Arc<RwLock<SlotBuf>>;
 
 /// Owned reader lease on a [`SlotBuf`]; prevents any writer from overwriting the slot's VRAM
-/// until the reader has queued its kernels, recorded its [`Fence`], and dropped this lease.
+/// until the reader has queued its kernels, recorded its [`DmaHandle`], and dropped this lease.
 pub(crate) type SlotRead = ArcRwLockReadGuard<RawRwLock, SlotBuf>;
 
 #[cfg(feature = "cuda")]
@@ -26,7 +26,7 @@ mod cuda_slot {
     use candle_core::quantized::{QStorage, QTensor};
     use candle_core::{Device, Error, Result, Shape};
 
-    use crate::transport::{DmaEngine, DmaTask};
+    use crate::transport::{DmaEngine, DmaLane};
 
     /// One expert projection's device memory, overwritten in place over a [`CopyStream`].
     pub(crate) struct SlotMemory {
@@ -78,11 +78,7 @@ mod cuda_slot {
                     self.len
                 );
             }
-            dma.submit(DmaTask::H2d {
-                dst: self.ptr,
-                src: src.as_ptr(),
-                bytes: src.len(),
-            })
+            dma.h2d(DmaLane::Copy, self.ptr, src.as_ptr(), src.len())
         }
 
         /// A zero-copy view of `el_count` elements at `byte_offset` inside this slot's bytes.
@@ -272,10 +268,10 @@ pub(crate) enum SlotData {
     },
 }
 
-/// One slot's contents plus the read fence readers record after launching its kernels.
+/// One slot's contents plus the compute-stream completion handle recorded after reading it.
 pub(crate) struct SlotBuf {
     pub(crate) data: SlotData,
-    pub(crate) fence: Fence,
+    pub(crate) read_done: parking_lot::Mutex<Option<DmaHandle>>,
 }
 
 /// Bytes one expert of a **layer** takes on the device: the three projections, each in its own format.
