@@ -9,8 +9,8 @@ mod cuda {
     use candle_core::cuda::cudarc::driver::{sys, CudaEvent};
     use candle_core::{Device, Error, Result};
 
-    use crate::transport::cuda_ops;
     use crate::transport::dma_engine::DmaEngine;
+    use crate::transport::{bind_stream_ctx, new_event};
 
     /// Unified GPU stream synchronization barrier between compute stream, copy stream, and host.
     ///
@@ -24,7 +24,7 @@ mod cuda {
     impl Fence {
         pub(crate) fn new(device: &Device) -> Result<Self> {
             let event = match device {
-                Device::Cuda(dev) => Some(Mutex::new(cuda_ops::new_event(&dev.cuda_stream())?)),
+                Device::Cuda(dev) => Some(Mutex::new(new_event(&dev.cuda_stream())?)),
                 _ => None,
             };
             Ok(Self {
@@ -44,7 +44,7 @@ mod cuda {
 
         /// Completion fence with optional `NAIWA_COPY_TIME` elapsed timing pair.
         pub(crate) fn timed(dma: &DmaEngine) -> Result<Self> {
-            let event = Some(Mutex::new(cuda_ops::new_event(dma.stream())?));
+            let event = Some(Mutex::new(new_event(dma.stream())?));
             let timing = if crate::config::diag().copy_time {
                 let ctx = dma.stream().context();
                 let ev = || {
@@ -62,9 +62,21 @@ mod cuda {
             })
         }
 
-        #[inline]
-        pub(in crate::transport) fn timing(&self) -> Option<&(CudaEvent, CudaEvent)> {
-            self.timing.as_ref()
+        /// Record the start timestamp on `dma`'s copy stream (no-op unless `NAIWA_COPY_TIME`).
+        pub(crate) fn start_timing(&self, dma: &DmaEngine) -> Result<()> {
+            if let Some((start, _)) = &self.timing {
+                bind_stream_ctx(dma.stream())?;
+                start.record(dma.stream()).map_err(Error::wrap)?;
+            }
+            Ok(())
+        }
+
+        /// Record the stop timestamp on `dma`'s copy stream (no-op unless `NAIWA_COPY_TIME`).
+        pub(crate) fn stop_timing(&self, dma: &DmaEngine) -> Result<()> {
+            if let Some((_, stop)) = &self.timing {
+                stop.record(dma.stream()).map_err(Error::wrap)?;
+            }
+            Ok(())
         }
 
         /// Record this fence on `device`'s compute stream (e.g. after launching slot readers).
@@ -82,7 +94,7 @@ mod cuda {
         /// Record this fence on `dma`'s copy stream and arm it for cross-thread consumers.
         pub(crate) fn record_copy(&self, dma: &DmaEngine) -> Result<()> {
             if let Some(event) = &self.event {
-                cuda_ops::bind_stream_ctx(dma.stream())?;
+                bind_stream_ctx(dma.stream())?;
                 event
                     .lock()
                     .unwrap()
@@ -95,7 +107,7 @@ mod cuda {
 
         /// Order `dma`'s copy stream after this fence (GPU-side wait; binds copy stream context).
         pub(crate) fn wait_copy(&self, dma: &DmaEngine) -> Result<()> {
-            cuda_ops::bind_stream_ctx(dma.stream())?;
+            bind_stream_ctx(dma.stream())?;
             if let Some(event) = &self.event {
                 dma.stream()
                     .wait(&event.lock().unwrap())
@@ -163,6 +175,12 @@ mod stub {
             Self
         }
         pub(crate) fn timed(dma: &DmaEngine) -> Result<Self> {
+            match *dma {}
+        }
+        pub(crate) fn start_timing(&self, dma: &DmaEngine) -> Result<()> {
+            match *dma {}
+        }
+        pub(crate) fn stop_timing(&self, dma: &DmaEngine) -> Result<()> {
             match *dma {}
         }
         pub(crate) fn record_compute(&self, _device: &Device) -> Result<()> {

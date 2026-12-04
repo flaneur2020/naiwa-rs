@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use candle_core::cuda::cudarc::driver::sys;
 use candle_core::{Device, Result};
 
-use super::cuda_ops::cu_check;
+use super::cu_check;
 
 /// Page-locked CUDA host buffer (`cuMemHostAlloc` / `cuMemFreeHost`), optionally device-mapped
 /// (`dev != 0`) for coherent GPU↔CPU doorbells and command rings.

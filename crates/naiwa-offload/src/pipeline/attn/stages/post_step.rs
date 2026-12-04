@@ -8,7 +8,7 @@ use std::sync::Arc;
 use candle_core::{Error, Result};
 
 use crate::memory::attn::{PendingD2h, D2H_RX_PAGES};
-use crate::transport::{DmaLane, DmaTask};
+use crate::transport::DmaTask;
 
 use super::super::cache::KvOffloadInner;
 
@@ -49,7 +49,7 @@ impl PostStep {
         unique_miss_ids: &[i32],
         enable_promotions: bool,
     ) -> Result<()> {
-        inner.pool.dma.handoff(DmaLane::Compute)?;
+        inner.pool.dma.handoff_from_compute()?;
 
         let page_bytes = inner.pool.page_bytes;
         let kv_stage_ptr = inner.pool.kv_stage_ptr;
@@ -80,14 +80,11 @@ impl PostStep {
                 let src_ptr = kv_stage_ptr + (stage_idx * page_bytes) as u64;
                 let dst_ptr = layer.gpu_pool_ptr + (dst_slot * page_bytes) as u64;
                 unsafe {
-                    dma.submit(
-                        DmaLane::Copy,
-                        DmaTask::D2d {
-                            dst: dst_ptr,
-                            src: src_ptr,
-                            bytes: page_bytes,
-                        },
-                    )?;
+                    dma.submit(DmaTask::D2d {
+                        dst: dst_ptr,
+                        src: src_ptr,
+                        bytes: page_bytes,
+                    })?;
                 }
                 layer.table.bind_slot(pid, dst_slot);
                 layer.table.unpin_slot(dst_slot);
@@ -112,14 +109,11 @@ impl PostStep {
                     let src_ptr = layer_pool_ptr + (gpu_slot * page_bytes) as u64;
                     let dst_ptr = unsafe { rx_base.add(i * page_bytes) };
                     unsafe {
-                        inner.pool.dma.submit(
-                            DmaLane::Copy,
-                            DmaTask::D2h {
-                                dst: dst_ptr,
-                                src: src_ptr,
-                                bytes: page_bytes,
-                            },
-                        )?;
+                        inner.pool.dma.submit(DmaTask::D2h {
+                            dst: dst_ptr,
+                            src: src_ptr,
+                            bytes: page_bytes,
+                        })?;
                     }
                     inner.pool.pending_d2h.push(PendingD2h {
                         layer_idx,

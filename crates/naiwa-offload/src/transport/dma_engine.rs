@@ -1,30 +1,11 @@
-//! Minimal asynchronous DMA engine ([`DmaEngine`]): 6 methods over [`DmaLane`] and [`DmaTask`].
+//! Minimal asynchronous DMA engine ([`DmaEngine`]) over 4 pure hardware primitives ([`DmaTask`]).
 //!
-//! Deep module: callers never touch raw `CudaStream`, `CudaEvent`, or CUDA driver FFI.
-//! [`DmaEngine`] owns a non-blocking copy stream, candle's compute stream, and reusable
-//! bidirectional handoff events (`handoff(DmaLane::Copy | DmaLane::Compute)`).
+//! Deep module: owns a non-blocking copy stream, candle's compute stream, and reusable
+//! bidirectional handoff events. Zero dependency on [`Fence`](super::Fence) or timing diagnostics.
 
-use crate::transport::fence::Fence;
-
-/// A contiguous writable device memory range (`ptr`, `len`) for asynchronous DMA.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct DeviceSpan {
-    pub(crate) ptr: u64,
-    pub(crate) len: usize,
-}
-
-/// Which GPU stream executes a [`DmaTask`], handoff, or host sync.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum DmaLane {
-    /// Dedicated non-blocking copy stream overlapping PCIe/D2D transfers with compute.
-    Copy,
-    /// Candle's default compute stream on the same device.
-    Compute,
-}
-
-/// Hardware DMA operation submitted to [`DmaEngine::submit`].
+/// Pure hardware DMA operation submitted to [`DmaEngine::submit`] or [`DmaEngine::submit_compute`].
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-pub(crate) enum DmaTask<'a> {
+pub(crate) enum DmaTask {
     /// Host-to-device copy (`src` -> `dst`).
     H2d {
         dst: u64,
@@ -41,25 +22,18 @@ pub(crate) enum DmaTask<'a> {
     D2d { dst: u64, src: u64, bytes: usize },
     /// Zero-fill `bytes` at `dst`.
     Zero { dst: u64, bytes: usize },
-    /// Batched host-slice uploads into device spans, ordered after `after` and optionally
-    /// recording `done` (including `NAIWA_COPY_TIME` timing when `done` was created timed).
-    UploadSpans {
-        after: &'a Fence,
-        parts: &'a [(DeviceSpan, &'a [u8])],
-        done: Option<&'a Fence>,
-        exact: bool,
-    },
 }
 
 #[cfg(feature = "cuda")]
 mod cuda {
+    use std::ffi::c_void;
     use std::sync::{Arc, Mutex};
 
-    use candle_core::cuda::cudarc::driver::{result, CudaEvent, CudaStream};
+    use candle_core::cuda::cudarc::driver::{sys, CudaEvent, CudaStream};
     use candle_core::{Device, Error, Result};
 
-    use super::{DmaLane, DmaTask};
-    use crate::transport::cuda_ops;
+    use super::DmaTask;
+    use crate::transport::{bind_stream_ctx, cu_check, handoff, new_event};
 
     /// Non-blocking CUDA DMA engine overlapping PCIe/D2D transfers with compute.
     pub(crate) struct DmaEngine {
@@ -77,10 +51,10 @@ mod cuda {
                 return Ok(None);
             };
             let compute = dev.cuda_stream();
-            cuda_ops::bind_stream_ctx(&compute)?;
+            bind_stream_ctx(&compute)?;
             let stream = compute.context().new_stream().map_err(Error::wrap)?;
-            let to_compute = cuda_ops::new_event(&compute)?;
-            let from_compute = cuda_ops::new_event(&compute)?;
+            let to_compute = new_event(&compute)?;
+            let from_compute = new_event(&compute)?;
             Ok(Some(Self {
                 stream,
                 compute,
@@ -121,99 +95,77 @@ mod cuda {
             &self.stream
         }
 
-        #[inline]
-        fn lane_stream(&self, lane: DmaLane) -> &CudaStream {
-            match lane {
-                DmaLane::Copy => &self.stream,
-                DmaLane::Compute => &self.compute,
-            }
-        }
-
-        /// Enqueue `task` asynchronously on `lane` (automatically binds CUDA context).
+        /// Enqueue `task` asynchronously on the copy stream.
         ///
         /// # Safety
-        /// All host and device memory referenced by `task` must remain valid (and unaliased for
-        /// writes) until `lane` finishes executing `task`.
-        pub(crate) unsafe fn submit(&self, lane: DmaLane, task: DmaTask<'_>) -> Result<()> {
-            let stream = self.lane_stream(lane);
-            cuda_ops::bind_stream_ctx(stream)?;
+        /// All host/device memory referenced by `task` must remain valid until the copy stream finishes.
+        #[inline]
+        pub(crate) unsafe fn submit(&self, task: DmaTask) -> Result<()> {
+            Self::run_on(&self.stream, task)
+        }
+
+        /// Enqueue `task` asynchronously on candle's compute stream.
+        ///
+        /// # Safety
+        /// All host/device memory referenced by `task` must remain valid until the compute stream finishes.
+        #[inline]
+        pub(crate) unsafe fn submit_compute(&self, task: DmaTask) -> Result<()> {
+            Self::run_on(&self.compute, task)
+        }
+
+        unsafe fn run_on(stream: &CudaStream, task: DmaTask) -> Result<()> {
+            bind_stream_ctx(stream)?;
+            let raw = stream.cu_stream();
             match task {
-                DmaTask::H2d { dst, src, bytes } => {
-                    cuda_ops::memcpy_h2d_async(dst, src, bytes, stream, "DmaTask::H2d")
-                }
-                DmaTask::D2h { dst, src, bytes } => {
-                    cuda_ops::memcpy_d2h_async(dst, src, bytes, stream, "DmaTask::D2h")
-                }
-                DmaTask::D2d { dst, src, bytes } => {
-                    cuda_ops::memcpy_d2d_async(dst, src, bytes, stream, "DmaTask::D2d")
-                }
+                DmaTask::H2d { dst, src, bytes } => cu_check(
+                    sys::cuMemcpyHtoDAsync_v2(dst, src as *const c_void, bytes, raw),
+                    "DmaTask::H2d",
+                ),
+                DmaTask::D2h { dst, src, bytes } => cu_check(
+                    sys::cuMemcpyDtoHAsync_v2(dst as *mut c_void, src, bytes, raw),
+                    "DmaTask::D2h",
+                ),
+                DmaTask::D2d { dst, src, bytes } => cu_check(
+                    sys::cuMemcpyDtoDAsync_v2(dst, src, bytes, raw),
+                    "DmaTask::D2d",
+                ),
                 DmaTask::Zero { dst, bytes } => {
-                    cuda_ops::memset_d8_async(dst, 0, bytes, stream, "DmaTask::Zero")
-                }
-                DmaTask::UploadSpans {
-                    after,
-                    parts,
-                    done,
-                    exact,
-                } => {
-                    debug_assert!(
-                        matches!(lane, DmaLane::Copy),
-                        "UploadSpans runs on DmaLane::Copy"
-                    );
-                    if let Some((start, _)) = done.and_then(|d| d.timing()) {
-                        start.record(&self.stream).map_err(Error::wrap)?;
-                    }
-                    after.wait_copy(self)?;
-                    for (dst, src) in parts {
-                        let bad = if exact {
-                            src.len() != dst.len
-                        } else {
-                            src.len() > dst.len
-                        };
-                        if bad {
-                            candle_core::bail!(
-                                "slot upload of {} bytes into a {}-byte slot",
-                                src.len(),
-                                dst.len
-                            );
-                        }
-                        result::memcpy_htod_async(dst.ptr, src, self.stream.cu_stream())
-                            .map_err(Error::wrap)?;
-                    }
-                    if let Some((_, stop)) = done.and_then(|d| d.timing()) {
-                        stop.record(&self.stream).map_err(Error::wrap)?;
-                    }
-                    if let Some(done) = done {
-                        done.record_copy(self)?;
-                    }
-                    Ok(())
+                    cu_check(sys::cuMemsetD8Async(dst, 0, bytes, raw), "DmaTask::Zero")
                 }
             }
         }
 
-        /// GPU-side barrier from `from` lane to the other lane (`Copy -> Compute` or `Compute -> Copy`).
+        /// GPU-side barrier: order subsequent compute work after everything queued on the copy stream.
         #[inline]
-        pub(crate) fn handoff(&self, from: DmaLane) -> Result<()> {
-            cuda_ops::bind_stream_ctx(&self.compute)?;
-            match from {
-                DmaLane::Copy => cuda_ops::handoff(&self.stream, &self.compute, &self.to_compute),
-                DmaLane::Compute => {
-                    cuda_ops::handoff(&self.compute, &self.stream, &self.from_compute)
-                }
-            }
+        pub(crate) fn handoff_to_compute(&self) -> Result<()> {
+            bind_stream_ctx(&self.compute)?;
+            handoff(&self.stream, &self.compute, &self.to_compute)
         }
 
-        /// Wait on the host for all queued work on `lane` to complete.
+        /// GPU-side barrier: order subsequent copy work after everything queued on the compute stream.
         #[inline]
-        pub(crate) fn sync(&self, lane: DmaLane) -> Result<()> {
-            self.lane_stream(lane).synchronize().map_err(Error::wrap)
+        pub(crate) fn handoff_from_compute(&self) -> Result<()> {
+            bind_stream_ctx(&self.compute)?;
+            handoff(&self.compute, &self.stream, &self.from_compute)
+        }
+
+        /// Wait on the host for all transfers queued on the copy stream.
+        #[inline]
+        pub(crate) fn sync_copy(&self) -> Result<()> {
+            self.stream.synchronize().map_err(Error::wrap)
+        }
+
+        /// Wait on the host for all work queued on the compute stream.
+        #[inline]
+        pub(crate) fn sync_compute(&self) -> Result<()> {
+            self.compute.synchronize().map_err(Error::wrap)
         }
 
         /// Flush the compute stream's pushbuffer so queued kernels launch while the CPU polls.
         #[inline]
         pub(crate) fn kick_compute(&self) -> Result<()> {
-            cuda_ops::bind_stream_ctx(&self.compute)?;
-            cuda_ops::kick_stream(&self.compute);
+            bind_stream_ctx(&self.compute)?;
+            let _ = unsafe { sys::cuStreamQuery(self.compute.cu_stream()) };
             Ok(())
         }
     }
@@ -228,7 +180,7 @@ mod stub {
 
     use candle_core::{Device, Result};
 
-    use super::{DmaLane, DmaTask};
+    use super::DmaTask;
 
     pub(crate) enum DmaEngine {}
 
@@ -238,13 +190,13 @@ mod stub {
         }
         /// # Safety
         /// See the CUDA version.
-        pub(crate) unsafe fn submit(&self, _lane: DmaLane, _task: DmaTask<'_>) -> Result<()> {
+        pub(crate) unsafe fn submit(&self, _task: DmaTask) -> Result<()> {
             match *self {}
         }
-        pub(crate) fn handoff(&self, _from: DmaLane) -> Result<()> {
+        pub(crate) fn handoff_from_compute(&self) -> Result<()> {
             match *self {}
         }
-        pub(crate) fn sync(&self, _lane: DmaLane) -> Result<()> {
+        pub(crate) fn sync_copy(&self) -> Result<()> {
             match *self {}
         }
     }

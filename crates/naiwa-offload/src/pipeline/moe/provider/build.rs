@@ -13,7 +13,7 @@ use crate::memory::{
     alloc_bank_in, slot_bytes_from_stack, CachedLayer, LayerCache, LayerState, LayerTransport,
     LayerWeights, Slot,
 };
-use crate::transport::{ActivationDoorbell, DmaEngine, DmaLane, Fence};
+use crate::transport::{DmaEngine, Doorbell, Fence};
 
 use super::super::{CachedExperts, CpuExperts};
 use super::{attach_prefill, GpuCacheMoeProvider};
@@ -216,7 +216,7 @@ impl RoutedExpertsProvider for GpuCacheMoeProvider {
             None => None,
         };
         let lookahead_chan = if slot_device.is_cuda() && router.is_some() {
-            match ActivationDoorbell::acquire(&slot_device, 16 * hidden) {
+            match Doorbell::activation(&slot_device, 16 * hidden) {
                 Ok(Some(c)) => Some(c),
                 Ok(None) => {
                     debug!("expert cache: no mapped memory for the lookahead doorbell");
@@ -241,7 +241,7 @@ impl RoutedExpertsProvider for GpuCacheMoeProvider {
             {
                 *slots[i].storage.lock() = Some(buf);
             }
-            dma.handoff(DmaLane::Compute)?;
+            dma.handoff_from_compute()?;
         }
         if slots.iter().all(|s| s.storage.lock().is_none()) {
             dma = None;

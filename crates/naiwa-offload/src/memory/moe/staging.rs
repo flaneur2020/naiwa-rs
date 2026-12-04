@@ -9,7 +9,7 @@ use candle_core::quantized::QTensor;
 use candle_core::Device;
 use tracing::{debug, info};
 
-use crate::transport::{DmaEngine, DmaLane, Fence};
+use crate::transport::{DmaEngine, Fence};
 
 use super::{expert_range, Bank, Projections, SlotBuf, SlotData, SlotHandle, SlotMemory};
 
@@ -196,7 +196,7 @@ impl StagingRings {
         };
         // Order the DMA stream after `alloc_bank`'s `QCudaStorage::zeros` on compute stream,
         // otherwise the first lazy ring's H2D copy can race with its zero-initialization.
-        dma.handoff(DmaLane::Compute)?;
+        dma.handoff_from_compute()?;
         let per_slot: usize = bytes.iter().sum();
         let pooled = self.pool.lock().unwrap().is_some();
         let ring = Arc::new(Mutex::new(StagingRing { slots, cursor: 0 }));

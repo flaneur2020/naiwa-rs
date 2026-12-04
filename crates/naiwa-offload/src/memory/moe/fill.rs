@@ -8,7 +8,7 @@ use candle_core::{DType, Tensor};
 use tracing::debug;
 
 use crate::stats;
-use crate::transport::{DmaEngine, DmaLane, DmaTask, Fence};
+use crate::transport::{DmaEngine, Fence};
 
 use super::cache_policy::{fill_candidate, lru_victim, top_k_ids, union_by_votes};
 use super::{
@@ -160,31 +160,24 @@ impl CachedLayer {
         };
         let (g, u, d) = (gate.data()?, up.data()?, down.data()?);
         let parts = [
-            (memory[0].span(), &g[expert_range(&gate, expert_id)?]),
-            (memory[1].span(), &u[expert_range(&up, expert_id)?]),
-            (memory[2].span(), &d[expert_range(&down, expert_id)?]),
+            (&memory[0], &g[expert_range(&gate, expert_id)?]),
+            (&memory[1], &u[expert_range(&up, expert_id)?]),
+            (&memory[2], &d[expert_range(&down, expert_id)?]),
         ];
         if self.cache.borrow_gate.borrowed() {
             return Ok(None);
         }
+        buf.fence.wait_copy(dma)?;
+        let bytes: u64 = parts.iter().map(|(_, src)| src.len() as u64).sum();
         // SAFETY: sources are page-locked stacks outliving the copies (or synced immediately below).
-        unsafe {
-            dma.submit(
-                DmaLane::Copy,
-                DmaTask::UploadSpans {
-                    after: &buf.fence,
-                    parts: &parts,
-                    done: None,
-                    exact: true,
-                },
-            )?;
+        for (mem, src) in parts {
+            unsafe { mem.upload_async(dma, src, true)? };
         }
         if sync {
-            dma.sync(DmaLane::Copy)?;
+            dma.sync_copy()?;
         }
         drop(buf);
         if crate::stats::schedule::enabled() {
-            let bytes = parts.iter().map(|(_, src)| src.len() as u64).sum();
             let tick = self.cache.state.lock().unwrap().tick;
             crate::stats::schedule::detail(
                 self.weights.layer,

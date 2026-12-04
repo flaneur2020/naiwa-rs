@@ -11,7 +11,7 @@ use naiwa_quant::MoEExperts;
 use tracing::{debug, info, warn};
 
 use crate::memory::{trim_device_pool, SlotMemory};
-use crate::transport::{DmaLane, DmaTask, Fence};
+use crate::transport::Fence;
 
 use super::planner::{
     activation_bytes, chunk_scratch, kv_reserve, log_plan, plan_with_lend_depth, plan_with_reserve,
@@ -367,7 +367,7 @@ impl PrefillStream {
                     SlotMemory::alloc_like(&self.device, &stacks[2])?,
                 ]
             };
-            self.copy.handoff(DmaLane::Compute)?;
+            self.copy.handoff_from_compute()?;
             let bytes: usize = stacks.iter().map(|s| s.storage_size_in_bytes()).sum();
             debug!(
                 "prefill stream: {} MiB buffer for layer {layer}'s experts",
@@ -391,29 +391,20 @@ impl PrefillStream {
         buf.bytes = data.iter().map(|d| d.len()).sum();
         buf.copies = data.len();
         let memory = buf.memory.as_ref().expect("allocated above");
-        let parts = [
-            (memory[0].span(), &data[0][..]),
-            (memory[1].span(), &data[1][..]),
-            (memory[2].span(), &data[2][..]),
-        ];
         let queued = Instant::now();
         crate::dbg_note(
             "prefill_load",
             &format!("layer {layer}: queueing {} bytes", buf.bytes),
         );
+        buf.ready.start_timing(&self.copy)?;
+        buf.released.wait_copy(&self.copy)?;
         // SAFETY: registered stacks are page-locked, and `self.layers` keeps them alive
-        // past `Drop` (`self.copy.synchronize()`).
-        unsafe {
-            self.copy.submit(
-                DmaLane::Copy,
-                DmaTask::UploadSpans {
-                    after: &buf.released,
-                    parts: &parts,
-                    done: Some(&buf.ready),
-                    exact: false,
-                },
-            )?;
+        // past `Drop` (`self.copy.sync_copy()`).
+        for (mem, src) in memory.iter().zip(&data) {
+            unsafe { mem.upload_async(&self.copy, src, false)? };
         }
+        buf.ready.stop_timing(&self.copy)?;
+        buf.ready.record_copy(&self.copy)?;
         buf.queued = Some(queued);
         buf.loaded = Some(layer);
         Ok(true)

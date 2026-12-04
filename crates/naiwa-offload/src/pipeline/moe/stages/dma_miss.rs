@@ -8,7 +8,7 @@ use crate::memory::{
     STAGING_RING_FIRST,
 };
 use crate::stats;
-use crate::transport::{DmaEngine, DmaLane, DmaTask};
+use crate::transport::DmaEngine;
 
 use super::Hit;
 
@@ -116,22 +116,13 @@ fn stage_misses(
             };
             let (er, e) = (expert_range(&gate, expert as usize)?, expert as usize);
             let bytes = er.len() + expert_range(&up, e)?.len() + expert_range(&down, e)?.len();
+            buf.fence.wait_copy(dma)?;
             // SAFETY: the stacks are page-locked, and `layer.cpu()` keeps them alive and
             // unmodified for the model's lifetime, well past `done`.
             unsafe {
-                dma.submit(
-                    DmaLane::Copy,
-                    DmaTask::UploadSpans {
-                        after: &buf.fence,
-                        parts: &[
-                            (memory[0].span(), &g[er]),
-                            (memory[1].span(), &u[expert_range(&up, e)?]),
-                            (memory[2].span(), &d[expert_range(&down, e)?]),
-                        ],
-                        done: None,
-                        exact: true,
-                    },
-                )?;
+                memory[0].upload_async(dma, &g[er], true)?;
+                memory[1].upload_async(dma, &u[expert_range(&up, e)?], true)?;
+                memory[2].upload_async(dma, &d[expert_range(&down, e)?], true)?;
             }
             drop(buf);
             stats::record_cache_pcie(bytes as u64);

@@ -16,7 +16,7 @@ use candle_core::{Device, Tensor};
 use naiwa_quant::{Activation, MoEExperts};
 
 use crate::stats;
-use crate::transport::{ActivationDoorbell, DmaEngine, Fence, TopkDoorbell};
+use crate::transport::{DmaEngine, Doorbell, Fence};
 
 use crate::memory::host_weights::PinnedStack;
 use crate::memory::slab::BorrowGate;
@@ -29,7 +29,7 @@ pub(crate) const MAX_DECODE_ROWS: usize = 256;
 
 /// Mutable per-layer decode state: doorbell, slots, and LRU/hit counters.
 pub(crate) struct LayerState {
-    pub(crate) doorbell: Option<Arc<TopkDoorbell>>,
+    pub(crate) doorbell: Option<Arc<Doorbell>>,
     pub(crate) slots: Vec<Slot>,
     pub(crate) hit_counts: Vec<u64>,
     /// Decode steps seen by this layer.
@@ -72,7 +72,7 @@ pub(crate) struct LayerTransport {
     /// Preload completion handoff between the lookahead thread and the token thread.
     pub(crate) preload: Option<Fence>,
     /// Advisory GPU -> host activation doorbell for lookahead prediction.
-    pub(crate) lookahead_chan: Option<Arc<ActivationDoorbell>>,
+    pub(crate) lookahead_chan: Option<Arc<Doorbell>>,
     pub(crate) pcie_frac: f32,
     pub(crate) lookahead_swaps: usize,
     pub(crate) lookahead: bool,
@@ -131,7 +131,7 @@ impl CachedLayer {
     }
 
     #[inline]
-    pub(crate) fn lookahead_chan(&self) -> Option<&Arc<ActivationDoorbell>> {
+    pub(crate) fn lookahead_chan(&self) -> Option<&Arc<Doorbell>> {
         self.transport.lookahead_chan.as_ref()
     }
 
@@ -196,7 +196,7 @@ impl CachedLayer {
     /// Create this layer's top-k doorbell at warmup, sized for the largest decode window.
     pub(crate) fn warmup_doorbell(&self) -> candle_core::Result<()> {
         let cap = MAX_DECODE_ROWS * self.weights.top_k;
-        if let Some(bell) = TopkDoorbell::acquire(&self.weights.slot_device, cap)? {
+        if let Some(bell) = Doorbell::topk(&self.weights.slot_device, cap)? {
             self.cache.state.lock().unwrap().doorbell = Some(Arc::new(bell));
         }
         Ok(())

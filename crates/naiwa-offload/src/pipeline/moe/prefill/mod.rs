@@ -21,7 +21,7 @@ use naiwa_quant::{Activation, ExpertLoadRequest, MoEExperts};
 use parking_lot::RwLock;
 use tracing::{info, warn};
 
-use crate::transport::{DmaEngine, DmaLane, Fence};
+use crate::transport::{DmaEngine, Fence};
 
 use self::buffers::{is_out_of_memory, HostStacks, LayerBuf};
 use self::diagnostics::Peak;
@@ -259,8 +259,8 @@ impl PrefillStream {
         // Fence even on error: kernels reading the buffer may already be queued.
         buf.released.record_compute(&self.device)?;
         if self.borrows() {
-            self.copy.handoff(DmaLane::Compute)?;
-            self.copy.sync(DmaLane::Copy)?;
+            self.copy.handoff_from_compute()?;
+            self.copy.sync_copy()?;
         }
         out.map(Some)
     }
@@ -369,7 +369,7 @@ impl PrefillStreams {
 impl Drop for PrefillStream {
     fn drop(&mut self) {
         // In-flight uploads read the host stacks this struct keeps alive.
-        let _ = self.copy.sync(DmaLane::Copy);
+        let _ = self.copy.sync_copy();
     }
 }
 

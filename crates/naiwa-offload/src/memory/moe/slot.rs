@@ -6,7 +6,7 @@ use candle_core::quantized::QTensor;
 use parking_lot::{ArcRwLockReadGuard, RawRwLock, RwLock};
 
 #[cfg(not(feature = "cuda"))]
-use crate::transport::DeviceSpan;
+use crate::transport::DmaEngine;
 use crate::transport::Fence;
 
 /// Shared handle to a [`SlotBuf`] synchronized by an `RwLock` (multiple concurrent GPU readers,
@@ -26,7 +26,7 @@ mod cuda_slot {
     use candle_core::quantized::{QStorage, QTensor};
     use candle_core::{Device, Error, Result, Shape};
 
-    use crate::transport::DeviceSpan;
+    use crate::transport::{DmaEngine, DmaTask};
 
     /// One expert projection's device memory, overwritten in place over a [`CopyStream`].
     pub(crate) struct SlotMemory {
@@ -55,12 +55,34 @@ mod cuda_slot {
             self.len
         }
 
+        /// Queue an async H2D upload of `src` into this slot's device memory on `dma`.
+        ///
+        /// # Safety
+        /// `src` must be page-locked and live until `dma` completes.
         #[inline]
-        pub(crate) fn span(&self) -> DeviceSpan {
-            DeviceSpan {
-                ptr: self.ptr,
-                len: self.len,
+        pub(crate) unsafe fn upload_async(
+            &self,
+            dma: &DmaEngine,
+            src: &[u8],
+            exact: bool,
+        ) -> Result<()> {
+            let bad = if exact {
+                src.len() != self.len
+            } else {
+                src.len() > self.len
+            };
+            if bad {
+                candle_core::bail!(
+                    "slot upload of {} bytes into a {}-byte slot",
+                    src.len(),
+                    self.len
+                );
             }
+            dma.submit(DmaTask::H2d {
+                dst: self.ptr,
+                src: src.as_ptr(),
+                bytes: src.len(),
+            })
         }
 
         /// A zero-copy view of `el_count` elements at `byte_offset` inside this slot's bytes.
@@ -180,7 +202,14 @@ impl SlotMemory {
         match *self {}
     }
 
-    pub(crate) fn span(&self) -> DeviceSpan {
+    /// # Safety
+    /// See the CUDA version.
+    pub(crate) unsafe fn upload_async(
+        &self,
+        _dma: &DmaEngine,
+        _src: &[u8],
+        _exact: bool,
+    ) -> candle_core::Result<()> {
         match *self {}
     }
 
