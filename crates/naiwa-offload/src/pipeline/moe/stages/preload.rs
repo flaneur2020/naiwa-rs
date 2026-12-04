@@ -44,10 +44,10 @@ impl Preload {
         } else if let Some(chan) = layer.lookahead_chan() {
             let n = rows * hidden;
             // Advisory: skip prompt-chunk tails wider than the mapped verify window.
-            if n <= chan.max_n() {
-                if let Some((bell, last_seq)) = chan.publish_activation(x2d, n)? {
+            if n <= chan.capacity() {
+                if let Some((bell, last_seq)) = chan.publish(x2d, n)? {
                     schedule_prediction(Box::new(move || {
-                        if let Some(v) = bell.read_activation(last_seq, n) {
+                        if let Some(v) = bell.read(last_seq, n) {
                             let x = Tensor::from_vec(v, (rows, next.hidden()), &Device::Cpu);
                             if let Err(e) = x.and_then(|x| next.prefetch_predicted(&x)) {
                                 debug!(

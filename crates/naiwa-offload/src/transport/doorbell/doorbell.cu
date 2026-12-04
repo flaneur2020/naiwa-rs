@@ -5,7 +5,7 @@
 //
 // 1. doorbell_d2h: GPU -> CPU copy of 1 or 2 contiguous 32-bit word spans (covers both
 //    TopkDoorbell [ids + weights] and ActivationDoorbell [f32 activations]), then *d_seq += 1.
-// 2. doorbell_h2d: CPU -> GPU spin on *d_seq >= target, copy n f32s to device dst, then
+// 2. doorbell_h2d: CPU -> GPU spin on *d_seq >= target, copy n 32-bit words to device dst, then
 //    publish *d_consumed = target for host ring backpressure.
 #include <cuda_runtime.h>
 #include <stdint.h>
@@ -53,9 +53,9 @@ extern "C" void doorbell_d2h(
 __global__ void doorbell_h2d_kernel(
     const volatile uint32_t* d_seq,
     uint32_t target,
-    const volatile float* d_payload,
+    const volatile uint32_t* d_payload,
     volatile uint32_t* d_consumed,
-    float* dst,
+    uint32_t* dst,
     int n)
 {
     if (threadIdx.x == 0) {
@@ -89,8 +89,8 @@ extern "C" void doorbell_h2d(
     doorbell_h2d_kernel<<<1, 128, 0, (cudaStream_t)stream>>>(
         (const volatile uint32_t*)d_seq,
         target,
-        (const volatile float*)d_payload,
+        (const volatile uint32_t*)d_payload,
         (volatile uint32_t*)d_consumed,
-        (float*)dst,
+        (uint32_t*)dst,
         n);
 }

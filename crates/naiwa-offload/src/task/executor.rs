@@ -50,7 +50,7 @@ pub(crate) enum PendingTensor {
     Doorbell {
         dev: candle_core::cuda_backend::CudaDevice,
         shape: (usize, usize),
-        bell: Arc<crate::transport::Doorbell>,
+        bell: Arc<crate::transport::CpuResultDoorbell>,
         seq: u32,
     },
 }
@@ -268,12 +268,12 @@ mod bridge {
     use candle_core::cuda_backend::CudaDevice;
     use candle_core::{Device, Error, Result};
 
-    use crate::transport::Doorbell;
+    use crate::transport::CpuResultDoorbell;
 
     #[derive(Default)]
     pub(super) struct ResultState {
-        bell: Option<Arc<Doorbell>>,
-        retired: Vec<Arc<Doorbell>>,
+        bell: Option<Arc<CpuResultDoorbell>>,
+        retired: Vec<Arc<CpuResultDoorbell>>,
         error: Option<String>,
     }
 
@@ -285,7 +285,7 @@ mod bridge {
         state: &Mutex<ResultState>,
         dev: &CudaDevice,
         min_n: usize,
-    ) -> Result<Arc<Doorbell>> {
+    ) -> Result<Arc<CpuResultDoorbell>> {
         let mut s = state.lock().unwrap();
         ensure_bell_locked(&mut s, dev, min_n)
     }
@@ -294,7 +294,7 @@ mod bridge {
         state: &Mutex<ResultState>,
         dev: &CudaDevice,
         min_n: usize,
-    ) -> Result<Arc<Doorbell>> {
+    ) -> Result<Arc<CpuResultDoorbell>> {
         let mut s = state.lock().unwrap();
         if let Some(err) = s.error.take() {
             return Err(Error::Msg(format!("CPU experts failed: {err}")));
@@ -306,18 +306,18 @@ mod bridge {
         s: &mut ResultState,
         dev: &CudaDevice,
         min_n: usize,
-    ) -> Result<Arc<Doorbell>> {
+    ) -> Result<Arc<CpuResultDoorbell>> {
         if let Some(current) = &s.bell {
-            if current.max_n() >= min_n {
+            if current.capacity() >= min_n {
                 return Ok(Arc::clone(current));
             }
             tracing::debug!(
                 "CPU-result window {min_n} f32 exceeds ring capacity {}; growing",
-                current.max_n()
+                current.capacity()
             );
         }
-        let want = min_n.max(s.bell.as_ref().map_or(0, |b| 2 * b.max_n()));
-        let bell = Doorbell::result(&Device::Cuda(dev.clone()), want)?
+        let want = min_n.max(s.bell.as_ref().map_or(0, |b| 2 * b.capacity()));
+        let bell = CpuResultDoorbell::new(&Device::Cuda(dev.clone()), want)?
             .ok_or_else(|| Error::Msg("no mapped memory for the CPU-result doorbell".into()))?;
         if let Some(old) = s.bell.replace(bell) {
             s.retired.push(old);
@@ -326,10 +326,10 @@ mod bridge {
     }
 
     /// Single-use RAII publisher: guarantees `seq` is always published once (even on panic/error).
-    pub(super) struct ResultGuard(Option<(Arc<Doorbell>, u32)>);
+    pub(super) struct ResultGuard(Option<(Arc<CpuResultDoorbell>, u32)>);
 
     impl ResultGuard {
-        pub(super) fn new(bell: Arc<Doorbell>, seq: u32) -> Self {
+        pub(super) fn new(bell: Arc<CpuResultDoorbell>, seq: u32) -> Self {
             Self(Some((bell, seq)))
         }
 
@@ -337,7 +337,7 @@ mod bridge {
             let Some((bell, seq)) = self.0.take() else {
                 return;
             };
-            if !bell.publish_result(values, seq) {
+            if !bell.publish(values, seq) {
                 crate::stats::record_cache_result_stall();
                 static WARNED: std::sync::Once = std::sync::Once::new();
                 WARNED.call_once(|| {

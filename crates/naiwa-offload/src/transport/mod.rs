@@ -4,7 +4,8 @@
 //! - [`DmaEngine`] (+ [`DmaLane`], [`DmaHandle`]): async DMA transfers on `Copy` / `Compute`
 //!   lanes, stream handoffs, and pooled `mark()` completion handles.
 //! - [`HostBuf`]: page-locked / device-mapped host buffer with volatile polling.
-//! - [`Doorbell`]: unified GPU↔CPU zero-sync mapped ring (`topk`, `activation`, `result`).
+//! - [`TopkDoorbell`], [`ActivationDoorbell`], [`CpuResultDoorbell`], [`KvMissDoorbell`]:
+//!   zero-sync GPU↔CPU mapped ring doorbells sharing a private `DoorbellInner`.
 
 mod dma_engine;
 mod doorbell;
@@ -12,7 +13,9 @@ mod doorbell;
 mod host_buf;
 
 pub(crate) use dma_engine::{DmaEngine, DmaHandle, DmaLane};
-pub(crate) use doorbell::Doorbell;
+pub(crate) use doorbell::{ActivationDoorbell, TopkDoorbell};
+#[cfg(feature = "cuda")]
+pub(crate) use doorbell::{CpuResultDoorbell, KvMissDoorbell};
 #[cfg(feature = "cuda")]
 pub(crate) use host_buf::HostBuf;
 

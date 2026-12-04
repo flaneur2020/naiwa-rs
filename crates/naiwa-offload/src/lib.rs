@@ -1,10 +1,10 @@
 //! `naiwa-offload`: edge heterogeneous MoE and sparse KV offloading engine.
 //!
 //! Strict layered unidirectional DAG (+ cross-cutting `config` / `stats`):
-//! - `transport` (L1): minimal 3-concept hardware async I/O facade (`DmaEngine` / `DmaHandle`,
-//!   `HostBuf`, `Doorbell`; all submodules private).
+//! - `transport` (L1): minimal hardware async I/O facade (`DmaEngine` / `DmaHandle`,
+//!   `HostBuf`, concrete doorbells; all submodules private).
 //! - `task`      (L2): deep crate-private CPU execution runtime (`executor`, `spin_pool`) — owns
-//!   foreground FIFO, bounded idle-gap lane, quiescing, and CUDA `ResultDoorbell` delivery.
+//!   foreground FIFO, bounded idle-gap lane, quiescing, and CUDA `CpuResultDoorbell` delivery.
 //! - `memory`    (L2): general VRAM/host building blocks (`vram`, `slab`, `host_arena`, `page_table`,
 //!   `host_pin`) and symmetric domain memory subsystems (`memory::moe`, `memory::attn`).
 //! - `pipeline`  (L3): symmetric staged execution pipelines:

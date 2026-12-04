@@ -1,19 +1,18 @@
-//! KV-specific zero-sync mapped host/GPU protocols layered over [`crate::transport::HostBuf`].
+//! KV-specific zero-sync mapped host/GPU protocols layered over [`crate::transport`].
 //!
-//! - [`MappedDoorbell`]: GPU→CPU publication channel (`[seq, n_unique, overflow, total_hits]` +
+//! - [`KvMissDoorbell`]: GPU→CPU publication channel (`[seq, n_unique, overflow, total_hits]` +
 //!   `page_ids[max_stage]`) written by `qsa_partition_hits_misses`.
 //! - [`MappedCmdRing`]: 32-slot CPU→GPU command ring for `write_slots_4` and `gpu_slot_of` patches.
 
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
 use candle_core::Result;
 
-use crate::transport::HostBuf;
+use crate::transport::{HostBuf, KvMissDoorbell};
 
 /// Combined mapped doorbell + command ring channel owned by [`KvOffloadInner`](super::cache::KvOffloadInner).
 pub(crate) struct KvChannel {
-    pub(crate) doorbell: MappedDoorbell,
+    pub(crate) doorbell: KvMissDoorbell,
     pub(crate) cmd_ring: MappedCmdRing,
     next_doorbell_seq: u32,
 }
@@ -21,7 +20,7 @@ pub(crate) struct KvChannel {
 impl KvChannel {
     pub(crate) fn alloc(max_stage_pages: usize) -> Result<Self> {
         Ok(Self {
-            doorbell: MappedDoorbell::alloc(max_stage_pages)?,
+            doorbell: KvMissDoorbell::alloc(max_stage_pages)?,
             cmd_ring: MappedCmdRing::alloc()?,
             next_doorbell_seq: 0,
         })
@@ -30,63 +29,6 @@ impl KvChannel {
     pub(crate) fn alloc_doorbell_seq(&mut self) -> u32 {
         self.next_doorbell_seq = self.next_doorbell_seq.wrapping_add(1).max(1);
         self.next_doorbell_seq
-    }
-}
-
-/// Device-mapped pinned doorbell (`[seq, n_unique, overflow, total_hits]` + `page_ids[max_stage]`).
-pub(crate) struct MappedDoorbell {
-    buf: HostBuf,
-    max_stage_pages: usize,
-}
-
-impl MappedDoorbell {
-    const HEADER_BYTES: usize = 16;
-
-    pub(crate) fn alloc(max_stage_pages: usize) -> Result<Self> {
-        let len = Self::HEADER_BYTES + max_stage_pages * std::mem::size_of::<i32>();
-        let buf = HostBuf::alloc_mapped(len, "kv-offload doorbell")?;
-        Ok(Self {
-            buf,
-            max_stage_pages,
-        })
-    }
-
-    pub(crate) fn hdr_dev_ptr(&self) -> *mut u32 {
-        self.buf.dev_ptr() as *mut u32
-    }
-
-    pub(crate) fn pages_dev_ptr(&self) -> *mut i32 {
-        (self.buf.dev_ptr() + Self::HEADER_BYTES as u64) as *mut i32
-    }
-
-    /// Spin-wait until the partition kernel publishes `seq >= target_seq`.
-    /// Returns `(n_unique_misses, overflow, total_hits)`.
-    pub(crate) fn wait_seq(&self, target_seq: u32) -> (usize, bool, u32) {
-        let _ = self.buf.wait_u32(
-            0,
-            target_seq,
-            200_000,
-            None,
-            Duration::from_micros(5),
-        );
-        let n_unique = self.buf.read_volatile::<u32>(4) as usize;
-        let overflow = self.buf.read_volatile::<u32>(8) != 0;
-        let total_hits = self.buf.read_volatile::<u32>(12);
-        (n_unique.min(self.max_stage_pages), overflow, total_hits)
-    }
-
-    pub(crate) fn read_pages(&self, n_unique: usize, dst: &mut Vec<i32>) {
-        dst.clear();
-        if n_unique == 0 {
-            return;
-        }
-        let src = unsafe {
-            std::slice::from_raw_parts(
-                self.buf.host_ptr().add(Self::HEADER_BYTES) as *const i32,
-                n_unique,
-            )
-        };
-        dst.extend_from_slice(src);
     }
 }
 
