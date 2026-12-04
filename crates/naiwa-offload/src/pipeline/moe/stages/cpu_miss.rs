@@ -1,17 +1,17 @@
-//! CPU miss experts: the fused decode, submit the CPU job, upload its result through the result
-//! doorbell.
+//! CPU miss experts: fused decode, CPU executor submission, and result doorbell upload.
 
 use std::sync::Arc;
-
+use std::time::Instant;
 use candle_core::{DType, Device, Result, Tensor};
 
 use crate::memory::expert::fused_decode;
 use crate::memory::CachedLayer;
 use crate::task::{self, PendingTensor};
+use super::pack_padded_rows;
 
 pub(crate) struct CpuPending {
     inner: PendingTensor,
-    timeline: Option<(std::time::Instant, usize, u64)>,
+    timeline: Option<(Instant, usize, u64)>,
 }
 
 impl CpuPending {
@@ -27,78 +27,59 @@ pub(crate) struct CpuMiss;
 
 impl CpuMiss {
     pub(crate) fn submit(
-        layer: &Arc<CachedLayer>,
-        misses: &[Vec<(u32, f32)>],
-        x2d: &Tensor,
-        rows: usize,
-        route_ready: Option<std::time::Instant>,
+        layer: &Arc<CachedLayer>, misses: &[Vec<(u32, f32)>], x2d: &Tensor, rows: usize, route_ready: Option<Instant>,
     ) -> Result<Option<CpuPending>> {
-        if misses.iter().all(Vec::is_empty) {
-            return Ok(None);
-        }
-        let schedule_tick = if crate::stats::schedule::enabled() {
-            layer.state().lock().unwrap().tick
-        } else { 0 };
-        let schedule_layer = layer.layer();
-        let timeline = route_ready.map(|origin| (origin, layer.layer(), layer.state().lock().unwrap().tick));
-        let enter_us = route_ready.map(|t| t.elapsed().as_micros()).unwrap_or(0);
-        let width = misses.iter().map(Vec::len).max().unwrap_or(0);
-        let pad = misses.iter().flatten().next().map_or(0, |&(id, _)| id);
-        let mut ids = Vec::with_capacity(rows * width);
-        let mut ws = Vec::with_capacity(rows * width);
-        for row in misses {
-            for i in 0..width {
-                let (id, w) = row.get(i).copied().unwrap_or((pad, 0.0));
-                ids.push(id);
-                ws.push(w);
-            }
-        }
-        let copy_begin_us = route_ready.map(|t| t.elapsed().as_micros()).unwrap_or(0);
+        if misses.iter().all(Vec::is_empty) { return Ok(None); }
+        let sched_on = crate::stats::schedule::enabled();
+        let sched_tick = if sched_on { layer.state().lock().unwrap().tick } else { 0 };
+        let sched_layer = layer.layer();
+        let timeline = route_ready.map(|origin| (origin, sched_layer, layer.state().lock().unwrap().tick));
+        let us = |t: Option<Instant>| t.map_or(0, |o| o.elapsed().as_micros());
+        let enter_us = us(route_ready);
+
+        let (ids, ws, width) = pack_padded_rows(misses);
+        let copy_begin_us = us(route_ready);
         let xs_cpu = x2d.unsqueeze(0)?.to_device(&Device::Cpu)?;
-        crate::stats::schedule::event(schedule_layer, schedule_tick, "cpu_submit");
-        let submit_us = route_ready.map(|t| t.elapsed().as_micros()).unwrap_or(0);
-        let n = rows * layer.hidden();
-        let this = Arc::clone(layer);
+        crate::stats::schedule::event(sched_layer, sched_tick, "cpu_submit");
+        let submit_us = us(route_ready);
+
+        let (n, this) = (rows * layer.hidden(), Arc::clone(layer));
         let job = move || {
-            crate::stats::schedule::event(schedule_layer, schedule_tick, "cpu_worker");
-            let worker_us = route_ready.map(|t| t.elapsed().as_micros()).unwrap_or(0);
+            crate::stats::schedule::event(sched_layer, sched_tick, "cpu_worker");
+            let worker_us = route_ready.map_or(0, |o| o.elapsed().as_micros());
             let x = xs_cpu.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
-            let trace = crate::config::diag().cpu_layer_trace;
-            let started = trace.then(std::time::Instant::now);
-            let result = fused_decode(&this.cpu(), this.act(), &x, &ids, &ws, width)?;
+            let started = crate::config::diag().cpu_layer_trace.then(Instant::now);
+            let result = fused_decode(this.cpu(), this.act(), &x, &ids, &ws, width)?;
             if let Some(started) = started {
-                // Time computation only; formatting and stderr are outside the measurement.
-                let us = started.elapsed().as_micros();
-                let active: Vec<_> = ids.iter().zip(&ws).filter(|(_, w)| **w != 0.0).map(|(id, _)| *id).collect();
+                let elapsed_us = started.elapsed().as_micros();
+                let active: Vec<_> = ids.iter().zip(&ws).filter(|(_, w)| **w != 0.0).map(|(&id, _)| id).collect();
                 let mut distinct = active.clone();
                 distinct.sort_unstable();
                 distinct.dedup();
                 let dtype = this.cpu().expert_qtensors().map(|(g, _, _)| g.dtype());
-                eprintln!("CPU_IDS layer={} rows={} ids={:?}", this.layer(), rows, active);
-                eprintln!("CPU_LAYER layer={} rows={} pairs={} experts={} us={} dtype={:?} fused={}",
-                    this.layer(), rows, active.len(), distinct.len(), us, dtype, result.is_some());
+                eprintln!("CPU_IDS layer={} rows={} ids={active:?}", this.layer(), rows);
+                eprintln!("CPU_LAYER layer={} rows={} pairs={} experts={} us={elapsed_us} dtype={dtype:?} fused={}", this.layer(), rows, active.len(), distinct.len(), result.is_some());
             }
             if let Some((origin, layer, tick)) = timeline {
-                // Absolute offsets from Route::submit return. This is compute return, not publication
-                // or GPU consumption. Logging occurs after the timestamp and perturbs publication.
-                let done_us = origin.elapsed().as_micros();
-                eprintln!("CPU_TASK layer={layer} tick={tick} rows={rows} enter_us={enter_us} copy_begin_us={copy_begin_us} submit_us={submit_us} worker_us={worker_us} compute_return_us={done_us} fused={} ids={ids:?} weights={:?}", result.is_some(), ws.iter().map(|w| w.to_bits()).collect::<Vec<_>>());
+                let wbits: Vec<_> = ws.iter().map(|w| w.to_bits()).collect();
+                eprintln!(
+                    "CPU_TASK layer={layer} tick={tick} rows={rows} enter_us={enter_us} copy_begin_us={copy_begin_us} \
+                     submit_us={submit_us} worker_us={worker_us} compute_return_us={} fused={} ids={ids:?} weights={wbits:?}",
+                    origin.elapsed().as_micros(), result.is_some()
+                );
             }
             if let Some(ys) = result {
-                crate::stats::schedule::event(schedule_layer, schedule_tick, "cpu_compute_return");
+                crate::stats::schedule::event(sched_layer, sched_tick, "cpu_compute_return");
                 return Ok(ys);
             }
-            let xs_cpu = Tensor::from_vec(x, (1, rows, n / rows.max(1)), &Device::Cpu)?;
-            let miss_w_t = Tensor::from_vec(ws, (rows, width), &Device::Cpu)?;
-            let miss_ids_t = Tensor::from_vec(ids, (rows, width), &Device::Cpu)?;
-            this.cpu()
-                .forward(&xs_cpu, miss_w_t, &miss_ids_t)?
-                .to_dtype(DType::F32)?
-                .flatten_all()?
-                .to_vec1::<f32>()
+            let (xs_t, w_t, ids_t) = (
+                Tensor::from_vec(x, (1, rows, n / rows.max(1)), &Device::Cpu)?,
+                Tensor::from_vec(ws, (rows, width), &Device::Cpu)?,
+                Tensor::from_vec(ids, (rows, width), &Device::Cpu)?,
+            );
+            this.cpu().forward(&xs_t, w_t, &ids_t)?.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()
         };
-        let tag = crate::stats::schedule::enabled().then_some((schedule_layer, schedule_tick));
-        let pending = task::submit_result(layer.slot_device(), (rows, layer.hidden()), tag, job)?;
+        let pending = task::submit_result(layer.slot_device(), (rows, layer.hidden()), sched_on.then_some((sched_layer, sched_tick)), job)?;
         Ok(Some(CpuPending { inner: pending, timeline }))
     }
 }
