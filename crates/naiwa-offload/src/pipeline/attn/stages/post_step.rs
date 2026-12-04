@@ -51,7 +51,7 @@ impl PostStep {
         unique_miss_ids: &[i32],
         enable_promotions: bool,
     ) -> Result<()> {
-        inner.pool.dma.compute_before_copy()?;
+        inner.pool.dma.handoff(DmaLane::Compute)?;
 
         let page_bytes = inner.pool.page_bytes;
         let kv_stage_ptr = inner.pool.kv_stage_ptr;

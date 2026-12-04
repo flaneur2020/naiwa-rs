@@ -26,7 +26,7 @@
 //!    - Token-thread callers (`promote_staged`) must use `BorrowGate::try_lock_access()` and stand
 //!      down if contended, never blocking behind a lookahead fill.
 //! 2. **Stream ordering:**
-//!    - Preload completion (`DmaHandle::wait_on_compute`) is waited before resident compute.
+//!    - Preload completion (`DmaHandle::wait(DmaLane::Compute)`) is waited before resident compute.
 //!    - Resident experts run before `wait_staging`; staged experts run after `wait_staging`.
 //!    - Compute read markers (`dma.mark(DmaLane::Compute)`) are recorded after kernels reading
 //!      a slot are enqueued and before any [`SlotRead`] lease is dropped.

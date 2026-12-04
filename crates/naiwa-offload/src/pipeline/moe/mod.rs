@@ -49,7 +49,7 @@ pub(crate) fn enter_prefill_loan(
         borrow_gate.set_borrowed(true);
     }
     let base = slab.base()?;
-    dma.compute_before_copy()?;
+    dma.handoff(DmaLane::Compute)?;
     let zeroed = loaned.max(650usize << 20).min(slab.bytes());
     // SAFETY: the span is inside the live slab; memset is queued before any upload.
     #[cfg(feature = "cuda")]

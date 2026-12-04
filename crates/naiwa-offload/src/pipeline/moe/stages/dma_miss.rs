@@ -89,7 +89,7 @@ fn stage_misses(
     // If another quant shape previously used the unified staging pool, wait for its readers
     // BEFORE locking `ring` (zero nested ring locks, zero extra Arc strong_count).
     if !chosen.is_empty() {
-        layer.staging().wait_cross_shape(key, dma)?;
+        layer.staging().wait_cross_shape(key)?;
     }
     // Everything below runs under the ring mutex: the whole pipeline is on the token
     // thread, so this lock only excludes the (one-time) creation race in `staging_ring`.
@@ -118,7 +118,7 @@ fn stage_misses(
             let (er, e) = (expert_range(&gate, expert as usize)?, expert as usize);
             let bytes = er.len() + expert_range(&up, e)?.len() + expert_range(&down, e)?.len();
             if let Some(done) = buf.read_done.lock().take() {
-                done.wait_on_copy(dma)?;
+                done.wait(DmaLane::Copy)?;
             }
             // SAFETY: the stacks are page-locked, and `layer.cpu()` keeps them alive and
             // unmodified for the model's lifetime, well past `done`.

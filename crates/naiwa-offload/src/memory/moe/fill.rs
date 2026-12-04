@@ -168,7 +168,7 @@ impl CachedLayer {
             return Ok(None);
         }
         if let Some(done) = buf.read_done.lock().take() {
-            done.wait_on_copy(dma)?;
+            done.wait(DmaLane::Copy)?;
         }
         let bytes: u64 = parts.iter().map(|(_, src)| src.len() as u64).sum();
         // SAFETY: sources are page-locked stacks outliving the copies (or synced immediately below).

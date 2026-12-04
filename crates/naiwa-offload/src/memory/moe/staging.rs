@@ -9,7 +9,7 @@ use candle_core::quantized::QTensor;
 use candle_core::Device;
 use tracing::{debug, info};
 
-use crate::transport::DmaEngine;
+use crate::transport::{DmaEngine, DmaLane};
 
 use super::{expert_range, Bank, Projections, SlotBuf, SlotData, SlotHandle, SlotMemory};
 
@@ -119,11 +119,7 @@ impl StagingRings {
     /// When switching to a different quant shape on the unified pool, wait for EVERY dirty prior
     /// shape's staged slots (not just its last batch) to be released by host readers and finished
     /// on the compute stream before `cs` overwrites overlapping slab bytes.
-    pub(crate) fn wait_cross_shape(
-        &self,
-        key: StagingKey,
-        dma: &DmaEngine,
-    ) -> candle_core::Result<()> {
+    pub(crate) fn wait_cross_shape(&self, key: StagingKey) -> candle_core::Result<()> {
         if self.pool.lock().unwrap().is_none() {
             return Ok(());
         }
@@ -155,7 +151,7 @@ impl StagingRings {
             for slot in &guard.slots {
                 let done = slot.write().read_done.lock().take();
                 if let Some(done) = done {
-                    done.wait_on_copy(dma)?;
+                    done.wait(DmaLane::Copy)?;
                 }
             }
         }
@@ -198,7 +194,7 @@ impl StagingRings {
         };
         // Order the DMA stream after `alloc_bank`'s `QCudaStorage::zeros` on compute stream,
         // otherwise the first lazy ring's H2D copy can race with its zero-initialization.
-        dma.compute_before_copy()?;
+        dma.handoff(DmaLane::Compute)?;
         let per_slot: usize = bytes.iter().sum();
         let pooled = self.pool.lock().unwrap().is_some();
         let ring = Arc::new(Mutex::new(StagingRing { slots, cursor: 0 }));

@@ -238,7 +238,7 @@ impl PrefillStream {
         let t_wait = Instant::now();
         let ready = buf.ready.take();
         if let Some(ready) = &ready {
-            ready.wait_on_compute()?;
+            ready.wait(DmaLane::Compute)?;
         }
         let waited = t_wait.elapsed();
         if let Some(us) = ready.as_ref().and_then(|r| r.micros()) {
@@ -262,7 +262,7 @@ impl PrefillStream {
         // Mark even on error: kernels reading the buffer may already be queued.
         buf.released = Some(self.copy.mark(DmaLane::Compute)?);
         if self.borrows() {
-            self.copy.compute_before_copy()?;
+            self.copy.handoff(DmaLane::Compute)?;
             self.copy.sync(DmaLane::Copy)?;
         }
         out.map(Some)

@@ -16,7 +16,7 @@ use candle_core::{Device, Tensor};
 use naiwa_quant::{Activation, MoEExperts};
 
 use crate::stats;
-use crate::transport::{DmaEngine, DmaHandle, Doorbell};
+use crate::transport::{DmaEngine, DmaHandle, DmaLane, Doorbell};
 
 use crate::memory::host_weights::PinnedStack;
 use crate::memory::slab::BorrowGate;
@@ -178,7 +178,7 @@ impl CachedLayer {
     pub(crate) fn wait_staging(&self) -> candle_core::Result<()> {
         if let Some(done) = self.transport.staging_done.lock().take() {
             stats::record_cache_sync_wait();
-            done.wait_on_compute()?;
+            done.wait(DmaLane::Compute)?;
         }
         Ok(())
     }
@@ -188,7 +188,7 @@ impl CachedLayer {
     pub(crate) fn wait_preload(&self) -> candle_core::Result<()> {
         if let Some(done) = self.transport.preload.lock().take() {
             stats::record_cache_sync_wait();
-            done.wait_on_compute()?;
+            done.wait(DmaLane::Compute)?;
         }
         Ok(())
     }

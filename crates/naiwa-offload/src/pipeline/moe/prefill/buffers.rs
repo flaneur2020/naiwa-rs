@@ -11,7 +11,7 @@ use naiwa_quant::MoEExperts;
 use tracing::{debug, info, warn};
 
 use crate::memory::{trim_device_pool, SlotMemory};
-use crate::transport::DmaHandle;
+use crate::transport::{DmaHandle, DmaLane};
 
 use super::planner::{
     activation_bytes, chunk_scratch, kv_reserve, log_plan, plan_with_lend_depth, plan_with_reserve,
@@ -342,7 +342,7 @@ impl PrefillStream {
                     &format!("layer {layer}: waiting for the old upload"),
                 );
                 if let Some(ready) = buf.ready.take() {
-                    ready.wait_on_compute()?;
+                    ready.wait(DmaLane::Compute)?;
                 }
                 crate::dbg_note(
                     "prefill_load",
@@ -369,7 +369,7 @@ impl PrefillStream {
                     SlotMemory::alloc_like(&self.device, &stacks[2])?,
                 ]
             };
-            self.copy.compute_before_copy()?;
+            self.copy.handoff(DmaLane::Compute)?;
             let bytes: usize = stacks.iter().map(|s| s.storage_size_in_bytes()).sum();
             debug!(
                 "prefill stream: {} MiB buffer for layer {layer}'s experts",
@@ -398,9 +398,9 @@ impl PrefillStream {
             &format!("layer {layer}: queueing {} bytes", buf.bytes),
         );
         let released = buf.released.take();
-        let ready = self.copy.timed_copy(|| {
+        let ready = self.copy.timed_mark(DmaLane::Copy, || {
             if let Some(rel) = released {
-                rel.wait_on_copy(&self.copy)?;
+                rel.wait(DmaLane::Copy)?;
             }
             let memory = buf.memory.as_ref().expect("allocated above");
             // SAFETY: registered stacks are page-locked, and `self.layers` keeps them alive

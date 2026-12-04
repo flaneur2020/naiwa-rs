@@ -1,14 +1,15 @@
 //! Asynchronous DMA engine ([`DmaEngine`]) over [`DmaLane`] (`Copy` / `Compute`) and its pooled
 //! completion handle ([`DmaHandle`]).
 //!
-//! Callers never construct or manage CUDA events directly:
-//! - Transfers & control target a [`DmaLane`]: `h2d`, `d2h`, `d2d`, `zero`, `mark`, `sync`, `kick`.
-//! - One-shot stream barriers read like English: `copy_before_compute()`, `compute_before_copy()`.
-//! - `mark(lane)` and `timed_copy(|| ...)` return a cheaply `Clone`-able [`DmaHandle`] whose
-//!   underlying `CudaEvent` recycles back into the engine's pool on `Drop` (zero steady-state
-//!   `cuEventCreate` / `cuEventDestroy` overhead).
+//! Every stream operation is uniformly parameterized by [`DmaLane`]:
+//! - `DmaEngine`: `h2d`, `d2h`, `d2d`, `zero`, `mark`, `timed_mark`, `handoff`, `sync`, `kick`.
+//! - `DmaHandle`: `wait(lane)`, `wait_host()`, `micros()`.
+//!
+//! `mark(lane)` and `timed_mark(lane, || ...)` return a cheaply `Clone`-able [`DmaHandle`] whose
+//! underlying `CudaEvent` recycles back into the engine's pool on `Drop` (zero steady-state
+//! `cuEventCreate` / `cuEventDestroy` overhead).
 
-/// Which GPU stream lane executes a [`DmaEngine`] operation.
+/// Which GPU stream lane executes a [`DmaEngine`] or [`DmaHandle`] operation.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) enum DmaLane {
@@ -59,6 +60,7 @@ mod cuda {
     struct HandleInner {
         event: Option<CudaEvent>,
         timing: Option<(CudaEvent, CudaEvent)>,
+        copy: Arc<CudaStream>,
         compute: Arc<CudaStream>,
         pool: Weak<EventPool>,
     }
@@ -76,27 +78,22 @@ mod cuda {
         }
     }
 
-    /// Completion handle returned by [`DmaEngine::mark`] or [`DmaEngine::timed_copy`].
+    /// Completion handle returned by [`DmaEngine::mark`] or [`DmaEngine::timed_mark`].
     /// Cheaply `Clone`-able; recycles its CUDA event back into the engine's pool on final drop.
     #[derive(Clone)]
     pub(crate) struct DmaHandle(Arc<HandleInner>);
 
     impl DmaHandle {
-        /// Order the compute stream after this handle (GPU-side wait).
+        /// Order `lane` after this handle (GPU-side wait; binds `lane`'s CUDA context).
         #[inline]
-        pub(crate) fn wait_on_compute(&self) -> Result<()> {
+        pub(crate) fn wait(&self, lane: DmaLane) -> Result<()> {
+            let stream = match lane {
+                DmaLane::Copy => &self.0.copy,
+                DmaLane::Compute => &self.0.compute,
+            };
+            bind_stream_ctx(stream)?;
             if let Some(ev) = &self.0.event {
-                self.0.compute.wait(ev).map_err(Error::wrap)?;
-            }
-            Ok(())
-        }
-
-        /// Order `dma`'s copy stream after this handle (GPU-side wait; binds copy stream context).
-        #[inline]
-        pub(crate) fn wait_on_copy(&self, dma: &DmaEngine) -> Result<()> {
-            bind_stream_ctx(&dma.stream)?;
-            if let Some(ev) = &self.0.event {
-                dma.stream.wait(ev).map_err(Error::wrap)?;
+                stream.wait(ev).map_err(Error::wrap)?;
             }
             Ok(())
         }
@@ -110,7 +107,7 @@ mod cuda {
             Ok(())
         }
 
-        /// Elapsed copy time in microseconds when created via [`DmaEngine::timed_copy`] with
+        /// Elapsed duration in microseconds when created via [`DmaEngine::timed_mark`] with
         /// `NAIWA_COPY_TIME`.
         #[inline]
         pub(crate) fn micros(&self) -> Option<f32> {
@@ -272,35 +269,53 @@ mod cuda {
             Ok(DmaHandle(Arc::new(HandleInner {
                 event: Some(ev),
                 timing: None,
+                copy: Arc::clone(&self.stream),
                 compute: Arc::clone(&self.compute),
                 pool: Arc::downgrade(&self.pool),
             })))
         }
 
-        /// Run `f` on `DmaLane::Copy` wrapped with optional `NAIWA_COPY_TIME` timestamps and
-        /// return a completion [`DmaHandle`] carrying the elapsed timing.
-        pub(crate) fn timed_copy(&self, f: impl FnOnce() -> Result<()>) -> Result<DmaHandle> {
+        /// Run `f` on `lane` wrapped with optional `NAIWA_COPY_TIME` timestamps and return a
+        /// completion [`DmaHandle`] carrying the elapsed timing.
+        pub(crate) fn timed_mark(
+            &self,
+            lane: DmaLane,
+            f: impl FnOnce() -> Result<()>,
+        ) -> Result<DmaHandle> {
+            let stream = self.lane_stream(lane);
             let timing = if crate::config::diag().copy_time {
-                bind_stream_ctx(&self.stream)?;
-                let pair = self.pool.take_timing(&self.stream)?;
-                pair.0.record(&self.stream).map_err(Error::wrap)?;
+                bind_stream_ctx(stream)?;
+                let pair = self.pool.take_timing(stream)?;
+                pair.0.record(stream).map_err(Error::wrap)?;
                 Some(pair)
             } else {
                 None
             };
             f()?;
             if let Some((_, stop)) = &timing {
-                stop.record(&self.stream).map_err(Error::wrap)?;
+                stop.record(stream).map_err(Error::wrap)?;
             }
-            bind_stream_ctx(&self.stream)?;
-            let ev = self.pool.take_event(&self.stream)?;
-            ev.record(&self.stream).map_err(Error::wrap)?;
+            bind_stream_ctx(stream)?;
+            let ev = self.pool.take_event(stream)?;
+            ev.record(stream).map_err(Error::wrap)?;
             Ok(DmaHandle(Arc::new(HandleInner {
                 event: Some(ev),
                 timing,
+                copy: Arc::clone(&self.stream),
                 compute: Arc::clone(&self.compute),
                 pool: Arc::downgrade(&self.pool),
             })))
+        }
+
+        /// GPU-side one-shot barrier from `from` lane to the opposite lane
+        /// (`Copy -> Compute` or `Compute -> Copy`).
+        #[inline]
+        pub(crate) fn handoff(&self, from: DmaLane) -> Result<()> {
+            bind_stream_ctx(&self.compute)?;
+            match from {
+                DmaLane::Copy => handoff(&self.stream, &self.compute, &self.to_compute),
+                DmaLane::Compute => handoff(&self.compute, &self.stream, &self.from_compute),
+            }
         }
 
         /// Wait on the host for all work queued on `lane`.
@@ -316,20 +331,6 @@ mod cuda {
             bind_stream_ctx(stream)?;
             let _ = unsafe { sys::cuStreamQuery(stream.cu_stream()) };
             Ok(())
-        }
-
-        /// GPU-side barrier: queued copy work finishes before subsequent compute work starts.
-        #[inline]
-        pub(crate) fn copy_before_compute(&self) -> Result<()> {
-            bind_stream_ctx(&self.compute)?;
-            handoff(&self.stream, &self.compute, &self.to_compute)
-        }
-
-        /// GPU-side barrier: queued compute work finishes before subsequent copy work starts.
-        #[inline]
-        pub(crate) fn compute_before_copy(&self) -> Result<()> {
-            bind_stream_ctx(&self.compute)?;
-            handoff(&self.compute, &self.stream, &self.from_compute)
         }
     }
 }
@@ -349,10 +350,7 @@ mod stub {
     pub(crate) enum DmaHandle {}
 
     impl DmaHandle {
-        pub(crate) fn wait_on_compute(&self) -> Result<()> {
-            match *self {}
-        }
-        pub(crate) fn wait_on_copy(&self, _dma: &DmaEngine) -> Result<()> {
+        pub(crate) fn wait(&self, _lane: DmaLane) -> Result<()> {
             match *self {}
         }
         pub(crate) fn micros(&self) -> Option<f32> {
@@ -380,13 +378,17 @@ mod stub {
         pub(crate) fn mark(&self, _lane: DmaLane) -> Result<DmaHandle> {
             match *self {}
         }
-        pub(crate) fn timed_copy(&self, _f: impl FnOnce() -> Result<()>) -> Result<DmaHandle> {
+        pub(crate) fn timed_mark(
+            &self,
+            _lane: DmaLane,
+            _f: impl FnOnce() -> Result<()>,
+        ) -> Result<DmaHandle> {
+            match *self {}
+        }
+        pub(crate) fn handoff(&self, _from: DmaLane) -> Result<()> {
             match *self {}
         }
         pub(crate) fn sync(&self, _lane: DmaLane) -> Result<()> {
-            match *self {}
-        }
-        pub(crate) fn compute_before_copy(&self) -> Result<()> {
             match *self {}
         }
     }
@@ -413,15 +415,15 @@ mod tests {
         let h1 = dma.mark(DmaLane::Copy).unwrap();
         let h1_clone = h1.clone();
         h1.wait_host().unwrap();
-        h1_clone.wait_on_compute().unwrap();
+        h1_clone.wait(DmaLane::Compute).unwrap();
         drop((h1, h1_clone));
 
         let h2 = dma.mark(DmaLane::Compute).unwrap();
-        h2.wait_on_copy(&dma).unwrap();
+        h2.wait(DmaLane::Copy).unwrap();
         dma.sync(DmaLane::Copy).unwrap();
 
-        let timed = dma.timed_copy(|| Ok(())).unwrap();
-        timed.wait_on_compute().unwrap();
+        let timed = dma.timed_mark(DmaLane::Copy, || Ok(())).unwrap();
+        timed.wait(DmaLane::Compute).unwrap();
         dev.synchronize().unwrap();
     }
 }

@@ -89,7 +89,7 @@ impl StageMiss {
                 total_bytes,
             )?;
         }
-        inner.pool.dma.copy_before_compute()?;
+        inner.pool.dma.handoff(DmaLane::Copy)?;
 
         inner
             .pool
@@ -115,6 +115,6 @@ impl StageMiss {
     /// Record compute-stream completion of a staging tile so `copy_stream` will not overwrite
     /// `kv_stage` before `attention_partial(misses)` finishes reading it.
     pub(crate) fn fence_tile_read(inner: &KvOffloadInner) -> Result<()> {
-        inner.pool.dma.compute_before_copy()
+        inner.pool.dma.handoff(DmaLane::Compute)
     }
 }

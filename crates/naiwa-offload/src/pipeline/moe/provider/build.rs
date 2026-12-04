@@ -13,7 +13,7 @@ use crate::memory::{
     alloc_bank_in, slot_bytes_from_stack, CachedLayer, LayerCache, LayerState, LayerTransport,
     LayerWeights, Slot,
 };
-use crate::transport::{DmaEngine, Doorbell};
+use crate::transport::{DmaEngine, DmaLane, Doorbell};
 
 use super::super::{CachedExperts, CpuExperts};
 use super::{attach_prefill, GpuCacheMoeProvider};
@@ -241,7 +241,7 @@ impl RoutedExpertsProvider for GpuCacheMoeProvider {
             {
                 *slots[i].storage.lock() = Some(buf);
             }
-            dma.compute_before_copy()?;
+            dma.handoff(DmaLane::Compute)?;
         }
         if slots.iter().all(|s| s.storage.lock().is_none()) {
             dma = None;

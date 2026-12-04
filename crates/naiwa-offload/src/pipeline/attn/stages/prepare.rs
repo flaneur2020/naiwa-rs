@@ -53,7 +53,7 @@ impl PrepareWrite {
                 .as_mut()
                 .ok_or_else(|| Error::Msg(format!("missing offload KV layer {layer_idx}")))?;
             if let Some(done) = layer.promo_done.take() {
-                done.wait_on_compute()?;
+                done.wait(DmaLane::Compute)?;
             }
         }
 
