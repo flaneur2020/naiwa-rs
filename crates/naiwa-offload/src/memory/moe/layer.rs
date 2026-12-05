@@ -196,7 +196,9 @@ impl CachedLayer {
     /// Create this layer's top-k doorbell at warmup, sized for the largest decode window.
     pub(crate) fn warmup_doorbell(&self) -> candle_core::Result<()> {
         let cap = MAX_DECODE_ROWS * self.weights.top_k;
-        if let Some(bell) = TopkDoorbell::new(&self.weights.slot_device, cap)? {
+        // Piggyback up to `MAX_DECODE_ROWS` rows of BF16/F16/F32 activations alongside router ids/weights.
+        let max_x_words = MAX_DECODE_ROWS * self.weights.hidden;
+        if let Some(bell) = TopkDoorbell::new(&self.weights.slot_device, cap, max_x_words)? {
             self.cache.state.lock().unwrap().doorbell = Some(Arc::new(bell));
         }
         Ok(())

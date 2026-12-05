@@ -8,6 +8,16 @@
 
 use std::ffi::c_void;
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MoeSmallArgs {
+    pub ids: [u32; 64],
+    pub weights: [f32; 64],
+    pub unique_ids: [u32; 64],
+    pub unique_tasks: [[i8; 4]; 64],
+    pub n_unique: i32,
+}
+
 macro_rules! declare_mmvq_fused_qkv {
     ($fn_name:ident) => {
         #[link_name = concat!("naiwa_", stringify!($fn_name))]
@@ -1284,6 +1294,118 @@ extern "C" {
         topk: i32,
         batch: i32,
         stream: *mut c_void,
+    );
+
+    #[link_name = "naiwa_launch_moe_gemv_fused_gu_q8_1_small_iq4xs_q8_1"]
+    pub fn launch_moe_gemv_fused_gu_q8_1_small_iq4xs_q8_1(
+        gate_weights: *const c_void, up_weights: *const c_void, all_inputs: *const c_void,
+        args: MoeSmallArgs, q8_mid_out: *mut c_void, n: i32, k: i32, batch: i32, topk: i32,
+        k_padded: i32, n_padded: i32, act_type: i32, stream: *mut c_void,
+    );
+    #[link_name = "naiwa_launch_moe_gemv_fused_gu_q8_1_small_q4k_q8_1"]
+    pub fn launch_moe_gemv_fused_gu_q8_1_small_q4k_q8_1(
+        gate_weights: *const c_void, up_weights: *const c_void, all_inputs: *const c_void,
+        args: MoeSmallArgs, q8_mid_out: *mut c_void, n: i32, k: i32, batch: i32, topk: i32,
+        k_padded: i32, n_padded: i32, act_type: i32, stream: *mut c_void,
+    );
+    #[link_name = "naiwa_launch_moe_gemv_fused_gu_q8_1_small_q5k_q8_1"]
+    pub fn launch_moe_gemv_fused_gu_q8_1_small_q5k_q8_1(
+        gate_weights: *const c_void, up_weights: *const c_void, all_inputs: *const c_void,
+        args: MoeSmallArgs, q8_mid_out: *mut c_void, n: i32, k: i32, batch: i32, topk: i32,
+        k_padded: i32, n_padded: i32, act_type: i32, stream: *mut c_void,
+    );
+    #[link_name = "naiwa_launch_moe_gemv_fused_gu_q8_1_small_q6k_q8_1"]
+    pub fn launch_moe_gemv_fused_gu_q8_1_small_q6k_q8_1(
+        gate_weights: *const c_void, up_weights: *const c_void, all_inputs: *const c_void,
+        args: MoeSmallArgs, q8_mid_out: *mut c_void, n: i32, k: i32, batch: i32, topk: i32,
+        k_padded: i32, n_padded: i32, act_type: i32, stream: *mut c_void,
+    );
+    #[link_name = "naiwa_launch_moe_gemv_fused_gu_q8_1_small_q8_0_q8_1"]
+    pub fn launch_moe_gemv_fused_gu_q8_1_small_q8_0_q8_1(
+        gate_weights: *const c_void, up_weights: *const c_void, all_inputs: *const c_void,
+        args: MoeSmallArgs, q8_mid_out: *mut c_void, n: i32, k: i32, batch: i32, topk: i32,
+        k_padded: i32, n_padded: i32, act_type: i32, stream: *mut c_void,
+    );
+    #[link_name = "naiwa_launch_moe_gemv_fused_gu_q8_1_small_q2_0_q8_1"]
+    pub fn launch_moe_gemv_fused_gu_q8_1_small_q2_0_q8_1(
+        gate_weights: *const c_void, up_weights: *const c_void, all_inputs: *const c_void,
+        args: MoeSmallArgs, q8_mid_out: *mut c_void, n: i32, k: i32, batch: i32, topk: i32,
+        k_padded: i32, n_padded: i32, act_type: i32, stream: *mut c_void,
+    );
+    #[link_name = "naiwa_launch_moe_gemv_fused_gu_q8_1_small_iq4nl_q8_1"]
+    pub fn launch_moe_gemv_fused_gu_q8_1_small_iq4nl_q8_1(
+        gate_weights: *const c_void, up_weights: *const c_void, all_inputs: *const c_void,
+        args: MoeSmallArgs, q8_mid_out: *mut c_void, n: i32, k: i32, batch: i32, topk: i32,
+        k_padded: i32, n_padded: i32, act_type: i32, stream: *mut c_void,
+    );
+    #[link_name = "naiwa_launch_moe_gemv_fused_gu_q8_1_small_iq3xxs_q8_1"]
+    pub fn launch_moe_gemv_fused_gu_q8_1_small_iq3xxs_q8_1(
+        gate_weights: *const c_void, up_weights: *const c_void, all_inputs: *const c_void,
+        args: MoeSmallArgs, q8_mid_out: *mut c_void, n: i32, k: i32, batch: i32, topk: i32,
+        k_padded: i32, n_padded: i32, act_type: i32, stream: *mut c_void,
+    );
+    #[link_name = "naiwa_launch_moe_gemv_fused_gu_q8_1_small_iq3s_q8_1"]
+    pub fn launch_moe_gemv_fused_gu_q8_1_small_iq3s_q8_1(
+        gate_weights: *const c_void, up_weights: *const c_void, all_inputs: *const c_void,
+        args: MoeSmallArgs, q8_mid_out: *mut c_void, n: i32, k: i32, batch: i32, topk: i32,
+        k_padded: i32, n_padded: i32, act_type: i32, stream: *mut c_void,
+    );
+    #[link_name = "naiwa_launch_moe_gemv_fused_gu_q8_1_small_iq2s_q8_1"]
+    pub fn launch_moe_gemv_fused_gu_q8_1_small_iq2s_q8_1(
+        gate_weights: *const c_void, up_weights: *const c_void, all_inputs: *const c_void,
+        args: MoeSmallArgs, q8_mid_out: *mut c_void, n: i32, k: i32, batch: i32, topk: i32,
+        k_padded: i32, n_padded: i32, act_type: i32, stream: *mut c_void,
+    );
+
+    #[link_name = "naiwa_launch_moe_gemv_down_det_reduce_small_iq4xs_q8_1"]
+    pub fn launch_moe_gemv_down_det_reduce_small_iq4xs_q8_1(
+        all_weights: *const c_void, all_inputs: *const c_void, args: MoeSmallArgs,
+        all_outputs: *mut f32, n: i32, k: i32, batch: i32, topk: i32, k_padded: i32, stream: *mut c_void,
+    );
+    #[link_name = "naiwa_launch_moe_gemv_down_det_reduce_small_q4k_q8_1"]
+    pub fn launch_moe_gemv_down_det_reduce_small_q4k_q8_1(
+        all_weights: *const c_void, all_inputs: *const c_void, args: MoeSmallArgs,
+        all_outputs: *mut f32, n: i32, k: i32, batch: i32, topk: i32, k_padded: i32, stream: *mut c_void,
+    );
+    #[link_name = "naiwa_launch_moe_gemv_down_det_reduce_small_q5k_q8_1"]
+    pub fn launch_moe_gemv_down_det_reduce_small_q5k_q8_1(
+        all_weights: *const c_void, all_inputs: *const c_void, args: MoeSmallArgs,
+        all_outputs: *mut f32, n: i32, k: i32, batch: i32, topk: i32, k_padded: i32, stream: *mut c_void,
+    );
+    #[link_name = "naiwa_launch_moe_gemv_down_det_reduce_small_q6k_q8_1"]
+    pub fn launch_moe_gemv_down_det_reduce_small_q6k_q8_1(
+        all_weights: *const c_void, all_inputs: *const c_void, args: MoeSmallArgs,
+        all_outputs: *mut f32, n: i32, k: i32, batch: i32, topk: i32, k_padded: i32, stream: *mut c_void,
+    );
+    #[link_name = "naiwa_launch_moe_gemv_down_det_reduce_small_q8_0_q8_1"]
+    pub fn launch_moe_gemv_down_det_reduce_small_q8_0_q8_1(
+        all_weights: *const c_void, all_inputs: *const c_void, args: MoeSmallArgs,
+        all_outputs: *mut f32, n: i32, k: i32, batch: i32, topk: i32, k_padded: i32, stream: *mut c_void,
+    );
+    #[link_name = "naiwa_launch_moe_gemv_down_det_reduce_small_q2_0_q8_1"]
+    pub fn launch_moe_gemv_down_det_reduce_small_q2_0_q8_1(
+        all_weights: *const c_void, all_inputs: *const c_void, args: MoeSmallArgs,
+        all_outputs: *mut f32, n: i32, k: i32, batch: i32, topk: i32, k_padded: i32, stream: *mut c_void,
+    );
+    #[link_name = "naiwa_launch_moe_gemv_down_det_reduce_small_iq4nl_q8_1"]
+    pub fn launch_moe_gemv_down_det_reduce_small_iq4nl_q8_1(
+        all_weights: *const c_void, all_inputs: *const c_void, args: MoeSmallArgs,
+        all_outputs: *mut f32, n: i32, k: i32, batch: i32, topk: i32, k_padded: i32, stream: *mut c_void,
+    );
+    #[link_name = "naiwa_launch_moe_gemv_down_det_reduce_small_iq3xxs_q8_1"]
+    pub fn launch_moe_gemv_down_det_reduce_small_iq3xxs_q8_1(
+        all_weights: *const c_void, all_inputs: *const c_void, args: MoeSmallArgs,
+        all_outputs: *mut f32, n: i32, k: i32, batch: i32, topk: i32, k_padded: i32, stream: *mut c_void,
+    );
+    #[link_name = "naiwa_launch_moe_gemv_down_det_reduce_small_iq3s_q8_1"]
+    pub fn launch_moe_gemv_down_det_reduce_small_iq3s_q8_1(
+        all_weights: *const c_void, all_inputs: *const c_void, args: MoeSmallArgs,
+        all_outputs: *mut f32, n: i32, k: i32, batch: i32, topk: i32, k_padded: i32, stream: *mut c_void,
+    );
+    #[link_name = "naiwa_launch_moe_gemv_down_det_reduce_small_iq2s_q8_1"]
+    pub fn launch_moe_gemv_down_det_reduce_small_iq2s_q8_1(
+        all_weights: *const c_void, all_inputs: *const c_void, args: MoeSmallArgs,
+        all_outputs: *mut f32, n: i32, k: i32, batch: i32, topk: i32, k_padded: i32, stream: *mut c_void,
     );
     #[link_name = "naiwa_launch_moe_gemv_down_aggregate_q2_0_q8_1"]
     pub fn launch_moe_gemv_down_aggregate_q2_0_q8_1(

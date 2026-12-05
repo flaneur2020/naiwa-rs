@@ -18,9 +18,11 @@ mod staging;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use cache_policy::streamed_misses;
+pub(crate) use cache_policy::streamed_misses_ranked;
 #[cfg(test)]
-pub(in crate::memory::moe) use cache_policy::{fill_candidate, lru_victim, top_k_ids, union_by_votes};
+pub(in crate::memory::moe) use cache_policy::{
+    fill_candidate, lru_victim, streamed_misses, top_k_ids, union_by_votes,
+};
 pub(crate) use expert::{expert_qtensor_on_device, expert_range};
 pub(crate) use layer::{
     CachedLayer, LayerCache, LayerState, LayerTransport, LayerWeights, MAX_DECODE_ROWS,

@@ -85,6 +85,32 @@ pub trait RoutedExperts: Send + Sync {
     /// `[tokens, top_k]` from the router. Returns `[batch, seq, hidden]` (or `[tokens, hidden]`)
     /// matching `xs`'s shape and dtype on the layer device.
     fn forward(&self, xs: &Tensor, topk_weights: Tensor, topk_ids: &Tensor) -> Result<Tensor>;
+
+    /// Like [`Self::forward`], running an optional `side` GPU closure (e.g. the shared expert)
+    /// inside the PCIe-DMA / CPU-miss overlap window when offloaded.
+    fn forward_with_side(
+        &self,
+        xs: &Tensor,
+        topk_weights: Tensor,
+        topk_ids: &Tensor,
+        side: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Tensor> {
+        let out = self.forward(xs, topk_weights, topk_ids)?;
+        side()?;
+        Ok(out)
+    }
+
+    /// Like [`Self::forward_with_side`], permitting the implementation to return an `F32` sum
+    /// directly without casting back to `xs.dtype()` when the caller fuses the cast downstream.
+    fn forward_with_side_raw(
+        &self,
+        xs: &Tensor,
+        topk_weights: Tensor,
+        topk_ids: &Tensor,
+        side: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Tensor> {
+        self.forward_with_side(xs, topk_weights, topk_ids, side)
+    }
 }
 
 /// Loaded 3-projection stacked quantized weights for one MoE layer:

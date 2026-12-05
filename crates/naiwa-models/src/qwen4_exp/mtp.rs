@@ -120,7 +120,10 @@ impl Qwen4ExpMtpHead {
         };
 
         #[cfg(feature = "cuda")]
-        let cache_slots_dev = if res.device().is_cuda() && !input.cache_slots.is_empty() {
+        let cache_slots_dev = if res.device().is_cuda()
+            && !input.cache_slots.is_empty()
+            && mode != QsaMode::Dense
+        {
             let slots_i32: Vec<i32> = input.cache_slots.iter().map(|&s| s as i32).collect();
             Some(Tensor::from_vec(slots_i32, (input.cache_slots.len(),), res.device())?)
         } else {

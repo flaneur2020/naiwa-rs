@@ -1,30 +1,65 @@
 //! Route: top-k doorbell read and hit/miss split.
 
+use std::sync::Arc;
 use candle_core::{DType, Result, Tensor};
 
 use crate::memory::CachedLayer;
+use crate::transport::{HostAct, TopkDoorbell, TopkPublish};
 use super::Hit;
 
 pub(crate) struct RoutePlan {
     pub resident: Vec<Vec<Hit>>,
     pub staged: Vec<Vec<Hit>>,
     pub misses: Vec<Vec<(u32, f32)>>,
+    pub host_x: Option<HostAct>,
     pub work_trace: Option<serde_json::Value>,
+}
+
+pub(crate) struct PendingRoute {
+    db: Arc<TopkDoorbell>,
+    pub_state: TopkPublish,
+    n: usize,
 }
 
 pub(crate) struct Route;
 
 impl Route {
-    pub(crate) fn submit(layer: &CachedLayer, topk_ids: &Tensor, topk_weights: &Tensor, rows: usize) -> Result<RoutePlan> {
+    /// Enqueue the stream-ordered GPU→CPU top-k doorbell write (plus optional activation piggyback)
+    /// without blocking the host. Allows the caller to queue independent GPU work (e.g. shared
+    /// expert) right behind the doorbell before calling [`Self::finish`].
+    pub(crate) fn publish(
+        layer: &CachedLayer,
+        topk_ids: &Tensor,
+        topk_weights: &Tensor,
+        x2d: Option<&Tensor>,
+        rows: usize,
+    ) -> Result<Option<PendingRoute>> {
         let n = rows * layer.top_k();
-        #[cfg(feature = "cuda")]
-        let device_flip = layer.top_k() > 0 && topk_ids.elem_count() % layer.top_k() == 0 && topk_ids.elem_count() / layer.top_k() == rows;
-        #[cfg(not(feature = "cuda"))]
-        let device_flip = false;
+        if !topk_ids.device().is_cuda() || n == 0 {
+            return Ok(None);
+        }
+        let db = layer.state().lock().unwrap().doorbell.clone();
+        let Some(db) = db else {
+            return Ok(None);
+        };
+        let pub_state = db.publish(topk_ids, topk_weights, x2d, n)?;
+        Ok(Some(PendingRoute { db, pub_state, n }))
+    }
 
-        let db = (!device_flip).then(|| layer.state().lock().unwrap().doorbell.clone()).flatten();
-        let (ids_rows, weight_rows): (Vec<Vec<u32>>, Vec<Vec<f32>>) = if let Some(db) = db {
-            let (ids, ws) = db.publish_and_read(topk_ids, topk_weights, n)?;
+    pub(crate) fn finish(
+        layer: &CachedLayer,
+        topk_ids: &Tensor,
+        topk_weights: &Tensor,
+        rows: usize,
+        pending: Option<PendingRoute>,
+    ) -> Result<RoutePlan> {
+        let n = rows * layer.top_k();
+        let (ids_rows, weight_rows, x_bell): (
+            Vec<Vec<u32>>,
+            Vec<Vec<f32>>,
+            Option<(Arc<TopkDoorbell>, (usize, DType, usize))>,
+        ) = if let Some(p) = pending {
+            let (ids, ws, x_meta) = p.db.wait_and_read(p.pub_state, p.n)?;
             if ids.iter().any(|&id| id as usize >= layer.num_experts()) {
                 let bad: Vec<u32> = ids.iter().copied().filter(|id| *id as usize >= layer.num_experts()).take(8).collect();
                 candle_core::bail!(
@@ -32,9 +67,17 @@ impl Route {
                     layer.layer(), n, rows, layer.top_k(), topk_ids.shape(), bad
                 );
             }
-            (ids.chunks(layer.top_k()).map(<[u32]>::to_vec).collect(), ws.chunks(layer.top_k()).map(<[f32]>::to_vec).collect())
+            (
+                ids.chunks(layer.top_k()).map(<[u32]>::to_vec).collect(),
+                ws.chunks(layer.top_k()).map(<[f32]>::to_vec).collect(),
+                x_meta.map(|m| (p.db, m)),
+            )
         } else {
-            (topk_ids.reshape((rows, ()))?.to_vec2::<u32>()?, topk_weights.reshape((rows, ()))?.to_dtype(DType::F32)?.to_vec2::<f32>()?)
+            (
+                topk_ids.reshape((rows, ()))?.to_vec2::<u32>()?,
+                topk_weights.reshape((rows, ()))?.to_dtype(DType::F32)?.to_vec2::<f32>()?,
+                None,
+            )
         };
 
         let (mut resident, staged, mut misses) = ((0..rows).map(|_| Vec::new()).collect::<Vec<_>>(), (0..rows).map(|_| Vec::new()).collect(), vec![Vec::new(); rows]);
@@ -79,6 +122,12 @@ impl Route {
             if full { misses.iter_mut().for_each(Vec::clear); }
         }
 
-        Ok(RoutePlan { resident, staged, misses, work_trace })
+        let host_x = if misses.iter().all(Vec::is_empty) {
+            None
+        } else {
+            x_bell.map(|(db, meta)| db.read_x(meta))
+        };
+
+        Ok(RoutePlan { resident, staged, misses, host_x, work_trace })
     }
 }

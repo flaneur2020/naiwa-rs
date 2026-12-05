@@ -366,32 +366,54 @@ async fn chat_completions(
     let created = unix_now();
     let model = state.engine.model_id().to_string();
 
+    let starts_in_thinking = rendered.trim_end().ends_with("<think>");
+    let think_end_id = state.engine.tokenizer().think_end_token_id();
+    let think_start_id = state.engine.tokenizer().think_start_token_id();
+
     if req.stream {
         let include_usage = req.stream_options.as_ref().is_some_and(|o| o.include_usage);
-        return sse_chat_stream(rx, id, created, model, include_usage);
+        return sse_chat_stream(
+            rx,
+            id,
+            created,
+            model,
+            include_usage,
+            ThinkSplitter::new(starts_in_thinking, think_start_id, think_end_id),
+        );
     }
 
-    match collect_all(rx).await {
-        Ok(done) => Json(json!({
-            "id": id,
-            "object": "chat.completion",
-            "created": created,
-            "model": model,
-            "choices": [{
-                "index": 0,
-                "message": {
-                    "role": "assistant",
-                    "content": done.text,
-                },
-                "finish_reason": done.finish_reason.as_openai_str(),
-            }],
-            "usage": {
-                "prompt_tokens": done.prompt_tokens,
-                "completion_tokens": done.completion_tokens,
-                "total_tokens": done.prompt_tokens + done.completion_tokens,
+    match collect_all_with_think(
+        rx,
+        ThinkSplitter::new(starts_in_thinking, think_start_id, think_end_id),
+    )
+    .await
+    {
+        Ok(done) => {
+            let mut message = json!({
+                "role": "assistant",
+                "content": done.text,
+            });
+            if let Some(reasoning) = done.reasoning {
+                message["reasoning_content"] = json!(reasoning);
             }
-        }))
-        .into_response(),
+            Json(json!({
+                "id": id,
+                "object": "chat.completion",
+                "created": created,
+                "model": model,
+                "choices": [{
+                    "index": 0,
+                    "message": message,
+                    "finish_reason": done.finish_reason.as_openai_str(),
+                }],
+                "usage": {
+                    "prompt_tokens": done.prompt_tokens,
+                    "completion_tokens": done.completion_tokens,
+                    "total_tokens": done.prompt_tokens + done.completion_tokens,
+                }
+            }))
+            .into_response()
+        }
         Err(msg) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &msg),
     }
 }
@@ -402,6 +424,7 @@ fn sse_chat_stream(
     created: u64,
     model: String,
     include_usage: bool,
+    splitter: ThinkSplitter,
 ) -> Response {
     struct Ctx {
         rx: mpsc::UnboundedReceiver<StreamEvent>,
@@ -409,6 +432,7 @@ fn sse_chat_stream(
         created: u64,
         model: String,
         include_usage: bool,
+        splitter: ThinkSplitter,
         sent_role: bool,
         finished: bool,
         sent_done_marker: bool,
@@ -419,6 +443,7 @@ fn sse_chat_stream(
         created,
         model,
         include_usage,
+        splitter,
         sent_role: false,
         finished: false,
         sent_done_marker: false,
@@ -431,62 +456,73 @@ fn sse_chat_stream(
             c.sent_done_marker = true;
             return Some((Ok::<Event, Infallible>(Event::default().data("[DONE]")), c));
         }
-        match c.rx.recv().await {
-            Some(StreamEvent::Token { text, .. }) => {
-                let delta = if !c.sent_role {
-                    c.sent_role = true;
-                    json!({ "role": "assistant", "content": text })
-                } else {
-                    json!({ "content": text })
-                };
-                let payload = json!({
-                    "id": c.id,
-                    "object": "chat.completion.chunk",
-                    "created": c.created,
-                    "model": c.model,
-                    "choices": [{
-                        "index": 0,
-                        "delta": delta,
-                        "finish_reason": Value::Null,
-                    }]
-                });
-                Some((Ok(Event::default().data(payload.to_string())), c))
-            }
-            Some(StreamEvent::Done {
-                finish_reason,
-                prompt_tokens,
-                completion_tokens,
-                ..
-            }) => {
-                c.finished = true;
-                let mut payload = json!({
-                    "id": c.id,
-                    "object": "chat.completion.chunk",
-                    "created": c.created,
-                    "model": c.model,
-                    "choices": [{
-                        "index": 0,
-                        "delta": {},
-                        "finish_reason": finish_reason.as_openai_str(),
-                    }]
-                });
-                if c.include_usage {
-                    payload["usage"] = json!({
-                        "prompt_tokens": prompt_tokens,
-                        "completion_tokens": completion_tokens,
-                        "total_tokens": prompt_tokens + completion_tokens,
+        loop {
+            match c.rx.recv().await {
+                Some(StreamEvent::Token { id, text }) => {
+                    let (reasoning, content) = c.splitter.push(id, &text);
+                    if reasoning.is_empty() && content.is_empty() {
+                        continue;
+                    }
+                    let mut delta = serde_json::Map::new();
+                    if !c.sent_role {
+                        c.sent_role = true;
+                        delta.insert("role".to_string(), json!("assistant"));
+                    }
+                    if !reasoning.is_empty() {
+                        delta.insert("reasoning_content".to_string(), json!(reasoning));
+                    }
+                    if !content.is_empty() {
+                        delta.insert("content".to_string(), json!(content));
+                    }
+                    let payload = json!({
+                        "id": c.id,
+                        "object": "chat.completion.chunk",
+                        "created": c.created,
+                        "model": c.model,
+                        "choices": [{
+                            "index": 0,
+                            "delta": Value::Object(delta),
+                            "finish_reason": Value::Null,
+                        }]
                     });
+                    return Some((Ok(Event::default().data(payload.to_string())), c));
                 }
-                Some((Ok(Event::default().data(payload.to_string())), c))
-            }
-            Some(StreamEvent::Error(e)) => {
-                c.sent_done_marker = true;
-                let payload = json!({ "error": { "message": e, "type": "server_error" } });
-                Some((Ok(Event::default().data(payload.to_string())), c))
-            }
-            None => {
-                c.sent_done_marker = true;
-                Some((Ok(Event::default().data("[DONE]")), c))
+                Some(StreamEvent::Done {
+                    finish_reason,
+                    prompt_tokens,
+                    completion_tokens,
+                    ..
+                }) => {
+                    c.finished = true;
+                    let mut payload = json!({
+                        "id": c.id,
+                        "object": "chat.completion.chunk",
+                        "created": c.created,
+                        "model": c.model,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {},
+                            "finish_reason": finish_reason.as_openai_str(),
+                        }]
+                    });
+                    if c.include_usage {
+                        payload["usage"] = json!({
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": completion_tokens,
+                            "total_tokens": prompt_tokens + completion_tokens,
+                        });
+                    }
+                    return Some((Ok(Event::default().data(payload.to_string())), c));
+                }
+                Some(StreamEvent::Error(e)) => {
+                    c.sent_done_marker = true;
+                    let payload = json!({ "error": { "message": e, "type": "server_error" } });
+                    return Some((Ok(Event::default().data(payload.to_string())), c));
+                }
+                None => {
+                    c.sent_done_marker = true;
+                    return Some((Ok(Event::default().data("[DONE]")), c));
+                }
             }
         }
     });
@@ -731,24 +767,83 @@ fn sse_anthropic_stream(
 
 struct Collected {
     text: String,
+    reasoning: Option<String>,
     finish_reason: FinishReason,
     prompt_tokens: usize,
     completion_tokens: usize,
 }
 
-async fn collect_all(mut rx: mpsc::UnboundedReceiver<StreamEvent>) -> Result<Collected, String> {
+/// Splits `<think>...</think>` reasoning spans from assistant content by token ID or tag text.
+struct ThinkSplitter {
+    in_thinking: bool,
+    think_start_id: Option<u32>,
+    think_end_id: Option<u32>,
+}
+
+impl ThinkSplitter {
+    fn new(in_thinking: bool, think_start_id: Option<u32>, think_end_id: Option<u32>) -> Self {
+        Self {
+            in_thinking,
+            think_start_id,
+            think_end_id,
+        }
+    }
+
+    fn push(&mut self, token_id: u32, text: &str) -> (String, String) {
+        if self.think_start_id == Some(token_id) {
+            self.in_thinking = true;
+            return (String::new(), String::new());
+        }
+        if self.think_end_id == Some(token_id) {
+            self.in_thinking = false;
+            return (String::new(), String::new());
+        }
+        if self.in_thinking {
+            if let Some((before, after)) = text.split_once("</think>") {
+                self.in_thinking = false;
+                return (before.to_string(), after.to_string());
+            }
+            return (text.to_string(), String::new());
+        }
+        if let Some((before, after)) = text.split_once("<think>") {
+            self.in_thinking = true;
+            if let Some((r, c)) = after.split_once("</think>") {
+                self.in_thinking = false;
+                return (r.to_string(), format!("{before}{c}"));
+            }
+            return (after.to_string(), before.to_string());
+        }
+        (String::new(), text.to_string())
+    }
+}
+
+async fn collect_all(rx: mpsc::UnboundedReceiver<StreamEvent>) -> Result<Collected, String> {
+    collect_all_with_think(rx, ThinkSplitter::new(false, None, None)).await
+}
+
+async fn collect_all_with_think(
+    mut rx: mpsc::UnboundedReceiver<StreamEvent>,
+    mut splitter: ThinkSplitter,
+) -> Result<Collected, String> {
     let mut text = String::new();
+    let mut reasoning = String::new();
     while let Some(ev) = rx.recv().await {
         match ev {
-            StreamEvent::Token { text: t, .. } => text.push_str(&t),
+            StreamEvent::Token { id, text: t } => {
+                let (r, c) = splitter.push(id, &t);
+                reasoning.push_str(&r);
+                text.push_str(&c);
+            }
             StreamEvent::Done {
                 finish_reason,
                 prompt_tokens,
                 completion_tokens,
                 ..
             } => {
+                let reasoning = (!reasoning.is_empty()).then_some(reasoning);
                 return Ok(Collected {
                     text,
+                    reasoning,
                     finish_reason,
                     prompt_tokens,
                     completion_tokens,

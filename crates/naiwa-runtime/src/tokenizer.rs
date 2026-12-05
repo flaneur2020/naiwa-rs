@@ -137,6 +137,14 @@ impl GgufTokenizer {
         self.tokenizer.token_to_id(token)
     }
 
+    pub fn think_end_token_id(&self) -> Option<u32> {
+        self.token_to_id("</think>")
+    }
+
+    pub fn think_start_token_id(&self) -> Option<u32> {
+        self.token_to_id("<think>")
+    }
+
     /// Encode text to token IDs (`add_special_tokens` controls BOS prepending when configured).
     pub fn encode(&self, text: &str, add_bos_if_configured: bool) -> Result<Vec<u32>> {
         let enc = self

@@ -9,10 +9,25 @@ use super::Hit;
 
 #[cfg(feature = "cuda")]
 fn fused_decode(
-    bank: &crate::memory::Bank, x2d: &Tensor, ids: Vec<u32>, weights: Vec<f32>, rows: usize, act_type: i32,
+    bank: &crate::memory::Bank,
+    x2d: &Tensor,
+    ids: Vec<u32>,
+    weights: Vec<f32>,
+    rows: usize,
+    act_type: i32,
+    x_q8_ready: &mut bool,
 ) -> candle_core::Result<Tensor> {
     use candle_core::cuda::cudarc::driver::DevicePtr;
     let (dev, topk) = (x2d.device().as_cuda_device()?, ids.len() / rows);
+    if let Some(out) = unsafe {
+        naiwa_quant::indexed_moe_fused_decode_small(
+            &bank.proj.gate, &bank.proj.up, &bank.proj.down,
+            x2d, &ids, &weights, rows, topk, act_type, *x_q8_ready, dev,
+        )?
+    } {
+        *x_q8_ready = true;
+        return Ok(out);
+    }
     let (ids, weights) = (Tensor::new(ids, x2d.device())?, Tensor::new(weights, x2d.device())?);
     let ((ids_st, _), (w_st, _)) = (ids.storage_and_layout(), weights.storage_and_layout());
     let (candle_core::Storage::Cuda(ids_cu), candle_core::Storage::Cuda(w_cu)) = (&*ids_st, &*w_st) else {
@@ -31,7 +46,13 @@ fn fused_decode(
 pub(crate) struct Gpu;
 
 impl Gpu {
-    pub(crate) fn submit(layer: &CachedLayer, hits: &[Vec<Hit>], x2d: &Tensor, act: Activation) -> candle_core::Result<Tensor> {
+    pub(crate) fn submit(
+        layer: &CachedLayer,
+        hits: &[Vec<Hit>],
+        x2d: &Tensor,
+        act: Activation,
+        #[allow(unused_variables)] x_q8_ready: &mut bool,
+    ) -> candle_core::Result<Tensor> {
         let rows = hits.len();
         #[cfg(feature = "cuda")]
         {
@@ -55,7 +76,7 @@ impl Gpu {
                 let mut acc: Option<Tensor> = None;
                 for (bank, per_row) in groups {
                     let (ids, ws, _) = super::pack_padded_rows(&per_row);
-                    let y = fused_decode(bank, x2d, ids, ws, rows, act_type)?;
+                    let y = fused_decode(bank, x2d, ids, ws, rows, act_type, x_q8_ready)?;
                     acc = Some(match acc { Some(a) => (a + y)?, None => y });
                 }
                 return match acc {

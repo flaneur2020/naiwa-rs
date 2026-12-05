@@ -15,6 +15,11 @@ pub fn set_boundary_probe(hook: BoundaryHook) {
 }
 
 #[inline]
+pub(crate) fn enabled() -> bool {
+    BOUNDARY_HOOK.get().is_some()
+}
+
+#[inline]
 pub(crate) fn boundary(t: &Tensor, layer: usize, tag: &'static str) {
     if let Some(hook) = BOUNDARY_HOOK.get() {
         hook(t, layer, tag);

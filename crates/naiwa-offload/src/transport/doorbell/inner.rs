@@ -15,7 +15,7 @@ pub(super) const HEADER_BYTES: usize = 8; // [seq: u32][consumed: u32]
 pub(super) const SEQ_OFF: usize = 0;
 pub(super) const CONSUMED_OFF: usize = 4;
 pub(super) const RING_DEPTH: usize = 8;
-pub(super) const SPIN_BUDGET: u32 = 2_000;
+pub(super) const SPIN_BUDGET: u32 = 200_000;
 
 mod ffi {
     use std::ffi::c_void;
@@ -29,6 +29,9 @@ mod ffi {
             dst1: *mut c_void,
             src1: *const c_void,
             n1: i32,
+            dst2: *mut c_void,
+            src2: *const c_void,
+            n2: i32,
             stream: i64,
         );
         pub(super) fn doorbell_h2d(
@@ -216,6 +219,40 @@ impl DoorbellInner {
         self.buf.dev(off)
     }
 
+    /// Launch `doorbell_d2h` on `stream` to copy 1..3 contiguous 32-bit word spans and bump `seq`.
+    ///
+    /// # Safety
+    /// Device pointers must remain valid until `stream` completes; mapped destinations must fit
+    /// `n0`, `n1`, and `n2` 32-bit words respectively.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn launch_d2h3(
+        &self,
+        dst0: *mut c_void,
+        src0: *const c_void,
+        n0: usize,
+        dst1: *mut c_void,
+        src1: *const c_void,
+        n1: usize,
+        dst2: *mut c_void,
+        src2: *const c_void,
+        n2: usize,
+        stream: &CudaStream,
+    ) {
+        ffi::doorbell_d2h(
+            self.buf.dev(SEQ_OFF),
+            dst0,
+            src0,
+            n0 as i32,
+            dst1,
+            src1,
+            n1 as i32,
+            dst2,
+            src2,
+            n2 as i32,
+            stream.cu_stream() as i64,
+        );
+    }
+
     /// Launch `doorbell_d2h` on `stream` to copy 1 or 2 contiguous 32-bit word spans and bump `seq`.
     ///
     /// # Safety
@@ -232,15 +269,17 @@ impl DoorbellInner {
         n1: usize,
         stream: &CudaStream,
     ) {
-        ffi::doorbell_d2h(
-            self.buf.dev(SEQ_OFF),
+        self.launch_d2h3(
             dst0,
             src0,
-            n0 as i32,
+            n0,
             dst1,
             src1,
-            n1 as i32,
-            stream.cu_stream() as i64,
+            n1,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            0,
+            stream,
         );
     }
 

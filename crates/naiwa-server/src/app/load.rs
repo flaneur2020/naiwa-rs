@@ -120,7 +120,12 @@ pub fn load_model(
     } else {
         #[cfg(feature = "cuda")]
         {
-            Device::new_cuda(0).context("failed to initialize CUDA device 0")?
+            // Use a dedicated non-blocking CUDA stream (not CU_STREAM_PER_THREAD) and disable
+            // per-slice event tracking so CUDA Graph stream capture + cuMemAllocAsync work cleanly.
+            let cu = candle_core::CudaDevice::new_with_stream(0)
+                .context("failed to initialize CUDA device 0")?;
+            unsafe { cu.cuda_stream().context().disable_event_tracking() };
+            Device::Cuda(cu)
         }
         #[cfg(not(feature = "cuda"))]
         {
@@ -186,7 +191,7 @@ pub fn load_model(
                     as u64;
                 let default_reserve_mib: u64 = match (model_opts.prefill_stream, kv_offload_cfg.is_some()) {
                     (true, true) => 1056,
-                    (true, false) => 800,
+                    (true, false) => 720,
                     (false, true) => 672,
                     (false, false) => 550,
                 };

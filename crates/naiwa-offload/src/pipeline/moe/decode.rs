@@ -13,8 +13,14 @@ use crate::memory::CachedLayer;
 /// Submit GPU expert compute for `hits`, record a read fence on every `SlotBuf`, and drop `hits`
 /// only after fencing.
 #[inline]
-fn run_and_fence_gpu(layer: &CachedLayer, hits: Vec<Vec<Hit>>, x2d: &Tensor, act: Activation) -> candle_core::Result<Tensor> {
-    let out = Gpu::submit(layer, &hits, x2d, act);
+fn run_and_fence_gpu(
+    layer: &CachedLayer,
+    hits: Vec<Vec<Hit>>,
+    x2d: &Tensor,
+    act: Activation,
+    x_q8_ready: &mut bool,
+) -> candle_core::Result<Tensor> {
+    let out = Gpu::submit(layer, &hits, x2d, act, x_q8_ready);
     let fenced = match layer.dma() {
         Some(dma) => dma.mark(crate::transport::DmaLane::Compute).map(|done| {
             for (buf, _, _) in hits.iter().flatten() {
@@ -38,6 +44,8 @@ pub(crate) fn forward(
     topk_weights: &Tensor,
     topk_ids: &Tensor,
     act: Activation,
+    side: Option<&mut dyn FnMut() -> candle_core::Result<()>>,
+    keep_f32: bool,
 ) -> candle_core::Result<Tensor> {
     let (batch, seq, hidden) = xs.dims3()?;
     let rows = batch * seq;
@@ -46,10 +54,17 @@ pub(crate) fn forward(
 
     Preload::submit(layer, &x2d, rows, hidden)?;
 
-    let mut plan = Route::submit(layer, topk_ids, topk_weights, rows)?;
+    let pending_route = Route::publish(layer, topk_ids, topk_weights, Some(&x2d), rows)?;
+    // Queue independent GPU side work (e.g. shared expert) right behind the async doorbell write
+    // so the GPU stays busy while the host spins on the doorbell, routes, and launches DMA/CPU.
+    if let Some(run_side) = side {
+        run_side()?;
+    }
+    let mut plan = Route::finish(layer, topk_ids, topk_weights, rows, pending_route)?;
     obs.on_route(layer, &plan)?;
 
     let route_ready = obs.route_ready();
+    let mut host_x = plan.host_x.take();
     let mut cpu_early: Option<Option<CpuPending>> = None;
     let staged_candidates = if !layer.staging_enabled() {
         Vec::new()
@@ -58,7 +73,7 @@ pub(crate) fn forward(
             let cpu_misses: Vec<Vec<(u32, f32)>> = misses.iter()
                 .map(|r| r.iter().copied().filter(|(id, _)| !chosen.contains(id)).collect())
                 .collect();
-            cpu_early = Some(CpuMiss::submit(layer, &cpu_misses, &x2d, rows, route_ready)?);
+            cpu_early = Some(CpuMiss::submit(layer, &cpu_misses, &x2d, host_x.take(), rows, route_ready)?);
             Ok(())
         }))?
     } else {
@@ -68,7 +83,7 @@ pub(crate) fn forward(
 
     let cpu = match cpu_early {
         Some(pending) => pending,
-        None => CpuMiss::submit(layer, &plan.misses, &x2d, rows, route_ready)?,
+        None => CpuMiss::submit(layer, &plan.misses, &x2d, host_x.take(), rows, route_ready)?,
     };
     obs.on_cpu_submitted();
 
@@ -81,7 +96,8 @@ pub(crate) fn forward(
     #[cfg(not(feature = "cuda"))]
     let split = false;
 
-    let resident_out = split.then(|| run_and_fence_gpu(layer, std::mem::take(&mut plan.resident), &x2d, act)).transpose()?;
+    let mut x_q8_ready = false;
+    let resident_out = split.then(|| run_and_fence_gpu(layer, std::mem::take(&mut plan.resident), &x2d, act, &mut x_q8_ready)).transpose()?;
     obs.gpu_mark("resident_end");
     #[cfg(feature = "cuda")]
     layer.wait_staging()?;
@@ -89,7 +105,7 @@ pub(crate) fn forward(
 
     let gpu_out = if let Some(resident_out) = resident_out {
         let staged_out = (!plan.staged.iter().all(Vec::is_empty))
-            .then(|| run_and_fence_gpu(layer, plan.staged, &x2d, act))
+            .then(|| run_and_fence_gpu(layer, plan.staged, &x2d, act, &mut x_q8_ready))
             .transpose()?;
         obs.gpu_mark("staged_end");
         #[cfg(feature = "cuda")]
@@ -101,7 +117,7 @@ pub(crate) fn forward(
         match staged_out { Some(s) => (resident_out + s)?, None => resident_out }
     } else {
         drop((staged_candidates, plan.staged));
-        let out = run_and_fence_gpu(layer, plan.resident, &x2d, act)?;
+        let out = run_and_fence_gpu(layer, plan.resident, &x2d, act, &mut x_q8_ready)?;
         obs.gpu_mark("staged_end");
         out
     };
@@ -110,7 +126,11 @@ pub(crate) fn forward(
     let cpu_out = cpu.map(|p| p.upload()).transpose();
     obs.gpu_mark("cpu_ready");
     let sum = match cpu_out? { None => gpu_out, Some(c) => (gpu_out + c)? };
-    let out = sum.to_dtype(xs.dtype())?.reshape((batch, seq, hidden))?;
+    let out = if keep_f32 {
+        sum.reshape((batch, seq, hidden))?
+    } else {
+        sum.to_dtype(xs.dtype())?.reshape((batch, seq, hidden))?
+    };
     obs.gpu_mark("combine_end");
     Ok(out)
 }
@@ -145,7 +165,7 @@ mod tests {
         }
         let xs = Tensor::from_vec((0..R * hidden).map(|i| (i as f32 * 0.11).cos()).collect(), (1, R, hidden), &Device::Cpu).unwrap();
         let (ids_t, ws_t) = (Tensor::new(ids, &Device::Cpu).unwrap(), Tensor::new(ws, &Device::Cpu).unwrap());
-        let got = forward(&layer, &xs, &ws_t, &ids_t, Activation::Silu).unwrap();
+        let got = forward(&layer, &xs, &ws_t, &ids_t, Activation::Silu, None, false).unwrap();
         let want = layer.cpu().forward(&xs, ws_t, &ids_t).unwrap();
         assert_eq!(got.dims(), want.dims());
         let diff = (got - want).unwrap().abs().unwrap().flatten_all().unwrap().max(0).unwrap().to_scalar::<f32>().unwrap();

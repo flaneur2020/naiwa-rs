@@ -70,6 +70,12 @@ impl Sampler {
             logits.clone()
         };
         if self.params.is_greedy() {
+            #[cfg(feature = "cuda")]
+            if row.device().is_cuda() && matches!(row.dtype(), DType::BF16 | DType::F16 | DType::F32) {
+                return naiwa_attn::qwen4_exp::argmax_rows(&row)?
+                    .squeeze(0)?
+                    .to_scalar::<u32>();
+            }
             return row.argmax(0)?.to_scalar::<u32>();
         }
         let v = row.to_dtype(DType::F32)?.to_vec1::<f32>()?;
@@ -78,6 +84,12 @@ impl Sampler {
 
     /// Sample a batch of rows `[B, vocab]` when all rows are greedy (`argmax(1)` on GPU in 1 call).
     pub fn sample_batch_greedy(logits: &Tensor) -> Result<Vec<u32>> {
+        #[cfg(feature = "cuda")]
+        if logits.device().is_cuda()
+            && matches!(logits.dtype(), DType::BF16 | DType::F16 | DType::F32)
+        {
+            return naiwa_attn::qwen4_exp::argmax_rows(logits)?.to_vec1::<u32>();
+        }
         logits.argmax(1)?.to_vec1::<u32>()
     }
 

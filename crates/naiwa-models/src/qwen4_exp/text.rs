@@ -2,6 +2,8 @@
 
 use std::path::Path;
 use std::sync::Arc;
+#[cfg(feature = "cuda")]
+use std::sync::Mutex;
 
 use candle_core::{DType, Device, Result, Tensor};
 use naiwa_attn::{GatedDeltaNet, PagedAttnMeta, RotaryEmbedding};
@@ -9,6 +11,8 @@ use naiwa_quant::{GgufArchive, QLinear, RoutedExpertsProvider};
 
 use crate::cache::{HybridCache, HybridPrefixSnapshot, RecurrentVerifyStash};
 use crate::probe;
+#[cfg(feature = "cuda")]
+use crate::qwen4_exp::graph::{self, DecodeGraphCache, GraphSlotKey, SeqGraphSlot};
 use crate::qwen4_exp::{
     config::Qwen4ExpConfig,
     hyper::GatedResidual,
@@ -96,6 +100,8 @@ pub struct Qwen4ExpModel {
     mtp: Option<Qwen4ExpMtpHead>,
     device: Device,
     dtype: DType,
+    #[cfg(feature = "cuda")]
+    decode_graphs: Mutex<DecodeGraphCache>,
 }
 
 impl Qwen4ExpModel {
@@ -121,6 +127,8 @@ impl Qwen4ExpModel {
             mtp,
             device,
             dtype,
+            #[cfg(feature = "cuda")]
+            decode_graphs: Mutex::new(DecodeGraphCache::new()),
         }
     }
 
@@ -270,6 +278,29 @@ impl Qwen4ExpModel {
         // batches (via per-row virtual block tables), skipping index_q + qsa_select completely!
         let mode = QsaMode::for_max_kv_len(&self.cfg.qsa, max_kv);
 
+        // Per-layer non-MoE CUDA Graph fast path for single-sequence Decode & Verify.
+        #[cfg(feature = "cuda")]
+        if self.device.is_cuda()
+            && graph::graphs_enabled()
+            && !self.device.as_cuda_device()?.cuda_stream().context().is_event_tracking()
+            && !probe::enabled()
+            && matches!(input.kind, ForwardKind::Decode | ForwardKind::Verify)
+            && batch == 1
+            && (1..=4).contains(&seq_len)
+            && input.cache_slots == [0]
+            && input.seq_spans == [(0, seq_len)]
+            && mode == QsaMode::Dense
+            && input.logit_indices.is_none()
+            && cache.kv_offload().is_none()
+            && self.cfg.gdn.head_k_dim == 128
+            && self.cfg.gdn.head_v_dim == 128
+            && matches!(self.dtype, DType::BF16 | DType::F16)
+        {
+            if let Some(out) = self.try_forward_graphed(&xs, &cos_sin, input, cache, max_kv)? {
+                return Ok(out);
+            }
+        }
+
         #[cfg(feature = "cuda")]
         let layout = if self.device.is_cuda() {
             Some(if rectangular {
@@ -287,7 +318,10 @@ impl Qwen4ExpModel {
         };
 
         #[cfg(feature = "cuda")]
-        let cache_slots_dev = if self.device.is_cuda() && !input.cache_slots.is_empty() {
+        let cache_slots_dev = if self.device.is_cuda()
+            && !input.cache_slots.is_empty()
+            && mode != QsaMode::Dense
+        {
             let slots_i32: Vec<i32> = input.cache_slots.iter().map(|&s| s as i32).collect();
             Some(Tensor::from_vec(
                 slots_i32,
@@ -462,6 +496,307 @@ impl Qwen4ExpModel {
             last_final_hidden,
             verify_stash,
         })
+    }
+
+    #[cfg(feature = "cuda")]
+    fn try_forward_graphed(
+        &self,
+        xs: &Tensor,
+        cos_sin: &(Tensor, Tensor),
+        input: &ForwardInput<'_>,
+        cache: &mut HybridCache,
+        max_kv: usize,
+    ) -> Result<Option<ForwardOutput>> {
+        let (_, seq_len, _) = xs.dims3()?;
+        // Verify first GDN layer has value-major state with enough checkpoint lanes, and grab
+        // stable cache pointers for identity invalidation.
+        let mut gdn_ptr = 0u64;
+        let mut qsa_ptr = 0u64;
+        let mut active_lane = 0u32;
+        let mut gdn_checked = false;
+        for (i, layer) in self.layers.iter().enumerate() {
+            match &layer.mixer {
+                Mixer::Linear(_) if !gdn_checked => {
+                    let Some(slots) = cache.gdn_layer_mut(i) else {
+                        return Ok(None);
+                    };
+                    let st = &slots[0];
+                    if !st.value_major || seq_len > st.checkpoint_lanes {
+                        return Ok(None);
+                    }
+                    gdn_ptr = graph::raw_tensor_ptr(&st.recurrent_state)?;
+                    active_lane = st.active_lane as u32;
+                    gdn_checked = true;
+                }
+                Mixer::Attention(_) if qsa_ptr == 0 => {
+                    if let Some((kc, _)) = cache.kv_layer(i) {
+                        qsa_ptr = graph::raw_tensor_ptr(kc)?;
+                    }
+                }
+                _ => {}
+            }
+            if gdn_checked && qsa_ptr != 0 {
+                break;
+            }
+        }
+
+        let key = GraphSlotKey {
+            seq_len,
+            logits_raw: input.logits_raw,
+        };
+        let mut guard = self.decode_graphs.lock().unwrap();
+        guard.check_cache_identity((gdn_ptr, qsa_ptr));
+        let max_blocks = cache.num_blocks().max(1);
+        let slot = match guard.slots.entry(key) {
+            std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+            std::collections::hash_map::Entry::Vacant(v) => v.insert(SeqGraphSlot::new(
+                self.layers.len(),
+                seq_len,
+                self.cfg.hc_count,
+                self.cfg.hidden_size,
+                self.cfg.half_rot(),
+                self.cfg.num_experts_per_tok,
+                self.cfg.vocab_size,
+                max_blocks,
+                self.dtype,
+                input.logits_raw,
+                &self.device,
+            )?),
+        };
+        if slot.warmed_steps == 0 {
+            // Run step 0 eagerly so all workspaces (HC_Q8, fast_mmvq, paged_attn, aux_cache) are
+            // allocated before the first stream capture.
+            slot.warmed_steps = 1;
+            return Ok(None);
+        }
+
+        let kv_bucket = max_kv.saturating_sub(1) / 512;
+        let need_capture = slot.tail_graph.is_none()
+            || self.layers.iter().enumerate().any(|(i, l)| match &l.mixer {
+                Mixer::Linear(_) => slot.gdn_graphs[i].is_none(),
+                Mixer::Attention(_) => {
+                    !matches!(slot.qsa_graphs[i], Some((b, _)) if b == kv_bucket)
+                }
+            });
+
+        let dev = self.device.as_cuda_device()?;
+        let stream = dev.cuda_stream();
+        if need_capture {
+            // Ensure no Copy-stream DMA is in flight and no refcount-1 external Tensor is
+            // dropped inside stream capture (which would invoke cuMemFreeAsync on an external ptr).
+            self.device.synchronize()?;
+            naiwa_attn::qwen4_exp::clear_hc_q8_cache();
+            naiwa_quant::gguf::fast_mmvq::clear_q8_cache();
+        }
+
+        // Upload dynamic per-step inputs into fixed static buffers once before Layer 0.
+        slot.update_step_inputs(&cos_sin.0, &cos_sin.1, input.paged_meta, active_lane, &stream)?;
+        let res0 = xs.repeat((1, 1, self.cfg.hc_count))?;
+        graph::copy_tensor_into(&res0, &slot.res, &stream)?;
+
+        let qsa_meta = slot.paged_meta_for(input.paged_meta, kv_bucket, cache.block_size());
+        let qsa_cos_sin = (slot.cos.clone(), slot.sin.clone());
+        let qsa_layout = naiwa_attn::qwen4_exp::TokenLayout::rectangular(1, seq_len);
+        let qsa_step = QsaStep {
+            mode: QsaMode::Dense,
+            layout: Some(&qsa_layout),
+            cache_slots_dev: None,
+            max_seqs: cache.max_seqs(),
+        };
+
+        let mut verify_stash = input.capture_verify_stash.then(|| RecurrentVerifyStash {
+            slots: input.cache_slots.to_vec(),
+            gdn_layers: Vec::new(),
+            ple: None,
+        });
+
+        let mut ple_prefetch = self.cfg.ple.as_ref().and_then(|ple_cfg| {
+            let ple_layer = self.layers.get(ple_cfg.layer_idx)?.ple.as_ref()?;
+            let ple_states = cache.ple_states()?;
+            ple_layer.begin_prefetch(input.tokens_host, input.seq_spans, input.cache_slots, ple_states)
+        });
+
+        for (i, layer) in self.layers.iter().enumerate() {
+            if let Some(ple) = &layer.ple {
+                let ple_states = cache
+                    .ple_states_mut()
+                    .ok_or_else(|| candle_core::Error::msg("HybridCache missing PLE states"))?;
+                let mut ple_stash = None;
+                let ple_res = ple.forward(
+                    &slot.res,
+                    input.tokens_host,
+                    input.seq_spans,
+                    input.cache_slots,
+                    ple_states,
+                    verify_stash.as_ref().map(|_| &mut ple_stash),
+                    ple_prefetch.take(),
+                )?;
+                if let (Some(vs), Some(ps)) = (verify_stash.as_mut(), ple_stash) {
+                    vs.ple = Some(ps);
+                }
+                graph::copy_tensor_into(&ple_res, &slot.res, &stream)?;
+            }
+
+            let has_pending_norm = i > 0 && layer.ple.is_none();
+            match &layer.mixer {
+                Mixer::Linear(gdn) => {
+                    let gdn_slots = cache.gdn_layer_mut(i).ok_or_else(|| {
+                        candle_core::Error::Msg(format!("HybridCache missing GDN state for layer {i}"))
+                    })?;
+                    let gdn_state = &mut gdn_slots[0];
+                    if slot.gdn_graphs[i].is_none() {
+                        let g = graph::capture_segment(&stream, || {
+                            let xn = if has_pending_norm {
+                                slot.attn_xn.clone()
+                            } else {
+                                layer.attn_hc.norm(&slot.res)?
+                            };
+                            let (h, attn_inject) = layer.attn_hc.mix_and_inject(&xn)?;
+                            let mixer_out = gdn.forward_seq_with_lane_tensor(
+                                &h,
+                                gdn_state,
+                                &slot.active_lane_u32,
+                            )?;
+                            layer.attn_hc.combine_into(
+                                &slot.res,
+                                &mixer_out,
+                                &attn_inject,
+                                Some(&layer.mlp_hc),
+                                &slot.res_mid,
+                                Some(&slot.mlp_xn),
+                            )?;
+                            let (mlp_h, mlp_inject) = layer.mlp_hc.mix_and_inject(&slot.mlp_xn)?;
+                            let mlp_h_flat = mlp_h.reshape((seq_len, self.cfg.hidden_size))?;
+                            let (topk_w, topk_i, shexp_g) =
+                                layer.moe.route_and_shexp_gate(&mlp_h_flat)?;
+                            let shexp_g = match shexp_g {
+                                Some(sg) => sg,
+                                None => layer.moe.shared_expert_gate.forward(&mlp_h_flat)?,
+                            };
+                            graph::copy_tensor_into(&mlp_h, &slot.mlp_h, &stream)?;
+                            graph::copy_tensor_into(&mlp_inject, &slot.mlp_inject, &stream)?;
+                            graph::copy_tensor_into(&topk_i, &slot.topk_ids, &stream)?;
+                            graph::copy_tensor_into(&topk_w, &slot.topk_weights, &stream)?;
+                            graph::copy_tensor_into(&shexp_g, &slot.shexp_gate, &stream)?;
+                            Ok(())
+                        })?;
+                        slot.gdn_graphs[i] = Some(g);
+                    }
+                    graph::launch_graph(slot.gdn_graphs[i].as_ref().unwrap())?;
+                    gdn_state.active_lane = if input.capture_verify_stash {
+                        seq_len - 1
+                    } else {
+                        0
+                    };
+                    if let Some(vs) = verify_stash.as_mut() {
+                        vs.gdn_layers
+                            .push((i, vec![naiwa_attn::GdnSeqStash::CheckpointLanes]));
+                    }
+                }
+                Mixer::Attention(attn) => {
+                    let kv = cache.kv_layer(i).ok_or_else(|| {
+                        candle_core::Error::Msg(format!("HybridCache missing KV cache for layer {i}"))
+                    })?;
+                    let valid = matches!(slot.qsa_graphs[i], Some((b, _)) if b == kv_bucket);
+                    if !valid {
+                        let g = graph::capture_segment(&stream, || {
+                            let xn = if has_pending_norm {
+                                slot.attn_xn.clone()
+                            } else {
+                                layer.attn_hc.norm(&slot.res)?
+                            };
+                            let (h, attn_inject) = layer.attn_hc.mix_and_inject(&xn)?;
+                            let mixer_out = attn.forward(
+                                &h,
+                                &qsa_cos_sin,
+                                KvBackend::Standard(kv),
+                                &qsa_meta,
+                                &qsa_step,
+                            )?;
+                            layer.attn_hc.combine_into(
+                                &slot.res,
+                                &mixer_out,
+                                &attn_inject,
+                                Some(&layer.mlp_hc),
+                                &slot.res_mid,
+                                Some(&slot.mlp_xn),
+                            )?;
+                            let (mlp_h, mlp_inject) = layer.mlp_hc.mix_and_inject(&slot.mlp_xn)?;
+                            let mlp_h_flat = mlp_h.reshape((seq_len, self.cfg.hidden_size))?;
+                            let (topk_w, topk_i, shexp_g) =
+                                layer.moe.route_and_shexp_gate(&mlp_h_flat)?;
+                            let shexp_g = match shexp_g {
+                                Some(sg) => sg,
+                                None => layer.moe.shared_expert_gate.forward(&mlp_h_flat)?,
+                            };
+                            graph::copy_tensor_into(&mlp_h, &slot.mlp_h, &stream)?;
+                            graph::copy_tensor_into(&mlp_inject, &slot.mlp_inject, &stream)?;
+                            graph::copy_tensor_into(&topk_i, &slot.topk_ids, &stream)?;
+                            graph::copy_tensor_into(&topk_w, &slot.topk_weights, &stream)?;
+                            graph::copy_tensor_into(&shexp_g, &slot.shexp_gate, &stream)?;
+                            Ok(())
+                        })?;
+                        slot.qsa_graphs[i] = Some((kv_bucket, g));
+                    }
+                    graph::launch_graph(&slot.qsa_graphs[i].as_ref().unwrap().1)?;
+                }
+            }
+
+            // `slot.mlp_h` was overwritten in place by the graph above: invalidate MoE Q8 cache
+            // so `shared_mlp` quantizes this layer's fresh activations and routed MoE reuses them.
+            naiwa_quant::clear_moe_q8_cache();
+            let mlp_h_flat = slot.mlp_h.reshape((seq_len, self.cfg.hidden_size))?;
+            let moe_out = layer.moe.forward_routed_and_shared(
+                &slot.mlp_h,
+                &mlp_h_flat,
+                slot.topk_weights.clone(),
+                &slot.topk_ids,
+                Some(slot.shexp_gate.clone()),
+            )?;
+
+            let next_hc = match self.layers.get(i + 1) {
+                Some(next) if next.ple.is_none() => Some(&next.attn_hc),
+                Some(_) => None,
+                None => Some(&self.final_mixer),
+            };
+            layer.mlp_hc.combine_into(
+                &slot.res_mid,
+                &moe_out,
+                &slot.mlp_inject,
+                next_hc,
+                &slot.res,
+                next_hc.is_some().then_some(&slot.attn_xn),
+            )?;
+        }
+
+        let spec_hidden = if input.capture_spec_hidden {
+            Some(slot.res.copy()?)
+        } else {
+            None
+        };
+
+        if slot.tail_graph.is_none() {
+            let g = graph::capture_segment(&stream, || {
+                let flat_xn = slot.attn_xn.reshape((seq_len, self.cfg.hc_hidden_size()))?;
+                let xs_final = self.final_mixer.mix(&flat_xn)?;
+                let logits = if input.logits_raw {
+                    self.lm_head_forward_raw(&xs_final)?
+                } else {
+                    self.lm_head_forward(&xs_final)?
+                };
+                graph::copy_tensor_into(&logits, &slot.logits, &stream)?;
+                Ok(())
+            })?;
+            slot.tail_graph = Some(g);
+        }
+        graph::launch_graph(slot.tail_graph.as_ref().unwrap())?;
+
+        Ok(Some(ForwardOutput {
+            logits: slot.logits.clone(),
+            spec_hidden,
+            last_final_hidden: None,
+            verify_stash,
+        }))
     }
 
     /// Snapshot full hybrid state (`KV + QSA aux + GDN + PLE + MTP KV`) for a completed prompt

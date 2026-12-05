@@ -7,6 +7,7 @@ use candle_core::{DType, Device, Result, Tensor};
 use crate::memory::expert::fused_decode;
 use crate::memory::CachedLayer;
 use crate::task::{self, PendingTensor};
+use crate::transport::HostAct;
 use super::pack_padded_rows;
 
 pub(crate) struct CpuPending {
@@ -27,7 +28,12 @@ pub(crate) struct CpuMiss;
 
 impl CpuMiss {
     pub(crate) fn submit(
-        layer: &Arc<CachedLayer>, misses: &[Vec<(u32, f32)>], x2d: &Tensor, rows: usize, route_ready: Option<Instant>,
+        layer: &Arc<CachedLayer>,
+        misses: &[Vec<(u32, f32)>],
+        x2d: &Tensor,
+        host_x: Option<HostAct>,
+        rows: usize,
+        route_ready: Option<Instant>,
     ) -> Result<Option<CpuPending>> {
         if misses.iter().all(Vec::is_empty) { return Ok(None); }
         let sched_on = crate::stats::schedule::enabled();
@@ -39,7 +45,11 @@ impl CpuMiss {
 
         let (ids, ws, width) = pack_padded_rows(misses);
         let copy_begin_us = us(route_ready);
-        let xs_cpu = x2d.unsqueeze(0)?.to_device(&Device::Cpu)?;
+        let xs_cpu = if host_x.is_some() {
+            None
+        } else {
+            Some(x2d.unsqueeze(0)?.to_device(&Device::Cpu)?)
+        };
         crate::stats::schedule::event(sched_layer, sched_tick, "cpu_submit");
         let submit_us = us(route_ready);
 
@@ -47,7 +57,14 @@ impl CpuMiss {
         let job = move || {
             crate::stats::schedule::event(sched_layer, sched_tick, "cpu_worker");
             let worker_us = route_ready.map_or(0, |o| o.elapsed().as_micros());
-            let x = xs_cpu.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+            let x = match host_x {
+                Some(h) => h.into_f32_vec(),
+                None => xs_cpu
+                    .expect("xs_cpu populated when host_x is None")
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?,
+            };
             let started = crate::config::diag().cpu_layer_trace.then(Instant::now);
             let result = fused_decode(this.cpu(), this.act(), &x, &ids, &ws, width)?;
             if let Some(started) = started {

@@ -539,19 +539,37 @@ impl QsaAttention {
         };
 
         // Q/K/V projections + fused QK-norm + partial NeoX RoPE
-        let q_gate = self.q_proj.forward(x)?.reshape((
+        let fused_qkv = match (
+            self.q_proj.qtensor(),
+            self.k_proj.qtensor(),
+            self.v_proj.qtensor(),
+        ) {
+            (Some(qq), Some(kq), Some(vq))
+                if n_tokens <= naiwa_quant::gguf::fast_mmvq::MMVQ_MAX_BATCH
+                    && qq.dtype() == kq.dtype()
+                    && qq.dtype() == vq.dtype()
+                    && naiwa_quant::gguf::fast_mmvq::supports_fused_qkv(x.dtype(), qq.dtype()) =>
+            {
+                Some(naiwa_quant::gguf::fast_mmvq::fused_qkv(qq, kq, vq, x)?)
+            }
+            _ => None,
+        };
+        let (q_lin, k_lin, v_lin) = match fused_qkv {
+            Some(pair) => pair,
+            None => (
+                self.q_proj.forward(x)?,
+                self.k_proj.forward(x)?,
+                self.v_proj.forward(x)?,
+            ),
+        };
+        let q_gate = q_lin.reshape((
             b_sz,
             seq_len,
             self.num_heads,
             self.head_dim * 2,
         ))?;
-        let k_raw = self
-            .k_proj
-            .forward(x)?
-            .reshape((b_sz, seq_len, self.num_kv_heads, self.head_dim))?;
-        let v_tok = self
-            .v_proj
-            .forward(x)?
+        let k_raw = k_lin.reshape((b_sz, seq_len, self.num_kv_heads, self.head_dim))?;
+        let v_tok = v_lin
             .contiguous()?
             .reshape((n_tokens, self.num_kv_heads, self.head_dim))?;
 
@@ -581,6 +599,28 @@ impl QsaAttention {
         )?;
 
         let y_tok = match sparse_sel {
+            None if !meta.is_decode
+                && meta.row_block_tables.is_none()
+                && self.head_dim == kernels::ATTN_HEAD_DIM
+                && self.num_heads / self.num_kv_heads <= 16 =>
+            {
+                self.paged_attn.write_cache(
+                    &k_tok,
+                    &v_tok,
+                    key_cache,
+                    value_cache,
+                    &meta.slot_mapping,
+                )?;
+                kernels::qsa_dense_attention(
+                    &q_tok,
+                    key_cache,
+                    value_cache,
+                    layout,
+                    &paged,
+                    self.num_kv_heads,
+                    self.paged_attn.softmax_scale,
+                )?
+            }
             None => self.paged_attn.forward(
                 &q_tok,
                 &k_tok,

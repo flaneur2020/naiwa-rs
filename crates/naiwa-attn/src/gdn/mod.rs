@@ -102,7 +102,7 @@ impl GdnSeqState {
             )?
         };
         let mut lane_slot_tensors = Vec::new();
-        if lanes > 1 && device.is_cuda() {
+        if lanes >= 1 && device.is_cuda() {
             lane_slot_tensors.reserve(lanes);
             for l in 0..lanes {
                 lane_slot_tensors.push(Tensor::from_slice(&[l as u32], (1,), device)?);
@@ -166,17 +166,21 @@ impl GdnSeqState {
     }
 }
 
-/// Single-device GatedDeltaNet linear-attention layer (Qwen3.8-Flash-Next split-projection layout).
+/// Single-device GatedDeltaNet linear-attention layer (supports both split and Unsloth merged projections).
 pub struct GatedDeltaNet {
     pub cfg: GdnConfig,
     /// `[conv_dim, hidden]` (or merged QKV projection `in_proj_qkv`).
     pub in_proj_qkv: QLinear,
     /// `[value_dim, hidden]` output gate `z` projection (`in_proj_z`).
     pub in_proj_z: QLinear,
+    /// Optional merged `[conv_dim + value_dim, hidden]` (`attn_qkv_gate`) to fuse `qkv` + `z` into 1 launch.
+    pub in_proj_qkv_z: Option<QLinear>,
     /// `[num_v_heads, hidden]` beta projection (`in_proj_b`).
     pub in_proj_b: QLinear,
     /// `[num_v_heads, hidden]` alpha/decay projection (`in_proj_a`).
     pub in_proj_a: QLinear,
+    /// Optional merged `[2 * num_v_heads, hidden]` (`ssm_beta_alpha`) to fuse `b` + `a` into 1 launch.
+    pub in_proj_ba: Option<QLinear>,
     /// `[conv_dim, conv_kernel_dim]` depthwise conv1d weight (in activation dtype).
     pub conv_weight: Tensor,
     /// `[num_v_heads]` F32 `A_log`.
@@ -205,9 +209,116 @@ pub enum GdnSeqStash {
 }
 
 impl GatedDeltaNet {
+    /// Project `(qkv_raw: [1, T, conv_dim], z: [1, T, H_v, V], b: [1, T, H_v], a: [1, T, H_v])`.
+    /// Uses merged `[qkv | z]` and `[b | a]` weights when available (2 launches instead of 4).
+    fn project_inputs(&self, xs: &Tensor, tokens: usize) -> Result<(Tensor, Tensor, Tensor, Tensor)> {
+        let conv_dim = self.cfg.conv_dim();
+        let value_dim = self.cfg.value_dim();
+        let hv = self.cfg.num_v_heads;
+        let (qkv_raw, z_flat) = if let Some(merged) = &self.in_proj_qkv_z {
+            let qkv_z = merged.forward(xs)?;
+            let qkv = qkv_z.narrow(2, 0, conv_dim)?;
+            let z = qkv_z.narrow(2, conv_dim, value_dim)?;
+            if tokens == 1 {
+                (qkv, z)
+            } else {
+                (qkv.contiguous()?, z.contiguous()?)
+            }
+        } else {
+            (self.in_proj_qkv.forward(xs)?, self.in_proj_z.forward(xs)?)
+        };
+        let z = z_flat.reshape((1, tokens, hv, self.cfg.head_v_dim))?;
+        let (b, a) = if let Some(merged) = &self.in_proj_ba {
+            let ba = merged.forward(xs)?;
+            let b = ba.narrow(2, 0, hv)?;
+            let a = ba.narrow(2, hv, hv)?;
+            if tokens == 1 {
+                (b, a)
+            } else {
+                (b.contiguous()?, a.contiguous()?)
+            }
+        } else {
+            (self.in_proj_b.forward(xs)?, self.in_proj_a.forward(xs)?)
+        };
+        Ok((qkv_raw, z, b, a))
+    }
+
     /// Forward pass for a single sequence `[1, seq_len, hidden]`, updating `state` in place.
     pub fn forward_seq(&self, xs: &Tensor, state: &mut GdnSeqState) -> Result<Tensor> {
         self.forward_seq_inner(xs, state, None)
+    }
+
+    /// Zero-copy strided projection returning `(qkv_raw, z_flat, b, a)` directly as narrow views
+    /// without launching `ucopy` (capture-safe for CUDA graphs when `tokens > 1`).
+    #[cfg(feature = "cuda")]
+    fn project_inputs_strided(&self, xs: &Tensor) -> Result<(Tensor, Tensor, Tensor, Tensor)> {
+        let conv_dim = self.cfg.conv_dim();
+        let value_dim = self.cfg.value_dim();
+        let hv = self.cfg.num_v_heads;
+        let (qkv_raw, z_flat) = if let Some(merged) = &self.in_proj_qkv_z {
+            let qkv_z = merged.forward(xs)?;
+            (
+                qkv_z.narrow(2, 0, conv_dim)?,
+                qkv_z.narrow(2, conv_dim, value_dim)?,
+            )
+        } else {
+            (self.in_proj_qkv.forward(xs)?, self.in_proj_z.forward(xs)?)
+        };
+        let (b, a) = if let Some(merged) = &self.in_proj_ba {
+            let ba = merged.forward(xs)?;
+            (ba.narrow(2, 0, hv)?, ba.narrow(2, hv, hv)?)
+        } else {
+            (self.in_proj_b.forward(xs)?, self.in_proj_a.forward(xs)?)
+        };
+        Ok((qkv_raw, z_flat, b, a))
+    }
+
+    /// CUDA-graph-capture-safe single-sequence fast path (`batch=1, seq_len <= 8, value_major, 128x128`)
+    /// reading the active checkpoint lane from a caller-provided static 1-element `U32` device tensor
+    /// `active_lane_u32`. Does NOT mutate `state.active_lane` (caller updates `state.active_lane = seq_len - 1`
+    /// after graph launch).
+    #[cfg(feature = "cuda")]
+    pub fn forward_seq_with_lane_tensor(
+        &self,
+        xs: &Tensor,
+        state: &GdnSeqState,
+        active_lane_u32: &Tensor,
+    ) -> Result<Tensor> {
+        let (batch, seq_len, _hidden) = xs.dims3()?;
+        if batch != 1 || seq_len == 0 || seq_len > state.checkpoint_lanes || seq_len > 8 {
+            candle_core::bail!("forward_seq_with_lane_tensor: unsupported shape ({batch}, {seq_len})");
+        }
+        let (qkv_raw, z_flat, b, a) = self.project_inputs_strided(xs)?;
+        let tiled = self.cfg.v_head_layout == GdnVHeadLayout::Tiled;
+        let sigmoid_gate = self.cfg.gate_activation == GdnGateActivation::Sigmoid;
+        let mixed_qkv = cuda::speculative_conv_checkpoints_cuda(
+            &qkv_raw,
+            &self.conv_weight,
+            &state.conv_state,
+            active_lane_u32,
+            state.checkpoint_lanes,
+        )?;
+        let normed = cuda::speculative_recurrence_rmsnorm_cuda(
+            &mixed_qkv,
+            &b,
+            &a,
+            &z_flat,
+            &self.a_log,
+            &self.dt_bias,
+            &self.norm_weight,
+            &state.recurrent_state,
+            active_lane_u32,
+            state.checkpoint_lanes,
+            self.cfg.num_k_heads,
+            self.cfg.num_v_heads,
+            self.cfg.head_k_dim,
+            self.cfg.head_v_dim,
+            tiled,
+            self.cfg.rms_norm_eps,
+            sigmoid_gate,
+        )?;
+        let flat = normed.reshape((1, seq_len, self.cfg.value_dim()))?;
+        self.out_proj.forward(&flat)
     }
 
     /// Forward pass over a flattened/batched input `[batch, seq_len, hidden]` with per-sequence
@@ -246,15 +357,7 @@ impl GatedDeltaNet {
 
         let total_tokens = batch * seq_len;
         let flat = xs.reshape((1, total_tokens, hidden))?;
-        let qkv_all = self.in_proj_qkv.forward(&flat)?; // [1, T, conv_dim]
-        let z_all = self.in_proj_z.forward(&flat)?.reshape((
-            1,
-            total_tokens,
-            self.cfg.num_v_heads,
-            self.cfg.head_v_dim,
-        ))?;
-        let b_all = self.in_proj_b.forward(&flat)?; // [1, T, H_v]
-        let a_all = self.in_proj_a.forward(&flat)?; // [1, T, H_v]
+        let (qkv_all, z_all, b_all, a_all) = self.project_inputs(&flat, total_tokens)?;
 
         let mut parts = Vec::with_capacity(spans.len());
         for (&(start, len), state) in spans.iter().zip(states.iter_mut()) {
@@ -381,15 +484,7 @@ impl GatedDeltaNet {
         if batch != 1 {
             candle_core::bail!("GatedDeltaNet::forward_seq expects batch=1, got {batch}");
         }
-        let qkv_raw = self.in_proj_qkv.forward(xs)?; // [1, S, conv_dim]
-        let z = self.in_proj_z.forward(xs)?.reshape((
-            1,
-            seq_len,
-            self.cfg.num_v_heads,
-            self.cfg.head_v_dim,
-        ))?;
-        let b = self.in_proj_b.forward(xs)?; // [1, S, H_v]
-        let a = self.in_proj_a.forward(xs)?; // [1, S, H_v]
+        let (qkv_raw, z, b, a) = self.project_inputs(xs, seq_len)?;
 
         // Zero-copy fused CUDA speculative verify fast path!
         #[cfg(feature = "cuda")]
@@ -480,6 +575,42 @@ impl GatedDeltaNet {
 
         #[cfg(feature = "cuda")]
         if qkv_raw.device().is_cuda() && matches!(dtype, DType::BF16 | DType::F16) {
+            if seq_len == 1
+                && state.value_major
+                && self.cfg.head_k_dim == 128
+                && self.cfg.head_v_dim == 128
+                && !state.lane_slot_tensors.is_empty()
+            {
+                let slot_t = &state.lane_slot_tensors[state.active_lane];
+                let mixed_qkv = cuda::speculative_conv_checkpoints_cuda(
+                    qkv_raw,
+                    &self.conv_weight,
+                    &state.conv_state,
+                    slot_t,
+                    state.checkpoint_lanes,
+                )?;
+                let normed = cuda::speculative_recurrence_rmsnorm_cuda(
+                    &mixed_qkv,
+                    b,
+                    a,
+                    z,
+                    &self.a_log,
+                    &self.dt_bias,
+                    &self.norm_weight,
+                    &state.recurrent_state,
+                    slot_t,
+                    state.checkpoint_lanes,
+                    self.cfg.num_k_heads,
+                    self.cfg.num_v_heads,
+                    self.cfg.head_k_dim,
+                    self.cfg.head_v_dim,
+                    tiled,
+                    self.cfg.rms_norm_eps,
+                    sigmoid_gate,
+                )?;
+                state.active_lane = 0;
+                return Ok(normed);
+            }
             let mut conv_view = state.conv_state.narrow(0, state.active_lane, 1)?;
             let mut rec_view = state.recurrent_state.narrow(0, state.active_lane, 1)?;
             let mixed_qkv =

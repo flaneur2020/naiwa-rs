@@ -53,7 +53,8 @@ pub(crate) use vram::trim_device_pool;
 pub use moe::Profile;
 pub(crate) use moe::{
     alloc_bank_in, expert, expert_range, host_weights, profile, resident, slot_bytes_from_stack,
-    staging_key, staging_ring_slots, streamed_misses, Bank, CachedLayer, LayerCache, LayerState,
+    staging_key, staging_ring_slots, streamed_misses_ranked, Bank, CachedLayer,
+    LayerCache, LayerState,
     LayerTransport, LayerWeights, Layers, Slot, SlotData, SlotHandle, SlotMemory,
     SlotRead, StagingRings, MAX_DECODE_ROWS, STAGING_RING_FIRST,
 };

@@ -24,4 +24,4 @@ pub(crate) use activation::ActivationDoorbell;
 pub(crate) use cpu_result::CpuResultDoorbell;
 #[cfg(feature = "cuda")]
 pub(crate) use kv_miss::KvMissDoorbell;
-pub(crate) use topk::TopkDoorbell;
+pub(crate) use topk::{HostAct, TopkDoorbell, TopkPublish};

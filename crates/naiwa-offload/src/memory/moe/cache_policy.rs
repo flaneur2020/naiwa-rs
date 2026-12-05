@@ -51,8 +51,21 @@ pub(super) fn union_by_votes(rankings: impl IntoIterator<Item = Vec<usize>>) -> 
 
 /// The misses to stream over PCIe (`--pcie-frac`): the distinct experts a step missed, ranked by
 /// the total router weight routed to them, truncated to `cap`.
+#[cfg(test)]
 #[inline]
 pub(crate) fn streamed_misses(misses: &[Vec<(u32, f32)>], frac: f32, cap: usize) -> Vec<u32> {
+    streamed_misses_ranked(misses, &[], frac, cap)
+}
+
+/// Choose up to `ceil(frac * unique_misses).min(cap)` misses to stage over PCIe, prioritizing
+/// experts with higher observed routing counts (so hot misses get promoted into VRAM) and breaking
+/// ties by router weight.
+pub(crate) fn streamed_misses_ranked(
+    misses: &[Vec<(u32, f32)>],
+    hit_counts: &[u64],
+    frac: f32,
+    cap: usize,
+) -> Vec<u32> {
     if frac <= 0.0 || cap == 0 {
         return Vec::new();
     }
@@ -61,10 +74,13 @@ pub(crate) fn streamed_misses(misses: &[Vec<(u32, f32)>], frac: f32, cap: usize)
         *weight.entry(*id).or_insert(0.0) += *w;
     }
     let take = ((frac * weight.len() as f32).ceil() as usize).min(cap);
-    let mut ranked: Vec<(u32, f32)> = weight.into_iter().collect();
-    ranked.sort_by(|(a, wa), (b, wb)| wb.total_cmp(wa).then(a.cmp(b)));
+    let mut ranked: Vec<(u32, u64, f32)> = weight
+        .into_iter()
+        .map(|(id, w)| (id, hit_counts.get(id as usize).copied().unwrap_or(0), w))
+        .collect();
+    ranked.sort_by(|(a, ha, wa), (b, hb, wb)| hb.cmp(ha).then_with(|| wb.total_cmp(wa)).then(a.cmp(b)));
     ranked.truncate(take);
-    ranked.into_iter().map(|(id, _)| id).collect()
+    ranked.into_iter().map(|(id, _, _)| id).collect()
 }
 
 /// The least-recently-used published resident that is not in `protect`, as `(expert, slot)`.

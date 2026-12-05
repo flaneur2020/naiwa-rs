@@ -173,6 +173,16 @@ type WsMap = Mutex<HashMap<WorkspaceKey, &'static Mutex<WorkspaceSlot>>>;
 
 static WORKSPACE: OnceLock<WsMap> = OnceLock::new();
 
+/// Drop any cached `PackedKey` tensor references without freeing the process-stable workspace
+/// slices. Must be called before `cuStreamEndCapture` so no inside-capture `Tensor` escapes.
+pub fn clear_q8_cache() {
+    if let Some(map) = WORKSPACE.get() {
+        for (_, mtx) in map.lock().unwrap().iter() {
+            mtx.lock().unwrap().packed.set(None);
+        }
+    }
+}
+
 fn workspace_ensure<'a>(
     dev: &CudaDevice,
     bytes: usize,
@@ -322,6 +332,183 @@ fn plain_launcher_f32(dtype: GgmlDType) -> Option<PlainLauncher> {
     Some(f)
 }
 
+/// Launch plain GGUF MMVQ directly from a caller-provided pre-quantized Q8_1 device pointer.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn launch_plain_from_q8_1_ptr(
+    w: &QTensor,
+    q8_ptr: *const std::ffi::c_void,
+    ncols_x: usize,
+    nrows_x: usize,
+    stride_col_y: usize,
+    b_size: usize,
+    out_dtype: DType,
+    out_shape: Shape,
+    dev: &CudaDevice,
+) -> Result<Option<Tensor>> {
+    if b_size == 0 || b_size > MMVQ_MAX_BATCH {
+        return Ok(None);
+    }
+    let launcher = match out_dtype {
+        DType::BF16 => plain_launcher_bf16(w.dtype()),
+        DType::F16 => plain_launcher_f16(w.dtype()),
+        DType::F32 => plain_launcher_f32(w.dtype()),
+        _ => None,
+    };
+    let Some(launcher) = launcher else {
+        return Ok(None);
+    };
+    let stream = dev.cuda_stream();
+    let cu_stream = stream.cu_stream() as *mut std::ffi::c_void;
+    let w_ptr = w.device_ptr()? as *const std::ffi::c_void;
+    let out_elems = b_size * nrows_x;
+    let storage = match out_dtype {
+        DType::BF16 => {
+            let mut slice = unsafe { dev.alloc::<half::bf16>(out_elems)? };
+            {
+                let (dst_ptr, _dg) = slice_ptr_mut_on_stream(&mut slice, 0, &stream);
+                unsafe {
+                    launcher(
+                        w_ptr, q8_ptr, dst_ptr as *mut std::ffi::c_void,
+                        ncols_x as i32, nrows_x as i32, stride_col_y as i32,
+                        nrows_x as i32, b_size as i32, cu_stream,
+                    );
+                }
+            }
+            CudaStorage::wrap_cuda_slice(slice, dev.clone())
+        }
+        DType::F16 => {
+            let mut slice = unsafe { dev.alloc::<half::f16>(out_elems)? };
+            {
+                let (dst_ptr, _dg) = slice_ptr_mut_on_stream(&mut slice, 0, &stream);
+                unsafe {
+                    launcher(
+                        w_ptr, q8_ptr, dst_ptr as *mut std::ffi::c_void,
+                        ncols_x as i32, nrows_x as i32, stride_col_y as i32,
+                        nrows_x as i32, b_size as i32, cu_stream,
+                    );
+                }
+            }
+            CudaStorage::wrap_cuda_slice(slice, dev.clone())
+        }
+        DType::F32 => {
+            let mut slice = unsafe { dev.alloc::<f32>(out_elems)? };
+            {
+                let (dst_ptr, _dg) = slice_ptr_mut_on_stream(&mut slice, 0, &stream);
+                unsafe {
+                    launcher(
+                        w_ptr, q8_ptr, dst_ptr as *mut std::ffi::c_void,
+                        ncols_x as i32, nrows_x as i32, stride_col_y as i32,
+                        nrows_x as i32, b_size as i32, cu_stream,
+                    );
+                }
+            }
+            CudaStorage::wrap_cuda_slice(slice, dev.clone())
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(Tensor::from((Storage::Cuda(storage), out_shape))))
+}
+
+/// Launch fused GLU GGUF MMVQ (`act(gate(x)) * up(x)`) directly from a caller-provided
+/// pre-quantized Q8_1 device pointer (`batch <= MMVQ_MAX_BATCH`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn launch_fused_glu_from_q8_1_ptr(
+    gate_w: &QTensor,
+    up_w: &QTensor,
+    q8_ptr: *const std::ffi::c_void,
+    ncols_x: usize,
+    nrows_x: usize,
+    stride_col_y: usize,
+    b_size: usize,
+    activation: GluActivationType,
+    out_dtype: DType,
+    out_shape: Shape,
+    dev: &CudaDevice,
+) -> Result<Option<Tensor>> {
+    if b_size == 0 || b_size > MMVQ_MAX_BATCH || gate_w.dtype() != up_w.dtype() {
+        return Ok(None);
+    }
+    let Some(launcher) = fused_glu_launcher(out_dtype, gate_w.dtype()) else {
+        return Ok(None);
+    };
+    let stream = dev.cuda_stream();
+    let cu_stream = stream.cu_stream() as *mut std::ffi::c_void;
+    let gate_ptr = gate_w.device_ptr()? as *const std::ffi::c_void;
+    let up_ptr = up_w.device_ptr()? as *const std::ffi::c_void;
+    let out_elems = b_size * nrows_x;
+    let act_i32 = activation as i32;
+    let storage = match out_dtype {
+        DType::BF16 => {
+            let mut slice = unsafe { dev.alloc::<half::bf16>(out_elems)? };
+            {
+                let (dst_ptr, _dg) = slice_ptr_mut_on_stream(&mut slice, 0, &stream);
+                unsafe {
+                    launcher(
+                        gate_ptr,
+                        up_ptr,
+                        q8_ptr,
+                        dst_ptr as *mut std::ffi::c_void,
+                        ncols_x as i32,
+                        nrows_x as i32,
+                        stride_col_y as i32,
+                        nrows_x as i32,
+                        b_size as i32,
+                        act_i32,
+                        cu_stream,
+                    );
+                }
+            }
+            CudaStorage::wrap_cuda_slice(slice, dev.clone())
+        }
+        DType::F16 => {
+            let mut slice = unsafe { dev.alloc::<half::f16>(out_elems)? };
+            {
+                let (dst_ptr, _dg) = slice_ptr_mut_on_stream(&mut slice, 0, &stream);
+                unsafe {
+                    launcher(
+                        gate_ptr,
+                        up_ptr,
+                        q8_ptr,
+                        dst_ptr as *mut std::ffi::c_void,
+                        ncols_x as i32,
+                        nrows_x as i32,
+                        stride_col_y as i32,
+                        nrows_x as i32,
+                        b_size as i32,
+                        act_i32,
+                        cu_stream,
+                    );
+                }
+            }
+            CudaStorage::wrap_cuda_slice(slice, dev.clone())
+        }
+        DType::F32 => {
+            let mut slice = unsafe { dev.alloc::<f32>(out_elems)? };
+            {
+                let (dst_ptr, _dg) = slice_ptr_mut_on_stream(&mut slice, 0, &stream);
+                unsafe {
+                    launcher(
+                        gate_ptr,
+                        up_ptr,
+                        q8_ptr,
+                        dst_ptr as *mut std::ffi::c_void,
+                        ncols_x as i32,
+                        nrows_x as i32,
+                        stride_col_y as i32,
+                        nrows_x as i32,
+                        b_size as i32,
+                        act_i32,
+                        cu_stream,
+                    );
+                }
+            }
+            CudaStorage::wrap_cuda_slice(slice, dev.clone())
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(Tensor::from((Storage::Cuda(storage), out_shape))))
+}
+
 fn fused_glu_launcher(input_ty: DType, dtype: GgmlDType) -> Option<FusedGluLauncher> {
     match (input_ty, dtype) {
         (DType::BF16, GgmlDType::Q4_0) => Some(ffi::launch_mmvq_gguf_q4_0_bf16_fused_glu),
@@ -380,6 +567,10 @@ fn fused_glu_launcher(input_ty: DType, dtype: GgmlDType) -> Option<FusedGluLaunc
 
 pub fn supports_fused_glu(input_ty: DType, dtype: GgmlDType) -> bool {
     fused_glu_launcher(input_ty, dtype).is_some()
+}
+
+pub fn supports_fused_qkv(input_ty: DType, dtype: GgmlDType) -> bool {
+    fused_qkv_launcher(input_ty, dtype).is_some()
 }
 
 fn fused_qkv_launcher(input_ty: DType, dtype: GgmlDType) -> Option<FusedQkvLauncher> {

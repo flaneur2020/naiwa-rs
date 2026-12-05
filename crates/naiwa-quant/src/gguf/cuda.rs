@@ -45,10 +45,20 @@ type DispatchWsMap = Mutex<HashMap<WorkspaceKey, &'static Mutex<DispatchWorkspac
 
 static MOE_DISPATCH_WORKSPACE: OnceLock<DispatchWsMap> = OnceLock::new();
 
+struct MoeQ8Key {
+    /// Kept alive so the underlying CUDA allocation cannot be recycled while cached.
+    _src: Tensor,
+    ptr: u64,
+    rows: usize,
+    k: usize,
+    dtype: DType,
+}
+
 struct U8WorkspaceSlot {
     slice: CudaSlice<u8>,
     cap: usize,
     retired: Vec<CudaSlice<u8>>,
+    packed: Option<MoeQ8Key>,
 }
 
 struct F32WorkspaceSlot {
@@ -61,6 +71,17 @@ type U8WsMap = Mutex<HashMap<WorkspaceKey, &'static Mutex<U8WorkspaceSlot>>>;
 type F32WsMap = Mutex<HashMap<WorkspaceKey, &'static Mutex<F32WorkspaceSlot>>>;
 
 static MOE_DECODE_Q8_WORKSPACE: OnceLock<U8WsMap> = OnceLock::new();
+static MOE_DECODE_MID_Q8_WORKSPACE: OnceLock<U8WsMap> = OnceLock::new();
+
+/// Clear cached `MoeQ8Key` entries on `MOE_DECODE_Q8_WORKSPACE` (must be called whenever a
+/// static CUDA-graph buffer is overwritten in place with new activations).
+pub fn clear_moe_q8_cache() {
+    if let Some(map) = MOE_DECODE_Q8_WORKSPACE.get() {
+        for (_, mtx) in map.lock().unwrap().iter() {
+            mtx.lock().unwrap().packed = None;
+        }
+    }
+}
 static MOE_DECODE_F32_WORKSPACE: OnceLock<F32WsMap> = OnceLock::new();
 static MOE_DECODE_COMBINE_WORKSPACE: OnceLock<F32WsMap> = OnceLock::new();
 
@@ -153,6 +174,7 @@ fn u8_workspace_ensure(
                     slice,
                     cap: len,
                     retired: Vec::new(),
+                    packed: None,
                 })));
                 guard.insert(key, leaked);
                 leaked
@@ -164,8 +186,23 @@ fn u8_workspace_ensure(
         let old = std::mem::replace(&mut slot.slice, unsafe { dev.alloc::<u8>(len)? });
         slot.retired.push(old);
         slot.cap = len;
+        slot.packed = None;
     }
     Ok(slot)
+}
+
+fn tensor_cuda_ptr(t: &Tensor) -> Result<u64> {
+    let (storage, layout) = t.storage_and_layout();
+    let Storage::Cuda(cu) = &*storage else {
+        candle_core::bail!("expected CUDA tensor");
+    };
+    let off = layout.start_offset();
+    Ok(match t.dtype() {
+        DType::BF16 => slice_ptr(cu.as_cuda_slice::<half::bf16>()?, off).0,
+        DType::F16 => slice_ptr(cu.as_cuda_slice::<half::f16>()?, off).0,
+        DType::F32 => slice_ptr(cu.as_cuda_slice::<f32>()?, off).0,
+        other => candle_core::bail!("unsupported input dtype {other:?}"),
+    })
 }
 
 fn f32_workspace_ensure(
@@ -1419,6 +1456,7 @@ impl<'a> IndexedMoeLoraDecode<'a> {
         let k_padded = pad(self.hidden, MATRIX_ROW_PADDING);
         let q8_bytes = q8_1_bytes_checked(self.routing.batch, k_padded)?;
         let mut q8 = u8_workspace_ensure(&MOE_DECODE_Q8_WORKSPACE, self.routing.dev, q8_bytes)?;
+        q8.packed = None;
         quantize_input_q8_1_into(&input, &mut q8.slice, self.routing.dev)?;
 
         let output_len = self
@@ -1485,6 +1523,7 @@ impl<'a> IndexedMoeLoraDecode<'a> {
         let k_padded = pad(self.intermediate, MATRIX_ROW_PADDING);
         let q8_bytes = q8_1_bytes_checked(routes, k_padded)?;
         let mut q8 = u8_workspace_ensure(&MOE_DECODE_Q8_WORKSPACE, self.routing.dev, q8_bytes)?;
+        q8.packed = None;
         quantize_input_q8_1_into(&input, &mut q8.slice, self.routing.dev)?;
 
         let output_len = routes
@@ -1789,6 +1828,7 @@ pub unsafe fn indexed_moe_fused_decode(
         dev,
         input_q8_bytes.max(intermediate_q8_bytes),
     )?;
+    q8_workspace.packed = None;
 
     // Step 1: Quantize input to Q8_1 (shared between gate and up)
     quantize_input_q8_1_into(&xs_contig, &mut q8_workspace.slice, dev)?;
@@ -1913,6 +1953,362 @@ pub unsafe fn indexed_moe_fused_decode(
         Storage::Cuda(CudaStorage::wrap_cuda_slice(final_out, dev.clone())),
         out_shape,
     )))
+}
+
+type FusedGuQ8SmallLauncher = unsafe extern "C" fn(
+    *const std::ffi::c_void, *const std::ffi::c_void, *const std::ffi::c_void,
+    ffi::MoeSmallArgs, *mut std::ffi::c_void, i32, i32, i32, i32, i32, i32, i32, *mut std::ffi::c_void,
+);
+
+type DownDetReduceSmallLauncher = unsafe extern "C" fn(
+    *const std::ffi::c_void, *const std::ffi::c_void, ffi::MoeSmallArgs,
+    *mut f32, i32, i32, i32, i32, i32, *mut std::ffi::c_void,
+);
+
+fn fused_gu_q8_small_launcher(dtype: GgmlDType) -> Option<FusedGuQ8SmallLauncher> {
+    Some(match dtype {
+        GgmlDType::IQ4XS => ffi::launch_moe_gemv_fused_gu_q8_1_small_iq4xs_q8_1,
+        GgmlDType::Q4K => ffi::launch_moe_gemv_fused_gu_q8_1_small_q4k_q8_1,
+        GgmlDType::Q5K => ffi::launch_moe_gemv_fused_gu_q8_1_small_q5k_q8_1,
+        GgmlDType::Q6K => ffi::launch_moe_gemv_fused_gu_q8_1_small_q6k_q8_1,
+        GgmlDType::Q8_0 => ffi::launch_moe_gemv_fused_gu_q8_1_small_q8_0_q8_1,
+        GgmlDType::Q2_0 => ffi::launch_moe_gemv_fused_gu_q8_1_small_q2_0_q8_1,
+        GgmlDType::IQ4NL => ffi::launch_moe_gemv_fused_gu_q8_1_small_iq4nl_q8_1,
+        GgmlDType::IQ3_XXS => ffi::launch_moe_gemv_fused_gu_q8_1_small_iq3xxs_q8_1,
+        GgmlDType::IQ3_S => ffi::launch_moe_gemv_fused_gu_q8_1_small_iq3s_q8_1,
+        GgmlDType::IQ2_S => ffi::launch_moe_gemv_fused_gu_q8_1_small_iq2s_q8_1,
+        _ => return None,
+    })
+}
+
+fn down_det_reduce_small_launcher(dtype: GgmlDType) -> Option<DownDetReduceSmallLauncher> {
+    Some(match dtype {
+        GgmlDType::IQ4XS => ffi::launch_moe_gemv_down_det_reduce_small_iq4xs_q8_1,
+        GgmlDType::Q4K => ffi::launch_moe_gemv_down_det_reduce_small_q4k_q8_1,
+        GgmlDType::Q5K => ffi::launch_moe_gemv_down_det_reduce_small_q5k_q8_1,
+        GgmlDType::Q6K => ffi::launch_moe_gemv_down_det_reduce_small_q6k_q8_1,
+        GgmlDType::Q8_0 => ffi::launch_moe_gemv_down_det_reduce_small_q8_0_q8_1,
+        GgmlDType::Q2_0 => ffi::launch_moe_gemv_down_det_reduce_small_q2_0_q8_1,
+        GgmlDType::IQ4NL => ffi::launch_moe_gemv_down_det_reduce_small_iq4nl_q8_1,
+        GgmlDType::IQ3_XXS => ffi::launch_moe_gemv_down_det_reduce_small_iq3xxs_q8_1,
+        GgmlDType::IQ3_S => ffi::launch_moe_gemv_down_det_reduce_small_iq3s_q8_1,
+        GgmlDType::IQ2_S => ffi::launch_moe_gemv_down_det_reduce_small_iq2s_q8_1,
+        _ => return None,
+    })
+}
+
+/// Zero-alloc small-batch fused MoE decode (`batch * topk <= 64`, `intermediate % 32 == 0`):
+/// passes `(ids, weights)` by value (no `Tensor::new` H2D copies), fuses `gate+up+act+quant_q8_1`
+/// into 1 launch, and runs deterministic `down+reduce` in 1 launch (deduplicating expert reads
+/// across rows for `batch in 2..=4`). Set `reuse_x_q8 = true` when a previous call on the same
+/// stream already quantized `xs_flat` into `MOE_DECODE_Q8_WORKSPACE`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn indexed_moe_fused_decode_small(
+    gate_qt: &QTensor,
+    up_qt: &QTensor,
+    down_qt: &QTensor,
+    xs_flat: &Tensor,
+    ids: &[u32],
+    weights: &[f32],
+    batch: usize,
+    topk: usize,
+    act_type: i32,
+    reuse_x_q8: bool,
+    dev: &CudaDevice,
+) -> Result<Option<Tensor>> {
+    let tasks = batch * topk;
+    if tasks == 0 || tasks > 64 || ids.len() != tasks || weights.len() != tasks {
+        return Ok(None);
+    }
+    let gate_up_dtype = gate_qt.dtype();
+    if up_qt.dtype() != gate_up_dtype {
+        return Ok(None);
+    }
+    let (_, n_gate, k_gate) = gate_qt.shape().dims3()?;
+    let (_, n_down, k_down) = down_qt.shape().dims3()?;
+    if !n_gate.is_multiple_of(32) || n_down != k_gate || k_down != n_gate {
+        return Ok(None);
+    }
+    let (Some(gu_fn), Some(down_fn)) = (
+        fused_gu_q8_small_launcher(gate_up_dtype),
+        down_det_reduce_small_launcher(down_qt.dtype()),
+    ) else {
+        return Ok(None);
+    };
+
+    let hidden_size = k_gate;
+    if weights.iter().all(|&w| w == 0.0) {
+        return Ok(Some(Tensor::zeros((batch, hidden_size), DType::F32, xs_flat.device())?));
+    }
+
+    let mut args = ffi::MoeSmallArgs {
+        ids: [0; 64],
+        weights: [0.0; 64],
+        unique_ids: [0; 64],
+        unique_tasks: [[-1; 4]; 64],
+        n_unique: 0,
+    };
+    args.ids[..tasks].copy_from_slice(ids);
+    args.weights[..tasks].copy_from_slice(weights);
+    if (2..=4).contains(&batch) {
+        let mut n_unique = 0usize;
+        for t in 0..batch {
+            for e in 0..topk {
+                let task_id = t * topk + e;
+                if weights[task_id] == 0.0 {
+                    continue;
+                }
+                let eid = ids[task_id];
+                let found = (0..n_unique)
+                    .find(|&u| args.unique_ids[u] == eid && args.unique_tasks[u][t] < 0);
+                let u = match found {
+                    Some(u) => u,
+                    None => {
+                        let u = n_unique;
+                        n_unique += 1;
+                        args.unique_ids[u] = eid;
+                        u
+                    }
+                };
+                args.unique_tasks[u][t] = task_id as i8;
+            }
+        }
+        args.n_unique = n_unique as i32;
+    }
+
+    let intermediate_size = n_gate;
+    let xs_contig = xs_flat.contiguous()?;
+    let input_rows = xs_contig.dim(0)?;
+    let k = xs_contig.dim(1)?;
+    let k_padded = pad(k, MATRIX_ROW_PADDING);
+    let input_q8_bytes = q8_1_bytes(input_rows, k_padded);
+    let n_down_padded = pad(intermediate_size, MATRIX_ROW_PADDING);
+    let mid_q8_bytes = q8_1_bytes(tasks, n_down_padded);
+
+    let xs_ptr = tensor_cuda_ptr(&xs_contig)?;
+    let mut x_q8_ws = u8_workspace_ensure(&MOE_DECODE_Q8_WORKSPACE, dev, input_q8_bytes)?;
+    let cached_hit = reuse_x_q8
+        || x_q8_ws.packed.as_ref().is_some_and(|pk| {
+            pk.ptr == xs_ptr && pk.rows == input_rows && pk.k == k && pk.dtype == xs_contig.dtype()
+        });
+    if !cached_hit {
+        quantize_input_q8_1_into(&xs_contig, &mut x_q8_ws.slice, dev)?;
+        x_q8_ws.packed = Some(MoeQ8Key {
+            _src: xs_contig.clone(),
+            ptr: xs_ptr,
+            rows: input_rows,
+            k,
+            dtype: xs_contig.dtype(),
+        });
+    }
+
+    let mid_q8_ws = u8_workspace_ensure(&MOE_DECODE_MID_Q8_WORKSPACE, dev, mid_q8_bytes)?;
+    let stream = dev.cuda_stream().cu_stream() as *mut std::ffi::c_void;
+    let gate_ptr = gate_qt.device_ptr()? as *const std::ffi::c_void;
+    let up_ptr = up_qt.device_ptr()? as *const std::ffi::c_void;
+    let down_ptr = down_qt.device_ptr()? as *const std::ffi::c_void;
+    let final_out = unsafe { dev.alloc::<f32>(batch * hidden_size)? };
+
+    {
+        let (x_ptr, _xg) = slice_ptr(&x_q8_ws.slice, 0);
+        let (mid_ptr, _mg) = slice_ptr(&mid_q8_ws.slice, 0);
+        let (out_ptr, _og) = slice_ptr(&final_out, 0);
+        unsafe {
+            gu_fn(
+                gate_ptr,
+                up_ptr,
+                x_ptr as *const std::ffi::c_void,
+                args,
+                mid_ptr as *mut std::ffi::c_void,
+                intermediate_size as i32,
+                k as i32,
+                batch as i32,
+                topk as i32,
+                k_padded as i32,
+                n_down_padded as i32,
+                act_type,
+                stream,
+            );
+            down_fn(
+                down_ptr,
+                mid_ptr as *const std::ffi::c_void,
+                args,
+                out_ptr as *mut f32,
+                hidden_size as i32,
+                intermediate_size as i32,
+                batch as i32,
+                topk as i32,
+                n_down_padded as i32,
+                stream,
+            );
+        }
+    }
+
+    let out_shape: Shape = vec![batch, hidden_size].into();
+    Ok(Some(Tensor::from((
+        Storage::Cuda(CudaStorage::wrap_cuda_slice(final_out, dev.clone())),
+        out_shape,
+    ))))
+}
+
+/// Fused small-batch (`batch <= 4`) shared-MLP decode: quantizes `xs` ONCE into
+/// `MOE_DECODE_Q8_WORKSPACE` (so the following routed `indexed_moe_fused_decode_small`
+/// automatically reuses it!), runs `gate+up+act -> Q8_1` directly into `MOE_DECODE_MID_Q8_WORKSPACE`
+/// (eliminating the BF16 intermediate alloc and second quantize), and runs warp-per-row `down_proj`
+/// directly into `xs.dtype()`.
+pub unsafe fn shared_mlp_fused_decode_small(
+    gate_qt: &QTensor,
+    up_qt: &QTensor,
+    down_qt: &QTensor,
+    xs: &Tensor,
+    act_type: i32,
+    dev: &CudaDevice,
+) -> Result<Option<Tensor>> {
+    let gate_up_dtype = gate_qt.dtype();
+    if up_qt.dtype() != gate_up_dtype {
+        return Ok(None);
+    }
+    let (n_gate, k_gate) = gate_qt.shape().dims2()?;
+    let (n_down, k_down) = down_qt.shape().dims2()?;
+    if !n_gate.is_multiple_of(32) || k_down != n_gate {
+        return Ok(None);
+    }
+    let Some(gu_fn) = fused_gu_q8_small_launcher(gate_up_dtype) else {
+        return Ok(None);
+    };
+    let xs_contig = xs.contiguous()?;
+    let k = xs_contig.dim(xs_contig.rank() - 1)?;
+    if k != k_gate {
+        return Ok(None);
+    }
+    let batch = xs_contig.elem_count() / k.max(1);
+    if batch == 0 || batch > 4 {
+        return Ok(None);
+    }
+    let xs_2d = xs_contig.reshape((batch, k))?;
+    let k_padded = pad(k, MATRIX_ROW_PADDING);
+    let input_q8_bytes = q8_1_bytes(batch, k_padded);
+    let n_down_padded = pad(n_gate, MATRIX_ROW_PADDING);
+    let mid_q8_bytes = q8_1_bytes(batch, n_down_padded);
+
+    let xs_ptr = tensor_cuda_ptr(&xs_2d)?;
+    let mut x_q8_ws = u8_workspace_ensure(&MOE_DECODE_Q8_WORKSPACE, dev, input_q8_bytes)?;
+    let cached_hit = x_q8_ws.packed.as_ref().is_some_and(|pk| {
+        pk.ptr == xs_ptr && pk.rows == batch && pk.k == k && pk.dtype == xs_2d.dtype()
+    });
+    if !cached_hit {
+        quantize_input_q8_1_into(&xs_2d, &mut x_q8_ws.slice, dev)?;
+        x_q8_ws.packed = Some(MoeQ8Key {
+            _src: xs_2d.clone(),
+            ptr: xs_ptr,
+            rows: batch,
+            k,
+            dtype: xs_2d.dtype(),
+        });
+    }
+
+    let mut mid_q8_ws = u8_workspace_ensure(&MOE_DECODE_MID_Q8_WORKSPACE, dev, mid_q8_bytes)?;
+    let mut out_dims = xs.dims().to_vec();
+    *out_dims.last_mut().expect("rank >= 1") = n_down;
+    let out_shape = Shape::from(out_dims);
+
+    // Prefer warp-per-row `fast_mmvq::launch_fused_glu_from_q8_1_ptr` (4 rows/block -> high SM
+    // occupancy for narrow shared MLPs like n_gate=512 and 1x weight read across batch=1..4)
+    // while still reusing `MOE_DECODE_Q8_WORKSPACE` with the following routed MoE call.
+    let glu_act = match act_type {
+        ACT_SILU => Some(crate::utils::GluActivationType::Silu),
+        ACT_GELU_PYTORCH_TANH => Some(crate::utils::GluActivationType::Gelu),
+        _ => None,
+    };
+    let used_fast_glu = if let Some(act_enum) = glu_act {
+        let mid_opt = {
+            let (x_ptr, _xg) = slice_ptr(&x_q8_ws.slice, 0);
+            unsafe {
+                super::fast_mmvq::launch_fused_glu_from_q8_1_ptr(
+                    gate_qt,
+                    up_qt,
+                    x_ptr as *const std::ffi::c_void,
+                    k,
+                    n_gate,
+                    k_padded / 32,
+                    batch,
+                    act_enum,
+                    xs.dtype(),
+                    Shape::from((batch, n_gate)),
+                    dev,
+                )?
+            }
+        };
+        if let Some(mid) = mid_opt {
+            quantize_input_q8_1_into(&mid, &mut mid_q8_ws.slice, dev)?;
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    if !used_fast_glu {
+        let mut args = ffi::MoeSmallArgs {
+            ids: [0; 64],
+            weights: [0.0; 64],
+            unique_ids: [0; 64],
+            unique_tasks: [[-1; 4]; 64],
+            n_unique: 0,
+        };
+        for t in 0..batch {
+            args.ids[t] = 0;
+            args.weights[t] = 1.0;
+        }
+        if batch > 1 {
+            args.unique_ids[0] = 0;
+            for t in 0..batch {
+                args.unique_tasks[0][t] = t as i8;
+            }
+            args.n_unique = 1;
+        }
+        let stream = dev.cuda_stream().cu_stream() as *mut std::ffi::c_void;
+        let gate_ptr = gate_qt.device_ptr()? as *const std::ffi::c_void;
+        let up_ptr = up_qt.device_ptr()? as *const std::ffi::c_void;
+        let (x_ptr, _xg) = slice_ptr(&x_q8_ws.slice, 0);
+        let (mid_ptr, _mg) = slice_ptr(&mid_q8_ws.slice, 0);
+        unsafe {
+            gu_fn(
+                gate_ptr,
+                up_ptr,
+                x_ptr as *const std::ffi::c_void,
+                args,
+                mid_ptr as *mut std::ffi::c_void,
+                n_gate as i32,
+                k as i32,
+                batch as i32,
+                1,
+                k_padded as i32,
+                n_down_padded as i32,
+                act_type,
+                stream,
+            );
+        }
+    }
+
+    let out = {
+        let (mid_ptr, _mg) = slice_ptr(&mid_q8_ws.slice, 0);
+        unsafe {
+            super::fast_mmvq::launch_plain_from_q8_1_ptr(
+                down_qt,
+                mid_ptr as *const std::ffi::c_void,
+                k_down,
+                n_down,
+                n_down_padded / 32,
+                batch,
+                xs.dtype(),
+                out_shape,
+                dev,
+            )?
+        }
+    };
+    Ok(out)
 }
 
 /// Raw device pointers for one segment execution. Resolved **before** any capture window, so

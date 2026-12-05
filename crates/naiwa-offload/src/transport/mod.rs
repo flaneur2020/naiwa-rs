@@ -13,7 +13,7 @@ mod doorbell;
 mod host_buf;
 
 pub(crate) use dma_engine::{DmaEngine, DmaHandle, DmaLane};
-pub(crate) use doorbell::{ActivationDoorbell, TopkDoorbell};
+pub(crate) use doorbell::{ActivationDoorbell, HostAct, TopkDoorbell, TopkPublish};
 #[cfg(feature = "cuda")]
 pub(crate) use doorbell::{CpuResultDoorbell, KvMissDoorbell};
 #[cfg(feature = "cuda")]

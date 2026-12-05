@@ -31,20 +31,20 @@ impl GatedResidual {
     pub(crate) fn mix(&self, xn: &Tensor) -> Result<Tensor> {
         #[cfg(feature = "cuda")]
         if xn.device().is_cuda() && matches!(xn.dtype(), DType::BF16 | DType::F16 | DType::F32) {
-            if let (Some(w_down), Some(w_up)) = (self.down.dense_weight(), self.up.dense_weight()) {
-                let width = xn.dim(D::Minus1)?;
-                let tokens = xn.elem_count() / width.max(1);
-                if tokens > 0
-                    && tokens <= naiwa_attn::qwen4_exp::HC_FUSED_MAX_TOKENS
-                    && w_down.dtype() == xn.dtype()
-                    && w_up.dtype() == xn.dtype()
-                {
-                    let (lo, _) = naiwa_attn::qwen4_exp::hc_down_inject_act(xn, w_down, None, self.hc)?;
+            let width = xn.dim(D::Minus1)?;
+            let tokens = xn.elem_count() / width.max(1);
+            if tokens > 0 && tokens <= naiwa_attn::qwen4_exp::HC_FUSED_MAX_TOKENS {
+                let lo = self.fused_down_act(xn, None, width)?;
+                if let Some((lo, _)) = lo {
                     probe::boundary(&lo, usize::MAX, "mix_down");
                     probe::boundary(&lo, usize::MAX, "mix_act");
-                    let out = naiwa_attn::qwen4_exp::hc_up_mix(xn, &lo, w_up, self.hc)?;
-                    probe::boundary(&out, usize::MAX, "mix_up");
-                    return Ok(out);
+                    if let Some(out) = self.fused_up_mix(xn, &lo)? {
+                        probe::boundary(&out, usize::MAX, "mix_up");
+                        return Ok(out);
+                    }
+                    let gate = self.up.forward(&lo)?;
+                    probe::boundary(&gate, usize::MAX, "mix_up");
+                    return naiwa_attn::qwen4_exp::hc_mix(xn, &gate, self.hc);
                 }
             }
         }
@@ -70,34 +70,29 @@ impl GatedResidual {
     }
 
     /// Fused `(mix(xn), inject(xn))` — on CUDA for `tokens <= 8`, reads `xn` once across
-    /// `down + silu + inject` (1 launch instead of 4) and fuses `up + hc_mix` (1 launch instead of 2).
+    /// `down + silu + inject` (1 launch instead of 4) and fuses `up + hc_mix` (1 launch instead of 2),
+    /// for both dense (BF16/F16/F32) and quantized (`Q8_0`/`Q6_K`/`Q5_K`) hyper-connection weights.
     pub(crate) fn mix_and_inject(&self, xn: &Tensor) -> Result<(Tensor, Tensor)> {
         #[cfg(feature = "cuda")]
         if xn.device().is_cuda() && matches!(xn.dtype(), DType::BF16 | DType::F16 | DType::F32) {
-            if let (Some(w_down), Some(w_up), Some(w_inj)) = (
-                self.down.dense_weight(),
-                self.up.dense_weight(),
-                self.inject.as_ref().and_then(|l| l.dense_weight()),
-            ) {
-                let width = xn.dim(D::Minus1)?;
-                let tokens = xn.elem_count() / width.max(1);
-                if tokens > 0
-                    && tokens <= naiwa_attn::qwen4_exp::HC_FUSED_MAX_TOKENS
-                    && w_down.dtype() == xn.dtype()
-                    && w_up.dtype() == xn.dtype()
-                    && w_inj.dtype() == xn.dtype()
-                {
-                    let (lo, inj) = naiwa_attn::qwen4_exp::hc_down_inject_act(
-                        xn,
-                        w_down,
-                        Some(w_inj),
-                        self.hc,
-                    )?;
+            let width = xn.dim(D::Minus1)?;
+            let tokens = xn.elem_count() / width.max(1);
+            if tokens > 0 && tokens <= naiwa_attn::qwen4_exp::HC_FUSED_MAX_TOKENS {
+                if let Some((lo, inj)) = self.fused_down_act(xn, self.inject.as_ref(), width)? {
                     probe::boundary(&lo, usize::MAX, "mix_down");
                     probe::boundary(&lo, usize::MAX, "mix_act");
-                    let out = naiwa_attn::qwen4_exp::hc_up_mix(xn, &lo, w_up, self.hc)?;
-                    probe::boundary(&out, usize::MAX, "mix_up");
-                    return Ok((out, inj.expect("w_inj was Some")));
+                    let out = match self.fused_up_mix(xn, &lo)? {
+                        Some(out) => {
+                            probe::boundary(&out, usize::MAX, "mix_up");
+                            out
+                        }
+                        None => {
+                            let gate = self.up.forward(&lo)?;
+                            probe::boundary(&gate, usize::MAX, "mix_up");
+                            naiwa_attn::qwen4_exp::hc_mix(xn, &gate, self.hc)?
+                        }
+                    };
+                    return Ok((out, inj.expect("inject was requested")));
                 }
             }
         }
@@ -106,12 +101,96 @@ impl GatedResidual {
         Ok((h, inject))
     }
 
+    #[cfg(feature = "cuda")]
+    fn fused_down_act(
+        &self,
+        xn: &Tensor,
+        inject: Option<&QLinear>,
+        width: usize,
+    ) -> Result<Option<(Tensor, Option<Tensor>)>> {
+        if let Some(w_down) = self.down.dense_weight() {
+            let w_inj = match inject {
+                Some(l) => match l.dense_weight() {
+                    Some(w) if w.dtype() == xn.dtype() => Some(w),
+                    _ => return Ok(None),
+                },
+                None => None,
+            };
+            if w_down.dtype() == xn.dtype() {
+                return naiwa_attn::qwen4_exp::hc_down_inject_act(xn, w_down, w_inj, self.hc)
+                    .map(Some);
+            }
+        }
+        if let Some(wq_down) = self.down.qtensor() {
+            if naiwa_attn::qwen4_exp::hc_down_quant_code(wq_down.dtype(), width).is_some() {
+                let wq_inj = match inject {
+                    Some(l) => match l.qtensor() {
+                        Some(w) if w.dtype() == wq_down.dtype() => Some(w.as_ref()),
+                        _ => return Ok(None),
+                    },
+                    None => None,
+                };
+                return naiwa_attn::qwen4_exp::hc_down_inject_act_quant(
+                    xn,
+                    wq_down.as_ref(),
+                    wq_inj,
+                    self.hc,
+                )
+                .map(Some);
+            }
+        }
+        Ok(None)
+    }
+
+    #[cfg(feature = "cuda")]
+    fn fused_up_mix(&self, xn: &Tensor, lo: &Tensor) -> Result<Option<Tensor>> {
+        if let Some(w_up) = self.up.dense_weight() {
+            if w_up.dtype() == xn.dtype() {
+                return naiwa_attn::qwen4_exp::hc_up_mix(xn, lo, w_up, self.hc).map(Some);
+            }
+        }
+        if let Some(wq_up) = self.up.qtensor() {
+            let rank = wq_up.shape().dims2()?.1;
+            if naiwa_attn::qwen4_exp::hc_up_quant_code(wq_up.dtype(), rank).is_some() {
+                return naiwa_attn::qwen4_exp::hc_up_mix_quant(xn, lo, wq_up.as_ref(), self.hc)
+                    .map(Some);
+            }
+        }
+        Ok(None)
+    }
+
     /// Raw per-stream injection logits `[.., hc]`.
     pub(crate) fn inject(&self, xn: &Tensor) -> Result<Tensor> {
         self.inject
             .as_ref()
             .expect("final hyper-connection mixer has no injection")
             .forward(xn)
+    }
+
+    /// Like [`Self::combine`], writing directly into caller-owned `res_dst` and optional `xn_dst`
+    /// on CUDA (zero allocation, populates `HC_Q8_SCRATCH` for `xn_dst`).
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn combine_into(
+        &self,
+        res: &Tensor,
+        out: &Tensor,
+        inject: &Tensor,
+        next: Option<&GatedResidual>,
+        res_dst: &Tensor,
+        xn_dst: Option<&Tensor>,
+    ) -> Result<()> {
+        let next = next.filter(|n| n.norm_weight.device().same_device(res.device()));
+        naiwa_attn::qwen4_exp::hc_combine_into(
+            res,
+            out,
+            inject,
+            next.map(|n| &n.norm_weight),
+            self.hc,
+            self.eps,
+            res_dst,
+            xn_dst,
+        )
     }
 
     /// `res + out * 2 * sigmoid(inject / hc)` per stream, optionally fused with `next.norm()`.

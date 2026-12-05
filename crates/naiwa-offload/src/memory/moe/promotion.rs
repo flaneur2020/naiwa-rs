@@ -56,14 +56,12 @@ impl CachedLayer {
             return Ok(0);
         }
         let min_sightings = crate::config::runtime().promote_min_hits;
+        let cold_cap = cap.max(4);
         let mut promoted = 0usize;
         let mut skipped = 0usize;
         let mut cold = 0usize;
-        let mut seen: Vec<u32> = Vec::with_capacity(cap);
+        let mut seen: Vec<u32> = Vec::with_capacity(cold_cap);
         for (expert, src_buf) in staged.iter() {
-            if promoted >= cap {
-                break;
-            }
             if seen.contains(expert) {
                 skipped += 1;
                 continue;
@@ -76,11 +74,8 @@ impl CachedLayer {
                     skipped += 1;
                     continue;
                 }
-                if st.hit_counts[expert] < min_sightings {
-                    cold += 1;
-                    continue;
-                }
-                // Empty slot first, then LRU with `last_use < tick` (never a slot this step touched).
+                // Empty slot first, then unused profile-seeded slots (`last_use == 0`), then
+                // lowest-frequency / least-recently-used slot (`last_use < tick`).
                 let usable = st.usable;
                 let tick = st.tick;
                 let empty = st.slots[..usable].iter().position(|s| s.expert.is_none());
@@ -88,9 +83,33 @@ impl CachedLayer {
                     .iter()
                     .enumerate()
                     .filter(|(_, s)| s.expert.is_some() && s.buf.is_some() && s.last_use < tick)
-                    .min_by_key(|(slot, s)| (s.last_use, *slot))
-                    .map(|(slot, _)| slot);
-                let Some(slot) = empty.or(victim) else {
+                    .min_by_key(|(slot, s)| {
+                        let v_ex = s.expert.unwrap();
+                        let v_hits = st.hit_counts.get(v_ex).copied().unwrap_or(0);
+                        (s.last_use > 0, v_hits, s.last_use, *slot)
+                    })
+                    .map(|(slot, s)| {
+                        let v_ex = s.expert.unwrap();
+                        let v_hits = st.hit_counts.get(v_ex).copied().unwrap_or(0);
+                        (slot, s.last_use, v_hits)
+                    });
+                let is_cold_victim = empty.is_some() || victim.is_some_and(|(_, lu, _)| lu == 0);
+                let eff_cap = if is_cold_victim { cold_cap } else { cap };
+                let eff_min_hits = if is_cold_victim { 1 } else { min_sightings };
+                if promoted >= eff_cap {
+                    break;
+                }
+                let ex_hits = st.hit_counts[expert];
+                if ex_hits < eff_min_hits {
+                    cold += 1;
+                    continue;
+                }
+                // LFU guard: never evict a warmer resident with strictly more hits than the candidate.
+                if !is_cold_victim && victim.is_some_and(|(_, _, v_hits)| ex_hits < v_hits) {
+                    cold += 1;
+                    continue;
+                }
+                let Some(slot) = empty.or(victim.map(|(s, _, _)| s)) else {
                     skipped += 1;
                     continue;
                 };

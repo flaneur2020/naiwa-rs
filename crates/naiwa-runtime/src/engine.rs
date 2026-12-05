@@ -372,20 +372,24 @@ impl ActiveSequence {
         self.generated_tokens.push(token_id);
         self.last_token = token_id;
         let delta = self.decoder.push(tokenizer, token_id)?;
-        if !delta.is_empty() {
-            self.emitted_text.push_str(&delta);
-            // Check string stop sequences
-            if !params.stop.is_empty() {
-                for stop in &params.stop {
-                    if !stop.is_empty() && self.emitted_text.ends_with(stop.as_str()) {
-                        let keep_delta_len = delta.len().saturating_sub(stop.len());
-                        if keep_delta_len > 0 {
-                            let _ = self.tx.send(StreamEvent::Token {
-                                id: token_id,
-                                text: delta[..keep_delta_len].to_string(),
-                            });
+        let is_think_boundary = tokenizer.think_end_token_id() == Some(token_id)
+            || tokenizer.think_start_token_id() == Some(token_id);
+        if !delta.is_empty() || is_think_boundary {
+            if !delta.is_empty() {
+                self.emitted_text.push_str(&delta);
+                // Check string stop sequences
+                if !params.stop.is_empty() {
+                    for stop in &params.stop {
+                        if !stop.is_empty() && self.emitted_text.ends_with(stop.as_str()) {
+                            let keep_delta_len = delta.len().saturating_sub(stop.len());
+                            if keep_delta_len > 0 {
+                                let _ = self.tx.send(StreamEvent::Token {
+                                    id: token_id,
+                                    text: delta[..keep_delta_len].to_string(),
+                                });
+                            }
+                            return Ok(Some(FinishReason::Stop));
                         }
-                        return Ok(Some(FinishReason::Stop));
                     }
                 }
             }

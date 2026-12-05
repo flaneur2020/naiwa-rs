@@ -783,9 +783,9 @@ pub fn speculative_conv_checkpoints_cuda(
     active_slot_u32: &Tensor,
     checkpoint_lanes: usize,
 ) -> Result<Tensor> {
-    let x = x.contiguous()?;
     let weight = weight.contiguous()?;
     let (b, s, conv_dim) = x.dims3()?;
+    let xs = x.stride();
     let (_, kernel_size) = weight.dims2()?;
     let dtype = x.dtype();
     let dt_code = act_dtype_code(dtype)?;
@@ -802,7 +802,7 @@ pub fn speculative_conv_checkpoints_cuda(
         naiwa_quant::utils::slice_ptr_on_stream(sc.as_cuda_slice::<u32>()?, sl.start_offset(), &stream);
 
     {
-        let xp = raw_ptr(&x, &stream)?;
+        let xp = raw_ptr(x, &stream)?;
         let wp = raw_ptr(&weight, &stream)?;
         let sp = raw_ptr(state_pool, &stream)?;
         let op = raw_ptr(&out, &stream)?;
@@ -826,9 +826,9 @@ pub fn speculative_conv_checkpoints_cuda(
                 0,
                 0,
                 0,
-                (s * conv_dim) as i64,
-                conv_dim as i64,
-                1,
+                xs[0] as i64,
+                xs[1] as i64,
+                xs[2] as i64,
                 dt_code,
                 cu_stream,
             );
@@ -864,9 +864,24 @@ pub fn speculative_recurrence_rmsnorm_cuda(
     sigmoid_gate: bool,
 ) -> Result<Tensor> {
     let mixed_qkv = mixed_qkv.contiguous()?;
-    let b_proj = b_proj.contiguous()?;
-    let a_proj = a_proj.contiguous()?;
-    let z_gate = z_gate.contiguous()?;
+    let bs = b_proj.stride();
+    let as_ = a_proj.stride();
+    let (gs0, gs1, gs2, gs3) = match z_gate.dims().len() {
+        4 => {
+            let zs = z_gate.stride();
+            (zs[0] as i64, zs[1] as i64, zs[2] as i64, zs[3] as i64)
+        }
+        3 => {
+            let zs = z_gate.stride();
+            (
+                zs[0] as i64,
+                zs[1] as i64,
+                (head_v_dim * zs[2]) as i64,
+                zs[2] as i64,
+            )
+        }
+        r => candle_core::bail!("speculative_recurrence_rmsnorm expects 3D/4D z_gate, got rank {r}"),
+    };
     let norm_w = if norm_weight.dtype() == mixed_qkv.dtype() {
         norm_weight.contiguous()?
     } else {
@@ -894,13 +909,13 @@ pub fn speculative_recurrence_rmsnorm_cuda(
 
     {
         let mqp = raw_ptr(&mixed_qkv, &stream)?;
-        let bp = raw_ptr(&b_proj, &stream)?;
-        let ap = raw_ptr(&a_proj, &stream)?;
+        let bp = raw_ptr(b_proj, &stream)?;
+        let ap = raw_ptr(a_proj, &stream)?;
         let alp = raw_ptr_f32(&a_log, &stream)?;
         let dtp = raw_ptr_f32(&dt_bias, &stream)?;
         let sp = raw_ptr(state_pool, &stream)?;
         let op = raw_ptr(&out, &stream)?;
-        let gp = raw_ptr(&z_gate, &stream)?;
+        let gp = raw_ptr(z_gate, &stream)?;
         let nwp = raw_ptr(&norm_w, &stream)?;
         unsafe {
             gdn_speculative_recurrence_checkpoints(
@@ -931,16 +946,16 @@ pub fn speculative_recurrence_rmsnorm_cuda(
                 0,
                 0,
                 0,
-                (seq_len * num_v_heads) as i64,
-                num_v_heads as i64,
-                1,
-                (seq_len * num_v_heads) as i64,
-                num_v_heads as i64,
-                1,
-                (seq_len * num_v_heads * head_v_dim) as i64,
-                (num_v_heads * head_v_dim) as i64,
-                head_v_dim as i64,
-                1,
+                bs[0] as i64,
+                bs[1] as i64,
+                bs[2] as i64,
+                as_[0] as i64,
+                as_[1] as i64,
+                as_[2] as i64,
+                gs0,
+                gs1,
+                gs2,
+                gs3,
                 batch as i32,
                 seq_len as i32,
                 num_k_heads as i32,

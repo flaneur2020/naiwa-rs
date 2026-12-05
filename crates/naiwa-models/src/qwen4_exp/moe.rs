@@ -17,6 +17,29 @@ impl SharedMlp {
     pub(crate) fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         #[cfg(feature = "cuda")]
         if xs.device().is_cuda() {
+            if let (Some(gq), Some(uq), Some(dq)) = (
+                self.gate_proj.qtensor(),
+                self.up_proj.qtensor(),
+                self.down_proj.qtensor(),
+            ) {
+                let k = xs.dim(xs.rank() - 1)?;
+                let rows = xs.elem_count() / k.max(1);
+                if rows <= 4 {
+                    let dev = xs.device().as_cuda_device()?;
+                    if let Some(out) = unsafe {
+                        naiwa_quant::shared_mlp_fused_decode_small(
+                            gq,
+                            uq,
+                            dq,
+                            xs,
+                            naiwa_quant::ACT_SILU,
+                            dev,
+                        )?
+                    } {
+                        return Ok(out);
+                    }
+                }
+            }
             if let (Some(gq), Some(uq)) = (self.gate_proj.qtensor(), self.up_proj.qtensor()) {
                 let k = xs.dim(xs.rank() - 1)?;
                 let rows = xs.elem_count() / k.max(1);
@@ -51,33 +74,108 @@ pub(crate) struct SparseMoeBlock {
 }
 
 impl SparseMoeBlock {
-    pub(crate) fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let block_start = std::time::Instant::now();
-        let (b_size, seq_len, hidden_dim) = xs.dims3()?;
-        let xs_flat = xs.reshape(((), hidden_dim))?;
+    /// Pure-GPU routing stage: computes `(topk_weights, topk_ids, optional precomputed shared_expert_gate)`.
+    pub(crate) fn route_and_shexp_gate(
+        &self,
+        xs_flat: &Tensor,
+    ) -> Result<(Tensor, Tensor, Option<Tensor>)> {
+        let (n_tokens, hidden_dim) = xs_flat.dims2()?;
+        #[cfg(feature = "cuda")]
+        let fused_gates = if xs_flat.device().is_cuda()
+            && n_tokens <= 8
+            && hidden_dim.is_multiple_of(8)
+        {
+            match (self.gate.dense_weight(), self.shared_expert_gate.dense_weight()) {
+                (Some(wr), Some(ws))
+                    if wr.dtype() == xs_flat.dtype() && ws.dtype() == xs_flat.dtype() =>
+                {
+                    Some(naiwa_attn::qwen4_exp::router_and_shexp_gate_gemv(xs_flat, wr, ws)?)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        #[cfg(not(feature = "cuda"))]
+        let fused_gates: Option<(Tensor, Tensor)> = None;
 
-        let router_logits = self.gate.forward(&xs_flat)?;
+        let (router_logits, precomputed_shexp_gate) = match fused_gates {
+            Some((rl, sg)) => (rl, Some(sg)),
+            None => (self.gate.forward(xs_flat)?, None),
+        };
         let (topk_weights, topk_ids) =
             router_softmax_topk(&router_logits, self.num_experts_per_tok, self.norm_topk_prob)?;
+        Ok((topk_weights, topk_ids, precomputed_shexp_gate))
+    }
 
+    /// Run routed experts (overlapped with shared expert) and fuse `routed + shared * sigmoid(gate)`.
+    pub(crate) fn forward_routed_and_shared(
+        &self,
+        xs: &Tensor,
+        xs_flat: &Tensor,
+        topk_weights: Tensor,
+        topk_ids: &Tensor,
+        mut precomputed_shexp_gate: Option<Tensor>,
+    ) -> Result<Tensor> {
+        let block_start = std::time::Instant::now();
+        let (b_size, seq_len, hidden_dim) = xs.dims3()?;
         let hook_start = std::time::Instant::now();
-        let y = self
-            .experts
-            .forward(xs, topk_weights, &topk_ids)?
-            .reshape((b_size, seq_len, hidden_dim))?;
+        let mut shared_pair: Option<(Tensor, Tensor)> = None;
+        let use_fused_add = cfg!(feature = "cuda")
+            && xs.device().is_cuda()
+            && matches!(xs.dtype(), DType::BF16 | DType::F16 | DType::F32);
+        let y = if use_fused_add {
+            self.experts.forward_with_side_raw(xs, topk_weights, topk_ids, &mut || {
+                let gate_logits = match precomputed_shexp_gate.take() {
+                    Some(sg) => sg,
+                    None => self.shared_expert_gate.forward(xs_flat)?,
+                };
+                let shared_raw = self.shared_expert.forward(xs)?;
+                shared_pair = Some((shared_raw, gate_logits));
+                Ok(())
+            })?
+        } else {
+            self.experts.forward_with_side(xs, topk_weights, topk_ids, &mut || {
+                let gate_logits = match precomputed_shexp_gate.take() {
+                    Some(sg) => sg,
+                    None => self.shared_expert_gate.forward(xs_flat)?,
+                };
+                let shared_raw = self.shared_expert.forward(xs)?;
+                shared_pair = Some((shared_raw, gate_logits));
+                Ok(())
+            })?
+        }
+        .reshape((b_size, seq_len, hidden_dim))?;
         probe::boundary(&y, usize::MAX, "routed_end");
         let hook_nanos = hook_start.elapsed().as_nanos() as usize;
         let block_nanos = block_start.elapsed().as_nanos() as usize;
         moe_block_probe(block_nanos, hook_nanos);
 
-        let shared_gate = candle_nn::ops::sigmoid(&self.shared_expert_gate.forward(&xs_flat)?)?
-            .reshape((b_size, seq_len, 1))?;
-        let shared_out = self
-            .shared_expert
-            .forward(xs)?
-            .broadcast_mul(&shared_gate)?;
+        let (shared_raw, gate_logits) = shared_pair.expect("forward_with_side invokes side closure");
+        #[cfg(feature = "cuda")]
+        if use_fused_add {
+            let out = naiwa_attn::qwen4_exp::gated_add(&y, &shared_raw, &gate_logits)?;
+            probe::boundary(&out, usize::MAX, "shared_end");
+            return Ok(out);
+        }
+        let shared_gate = candle_nn::ops::sigmoid(&gate_logits)?.reshape((b_size, seq_len, 1))?;
+        let shared_out = shared_raw.broadcast_mul(&shared_gate)?;
         probe::boundary(&shared_out, usize::MAX, "shared_end");
         y + shared_out
+    }
+
+    pub(crate) fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+        let (_b_size, _seq_len, hidden_dim) = xs.dims3()?;
+        let xs_flat = xs.reshape(((), hidden_dim))?;
+        let (topk_weights, topk_ids, precomputed_shexp_gate) =
+            self.route_and_shexp_gate(&xs_flat)?;
+        self.forward_routed_and_shared(
+            xs,
+            &xs_flat,
+            topk_weights,
+            &topk_ids,
+            precomputed_shexp_gate,
+        )
     }
 }
 

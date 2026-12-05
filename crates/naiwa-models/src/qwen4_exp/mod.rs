@@ -1,6 +1,8 @@
 //! Qwen3.8-Flash-Next (`qwen4exp`) text model components.
 
 pub mod config;
+#[cfg(feature = "cuda")]
+pub(crate) mod graph;
 pub(crate) mod hyper;
 pub mod loader;
 pub(crate) mod moe;

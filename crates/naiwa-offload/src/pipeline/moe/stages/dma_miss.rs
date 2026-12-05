@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::memory::{
-    expert_range, staging_key, staging_ring_slots, streamed_misses, CachedLayer, SlotData,
+    expert_range, staging_key, staging_ring_slots, streamed_misses_ranked, CachedLayer, SlotData,
     SlotHandle, SlotRead, STAGING_RING_FIRST,
 };
 use crate::stats;
@@ -21,10 +21,15 @@ impl DmaMiss {
         plan: &mut RoutePlan,
         before_dma: Option<BeforeDmaHook<'_>>,
     ) -> candle_core::Result<Vec<(u32, SlotRead)>> {
+        if plan.misses.iter().all(Vec::is_empty) {
+            return Ok(Vec::new());
+        }
         let Some(dma) = layer.dma().filter(|_| layer.staging_enabled()) else { return Ok(Vec::new()) };
-        let staged = stage_misses(layer, dma, &mut plan.misses, &mut plan.staged, before_dma);
-        layer.set_staging_done(dma.mark(DmaLane::Copy)?);
-        staged
+        let staged = stage_misses(layer, dma, &mut plan.misses, &mut plan.staged, before_dma)?;
+        if !staged.is_empty() || !plan.staged.iter().all(Vec::is_empty) {
+            layer.set_staging_done(dma.mark(DmaLane::Copy)?);
+        }
+        Ok(staged)
     }
 }
 
@@ -39,7 +44,10 @@ fn stage_misses(
     let stacks = (Arc::clone(&gate), Arc::clone(&up), Arc::clone(&down));
     let key = staging_key(&stacks);
     let Some(ring) = layer.staging().ring(dma, &stacks, layer.slot_device())? else { return Ok(Vec::new()) };
-    let chosen = streamed_misses(misses, layer.pcie_frac(), staging_ring_slots());
+    let chosen = {
+        let st = layer.state().lock().unwrap();
+        streamed_misses_ranked(misses, &st.hit_counts, layer.pcie_frac(), staging_ring_slots())
+    };
     if let Some(hook) = before_dma { hook(misses, &chosen)?; }
 
     if crate::config::diag().stage_trace {

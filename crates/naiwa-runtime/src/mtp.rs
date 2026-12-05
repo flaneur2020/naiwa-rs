@@ -332,7 +332,7 @@ fn sample_draft(
 ) -> Result<DraftProposal> {
     let greedy_draft = sampler.is_greedy() || mtp_cfg.draft_sampling == MtpDraftSampling::Greedy;
     if greedy_draft {
-        let token_id = logits.squeeze(0)?.argmax(0)?.to_scalar::<u32>()?;
+        let token_id = Sampler::sample_batch_greedy(logits)?[0];
         let probs = if sampler.is_greedy() {
             None
         } else {

@@ -27,8 +27,15 @@ pub(crate) struct CachedExperts {
     pub(crate) prefill: Option<Arc<prefill::PrefillStream>>,
 }
 
-impl RoutedExperts for CachedExperts {
-    fn forward(&self, xs: &Tensor, topk_weights: Tensor, topk_ids: &Tensor) -> candle_core::Result<Tensor> {
+impl CachedExperts {
+    fn forward_inner(
+        &self,
+        xs: &Tensor,
+        topk_weights: Tensor,
+        topk_ids: &Tensor,
+        side: Option<&mut dyn FnMut() -> candle_core::Result<()>>,
+        keep_f32: bool,
+    ) -> candle_core::Result<Tensor> {
         let layer = &self.layer;
         let (batch, seq, hidden_dim) = xs.dims3()?;
         crate::dbg_note("moe_forward", &format!("layer {}: batch {batch} seq {seq}", layer.weights.layer));
@@ -51,12 +58,23 @@ impl RoutedExperts for CachedExperts {
                 if let Some(next) = layer.cache.layers.get(layer.weights.layer + 1) { next.spawn_fill(); }
                 layer.spawn_fill();
             }
-            if let Some(ps) = &self.prefill {
-                if let Some(out) = ps.forward(layer.weights.layer, xs, &topk_weights, topk_ids)? { return Ok(out); }
+            let out = if let Some(ps) = &self.prefill {
+                if let Some(out) = ps.forward(layer.weights.layer, xs, &topk_weights, topk_ids)? {
+                    out
+                } else {
+                    layer.weights.cpu
+                        .forward(&xs.to_device(&Device::Cpu)?, topk_weights.to_device(&Device::Cpu)?, &topk_ids.to_device(&Device::Cpu)?)?
+                        .to_device(&layer.weights.slot_device)?
+                }
+            } else {
+                layer.weights.cpu
+                    .forward(&xs.to_device(&Device::Cpu)?, topk_weights.to_device(&Device::Cpu)?, &topk_ids.to_device(&Device::Cpu)?)?
+                    .to_device(&layer.weights.slot_device)?
+            };
+            if let Some(run_side) = side {
+                run_side()?;
             }
-            return layer.weights.cpu
-                .forward(&xs.to_device(&Device::Cpu)?, topk_weights.to_device(&Device::Cpu)?, &topk_ids.to_device(&Device::Cpu)?)?
-                .to_device(&layer.weights.slot_device);
+            return Ok(out);
         }
 
         layer.cache.borrow_gate.set_borrowed(false);
@@ -66,7 +84,33 @@ impl RoutedExperts for CachedExperts {
                 crate::dbg_note("prefill_borrow", "the loan was given back");
             }
         }
-        decode::forward(layer, xs, &topk_weights, topk_ids, layer.weights.act)
+        decode::forward(layer, xs, &topk_weights, topk_ids, layer.weights.act, side, keep_f32)
+    }
+}
+
+impl RoutedExperts for CachedExperts {
+    fn forward(&self, xs: &Tensor, topk_weights: Tensor, topk_ids: &Tensor) -> candle_core::Result<Tensor> {
+        self.forward_inner(xs, topk_weights, topk_ids, None, false)
+    }
+
+    fn forward_with_side(
+        &self,
+        xs: &Tensor,
+        topk_weights: Tensor,
+        topk_ids: &Tensor,
+        side: &mut dyn FnMut() -> candle_core::Result<()>,
+    ) -> candle_core::Result<Tensor> {
+        self.forward_inner(xs, topk_weights, topk_ids, Some(side), false)
+    }
+
+    fn forward_with_side_raw(
+        &self,
+        xs: &Tensor,
+        topk_weights: Tensor,
+        topk_ids: &Tensor,
+        side: &mut dyn FnMut() -> candle_core::Result<()>,
+    ) -> candle_core::Result<Tensor> {
+        self.forward_inner(xs, topk_weights, topk_ids, Some(side), true)
     }
 }
 

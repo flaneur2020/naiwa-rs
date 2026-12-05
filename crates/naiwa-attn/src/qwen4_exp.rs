@@ -2,8 +2,12 @@
 //! Launch wrappers for the Qwen4-Exp CUDA kernels in `qwen4_exp.cu`.
 #![allow(clippy::cast_possible_truncation)]
 
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
 use candle_core::{
-    cuda_backend::cudarc::driver::DevicePtr, DType, Device, Result, Storage, Tensor,
+    cuda_backend::cudarc::driver::{CudaSlice, DevicePtr, DevicePtrMut},
+    DType, Device, Result, Storage, Tensor,
 };
 
 pub const PLE_MAX_NGRAM: usize = 8;
@@ -144,6 +148,72 @@ mod ffi {
             dtype: i32,
             stream: i64,
         );
+        #[link_name = "naiwa_qwen4_hc_down_inject_act_quant"]
+        pub(super) fn qwen4_hc_down_inject_act_quant(
+            xn: *const c_void,
+            w_down: *const c_void,
+            w_inject: *const c_void,
+            lo_out: *mut c_void,
+            inject_out: *mut c_void,
+            q8_scratch: *mut c_void,
+            skip_quant: i32,
+            tokens: i32,
+            rank: i32,
+            hc: i32,
+            width: i32,
+            dtype: i32,
+            quant_type: i32,
+            stream: i64,
+        );
+        #[link_name = "naiwa_qwen4_hc_up_mix_quant"]
+        pub(super) fn qwen4_hc_up_mix_quant(
+            xn: *const c_void,
+            lo: *const c_void,
+            w_up: *const c_void,
+            out: *mut c_void,
+            tokens: i32,
+            rank: i32,
+            hc: i32,
+            hidden: i32,
+            dtype: i32,
+            quant_type: i32,
+            stream: i64,
+        );
+        #[link_name = "naiwa_qwen4_gated_add"]
+        pub(super) fn qwen4_gated_add(
+            routed: *const c_void,
+            shared: *const c_void,
+            gate: *const c_void,
+            out: *mut c_void,
+            rows: i32,
+            hidden: i32,
+            dtype: i32,
+            routed_is_f32: i32,
+            stream: i64,
+        );
+        #[link_name = "naiwa_qwen4_router_and_shexp_gate_gemv"]
+        pub(super) fn qwen4_router_and_shexp_gate_gemv(
+            xs: *const c_void,
+            w_router: *const c_void,
+            w_shexp: *const c_void,
+            router_out: *mut c_void,
+            shexp_out: *mut c_void,
+            n_tokens: i32,
+            n_experts: i32,
+            hidden: i32,
+            dtype: i32,
+            stream: i64,
+        );
+        #[link_name = "naiwa_qwen4_argmax_rows"]
+        pub(super) fn qwen4_argmax_rows(
+            logits: *const c_void,
+            scratch: *mut c_void,
+            out_ids: *mut u32,
+            rows: i32,
+            vocab: i32,
+            dtype: i32,
+            stream: i64,
+        );
         #[link_name = "naiwa_qwen4_hc_combine"]
         pub(super) fn qwen4_hc_combine(
             res: *const c_void,
@@ -152,6 +222,7 @@ mod ffi {
             res_out: *mut c_void,
             next_weight: *const f32,
             xn_out: *mut c_void,
+            q8_out: *mut c_void,
             rows: i32,
             hc: i32,
             hidden: i32,
@@ -703,7 +774,414 @@ pub fn hc_up_mix(xn: &Tensor, lo: &Tensor, w_up: &Tensor, hc: usize) -> Result<T
     Ok(out)
 }
 
+/// Supported quant dtype code for `hc_down_inject_act_quant` (`Q8_0=8`, `Q5_K=13`).
+pub fn hc_down_quant_code(dtype: candle_core::quantized::GgmlDType, width: usize) -> Option<i32> {
+    match dtype {
+        candle_core::quantized::GgmlDType::Q8_0 if width.is_multiple_of(32) => Some(8),
+        candle_core::quantized::GgmlDType::Q5K if width.is_multiple_of(256) => Some(13),
+        _ => None,
+    }
+}
+
+/// Supported quant dtype code for `hc_up_mix_quant` (`Q8_0=8`, `Q5_K=13`, `Q6_K=14`).
+pub fn hc_up_quant_code(dtype: candle_core::quantized::GgmlDType, rank: usize) -> Option<i32> {
+    match dtype {
+        candle_core::quantized::GgmlDType::Q8_0 if rank.is_multiple_of(32) => Some(8),
+        candle_core::quantized::GgmlDType::Q5K if rank.is_multiple_of(256) => Some(13),
+        candle_core::quantized::GgmlDType::Q6K if rank.is_multiple_of(256) => Some(14),
+        _ => None,
+    }
+}
+
+struct HcQ8Key {
+    /// Kept alive so the underlying CUDA allocation cannot be recycled while cached.
+    _src: Tensor,
+    ptr: u64,
+    tokens: usize,
+    width: usize,
+    dtype: DType,
+}
+
+struct HcQ8Entry {
+    buf: CudaSlice<u8>,
+    buf_ptr: u64,
+    key: Option<HcQ8Key>,
+}
+
+impl HcQ8Entry {
+    fn alloc(dev: &candle_core::CudaDevice, bytes: usize) -> Result<Self> {
+        let buf = unsafe { dev.alloc::<u8>(bytes)? };
+        let stream = dev.cuda_stream();
+        let buf_ptr = buf.device_ptr(&stream).0;
+        Ok(Self {
+            buf,
+            buf_ptr,
+            key: None,
+        })
+    }
+
+    fn ensure(&mut self, dev: &candle_core::CudaDevice, bytes: usize) -> Result<u64> {
+        if self.buf.len() < bytes {
+            self.buf = unsafe { dev.alloc::<u8>(bytes)? };
+            let stream = dev.cuda_stream();
+            self.buf_ptr = self.buf.device_ptr(&stream).0;
+            self.key = None;
+        }
+        Ok(self.buf_ptr)
+    }
+}
+
+static HC_Q8_SCRATCH: OnceLock<Mutex<HashMap<usize, HcQ8Entry>>> = OnceLock::new();
+static ARGMAX_SCRATCH: OnceLock<Mutex<HashMap<usize, CudaSlice<u8>>>> = OnceLock::new();
+
+/// Drop any cached `HcQ8Key` tensor references without freeing the per-stream scratch buffers.
+/// Call before `cuStreamEndCapture` so no inside-capture `Tensor` escapes.
+pub fn clear_hc_q8_cache() {
+    if let Some(map) = HC_Q8_SCRATCH.get() {
+        for entry in map.lock().unwrap().values_mut() {
+            entry.key = None;
+        }
+    }
+}
+
+/// Fused quantized `lo = silu(down(xn) / hc)` + optional `inject(xn)` for `tokens <= 8`.
+pub fn hc_down_inject_act_quant(
+    xn: &Tensor,
+    w_down: &candle_core::quantized::QTensor,
+    w_inject: Option<&candle_core::quantized::QTensor>,
+    hc: usize,
+) -> Result<(Tensor, Option<Tensor>)> {
+    let xn = xn.contiguous()?;
+    let width = xn.dim(candle_core::D::Minus1)?;
+    let (rank, w_in) = w_down.shape().dims2()?;
+    if w_in != width {
+        candle_core::bail!("hc_down_inject_act_quant: w_down in_dim {w_in} != xn width {width}");
+    }
+    let qcode = hc_down_quant_code(w_down.dtype(), width).ok_or_else(|| {
+        candle_core::Error::Msg(format!(
+            "hc_down_inject_act_quant: unsupported dtype {:?} for width {width}",
+            w_down.dtype()
+        ))
+    })?;
+    if let Some(wi) = w_inject {
+        if wi.dtype() != w_down.dtype() {
+            candle_core::bail!("hc_down_inject_act_quant: w_inject dtype mismatch");
+        }
+    }
+    let tokens = xn.elem_count() / width;
+    if tokens == 0 || tokens > HC_FUSED_MAX_TOKENS {
+        candle_core::bail!("hc_down_inject_act_quant: tokens {tokens} not in 1..={HC_FUSED_MAX_TOKENS}");
+    }
+    let mut lo_shape = xn.dims().to_vec();
+    *lo_shape.last_mut().expect("rank >= 1") = rank;
+    let lo_out = empty(&lo_shape, xn.dtype(), xn.device())?;
+    let inject_out = if w_inject.is_some() {
+        let mut inj_shape = xn.dims().to_vec();
+        *inj_shape.last_mut().expect("rank >= 1") = hc;
+        Some(empty(&inj_shape, xn.dtype(), xn.device())?)
+    } else {
+        None
+    };
+    let dev = xn.device().as_cuda_device()?;
+    let cu_stream = dev.cuda_stream();
+    let wd_ptr = w_down.device_ptr()? as *const core::ffi::c_void;
+    let wi_ptr = match w_inject {
+        Some(wi) => wi.device_ptr()? as *const core::ffi::c_void,
+        None => std::ptr::null(),
+    };
+    let xn_ptr = dev_ptr(&xn)?;
+    let mut scratch_map = if qcode == 8 {
+        Some(HC_Q8_SCRATCH.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap())
+    } else {
+        None
+    };
+    let q8_bytes = (width / 32) * tokens * 48;
+    let mut skip_quant = 0i32;
+    let q8_ptr = if let Some(ref mut map) = scratch_map {
+        let entry = match map.entry(cu_stream.cu_stream() as usize) {
+            std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(HcQ8Entry::alloc(dev, q8_bytes.max(128 * 1024))?)
+            }
+        };
+        let ptr = entry.ensure(dev, q8_bytes)?;
+        if let Some(ref k) = entry.key {
+            if k.ptr == xn_ptr && k.tokens == tokens && k.width == width && k.dtype == xn.dtype() {
+                skip_quant = 1;
+            }
+        }
+        if skip_quant == 0 {
+            entry.key = Some(HcQ8Key {
+                _src: xn.clone(),
+                ptr: xn_ptr,
+                tokens,
+                width,
+                dtype: xn.dtype(),
+            });
+        }
+        ptr as *mut core::ffi::c_void
+    } else {
+        std::ptr::null_mut()
+    };
+    unsafe {
+        ffi::qwen4_hc_down_inject_act_quant(
+            xn_ptr as *const _,
+            wd_ptr,
+            wi_ptr,
+            dev_ptr(&lo_out)? as *mut _,
+            opt_ptr(inject_out.as_ref())? as *mut _,
+            q8_ptr,
+            skip_quant,
+            tokens as i32,
+            rank as i32,
+            hc as i32,
+            width as i32,
+            dtype_code(xn.dtype())?,
+            qcode,
+            cu_stream.cu_stream() as i64,
+        );
+    }
+    Ok((lo_out, inject_out))
+}
+
+/// Fused quantized `out = mean_c(xn[c] * sigmoid(up(lo)[c]))` for `tokens <= 8`.
+pub fn hc_up_mix_quant(
+    xn: &Tensor,
+    lo: &Tensor,
+    w_up: &candle_core::quantized::QTensor,
+    hc: usize,
+) -> Result<Tensor> {
+    let xn = xn.contiguous()?;
+    let lo = lo.contiguous()?;
+    let width = xn.dim(candle_core::D::Minus1)?;
+    let hidden = width / hc;
+    let (w_out, rank) = w_up.shape().dims2()?;
+    if w_out != width {
+        candle_core::bail!("hc_up_mix_quant: w_up out_dim {w_out} != xn width {width}");
+    }
+    let qcode = hc_up_quant_code(w_up.dtype(), rank).ok_or_else(|| {
+        candle_core::Error::Msg(format!(
+            "hc_up_mix_quant: unsupported dtype {:?} for rank {rank}",
+            w_up.dtype()
+        ))
+    })?;
+    let tokens = xn.elem_count() / width;
+    if tokens == 0 || tokens > HC_FUSED_MAX_TOKENS {
+        candle_core::bail!("hc_up_mix_quant: tokens {tokens} not in 1..={HC_FUSED_MAX_TOKENS}");
+    }
+    let mut shape = xn.dims().to_vec();
+    *shape.last_mut().expect("rank >= 1") = hidden;
+    let out = empty(&shape, xn.dtype(), xn.device())?;
+    let dev = xn.device().as_cuda_device()?;
+    let cu_stream = dev.cuda_stream();
+    let wu_ptr = w_up.device_ptr()? as *const core::ffi::c_void;
+    unsafe {
+        ffi::qwen4_hc_up_mix_quant(
+            dev_ptr(&xn)? as *const _,
+            dev_ptr(&lo)? as *const _,
+            wu_ptr,
+            dev_ptr(&out)? as *mut _,
+            tokens as i32,
+            rank as i32,
+            hc as i32,
+            hidden as i32,
+            dtype_code(xn.dtype())?,
+            qcode,
+            cu_stream.cu_stream() as i64,
+        );
+    }
+    Ok(out)
+}
+
+/// Fused `routed + shared * sigmoid(gate)` in a single CUDA launch.
+/// Accepts `routed` in either `shared.dtype()` or `DType::F32` (skipping a separate `cast_f32_bf16`).
+pub fn gated_add(routed: &Tensor, shared: &Tensor, gate: &Tensor) -> Result<Tensor> {
+    let routed = routed.contiguous()?;
+    let shared = shared.contiguous()?;
+    let gate = gate.contiguous()?;
+    let hidden = shared.dim(candle_core::D::Minus1)?;
+    let rows = shared.elem_count() / hidden.max(1);
+    let routed_is_f32 = if routed.dtype() == DType::F32 && shared.dtype() != DType::F32 {
+        1
+    } else if routed.dtype() == shared.dtype() {
+        0
+    } else {
+        candle_core::bail!(
+            "gated_add: unsupported routed dtype {:?} for shared dtype {:?}",
+            routed.dtype(),
+            shared.dtype()
+        );
+    };
+    let out = empty(shared.dims(), shared.dtype(), shared.device())?;
+    unsafe {
+        ffi::qwen4_gated_add(
+            dev_ptr(&routed)? as *const _,
+            dev_ptr(&shared)? as *const _,
+            dev_ptr(&gate)? as *const _,
+            dev_ptr(&out)? as *mut _,
+            rows as i32,
+            hidden as i32,
+            dtype_code(shared.dtype())?,
+            routed_is_f32,
+            stream(shared.device())?,
+        );
+    }
+    Ok(out)
+}
+
+/// Fused MoE router GEMV (`[tokens, n_experts]`) + shared-expert scalar gate (`[tokens, 1]`)
+/// in a single CUDA launch for dense weights matching `xs.dtype()`.
+pub fn router_and_shexp_gate_gemv(
+    xs: &Tensor,
+    w_router: &Tensor,
+    w_shexp: &Tensor,
+) -> Result<(Tensor, Tensor)> {
+    let xs = xs.contiguous()?;
+    let w_router = w_router.contiguous()?;
+    let w_shexp = w_shexp.contiguous()?;
+    let (n_tokens, hidden) = xs.dims2()?;
+    let (n_experts, r_in) = w_router.dims2()?;
+    if r_in != hidden || !hidden.is_multiple_of(8) {
+        candle_core::bail!("router_and_shexp_gate_gemv: shape mismatch");
+    }
+    let router_out = empty(&[n_tokens, n_experts], xs.dtype(), xs.device())?;
+    let shexp_out = empty(&[n_tokens, 1], xs.dtype(), xs.device())?;
+    unsafe {
+        ffi::qwen4_router_and_shexp_gate_gemv(
+            dev_ptr(&xs)? as *const _,
+            dev_ptr(&w_router)? as *const _,
+            dev_ptr(&w_shexp)? as *const _,
+            dev_ptr(&router_out)? as *mut _,
+            dev_ptr(&shexp_out)? as *mut _,
+            n_tokens as i32,
+            n_experts as i32,
+            hidden as i32,
+            dtype_code(xs.dtype())?,
+            stream(xs.device())?,
+        );
+    }
+    Ok((router_out, shexp_out))
+}
+
+/// Fast 2-stage multi-block CUDA argmax over `[rows, vocab]` returning `U32 [rows]` (~5 us on 248K vocab).
+pub fn argmax_rows(logits: &Tensor) -> Result<Tensor> {
+    let logits = logits.contiguous()?;
+    let (rows, vocab) = if logits.rank() == 1 {
+        (1, logits.dim(0)?)
+    } else {
+        logits.dims2()?
+    };
+    let out = empty(&[rows], DType::U32, logits.device())?;
+    let dev = logits.device().as_cuda_device()?;
+    let cu_stream = dev.cuda_stream();
+    let scratch_bytes = rows * 256 * 8;
+    let mut map = ARGMAX_SCRATCH
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap();
+    let buf = match map.entry(cu_stream.cu_stream() as usize) {
+        std::collections::hash_map::Entry::Occupied(mut o) => {
+            if o.get().len() < scratch_bytes {
+                *o.get_mut() = unsafe { dev.alloc::<u8>(scratch_bytes)? };
+            }
+            o.into_mut()
+        }
+        std::collections::hash_map::Entry::Vacant(v) => {
+            v.insert(unsafe { dev.alloc::<u8>(scratch_bytes.max(16 * 1024))? })
+        }
+    };
+    let (scratch_ptr, _sg) = buf.device_ptr_mut(&cu_stream);
+    unsafe {
+        ffi::qwen4_argmax_rows(
+            dev_ptr(&logits)? as *const _,
+            scratch_ptr as *mut _,
+            dev_ptr(&out)? as *mut u32,
+            rows as i32,
+            vocab as i32,
+            dtype_code(logits.dtype())?,
+            cu_stream.cu_stream() as i64,
+        );
+    }
+    Ok(out)
+}
+
 /// `res + block_out * 2 * sigmoid(inject / hc)` per stream, plus the next mixer's grouped norm.
+/// Writes directly into caller-provided `res_dst` and optional `xn_dst` (zero allocation!) and
+/// populates `HC_Q8_SCRATCH` for `xn_dst` when `tokens <= HC_FUSED_MAX_TOKENS`.
+#[allow(clippy::too_many_arguments)]
+pub fn hc_combine_into(
+    res: &Tensor,
+    block_out: &Tensor,
+    inject: &Tensor,
+    next_norm: Option<&Tensor>,
+    hc: usize,
+    eps: f64,
+    res_dst: &Tensor,
+    xn_dst: Option<&Tensor>,
+) -> Result<()> {
+    let res = res.contiguous()?;
+    let block_out = block_out.contiguous()?;
+    let inject = inject.contiguous()?;
+    let width = res.dim(candle_core::D::Minus1)?;
+    let hidden = width / hc;
+    let rows = res.elem_count() / hidden;
+    let tokens = rows / hc.max(1);
+    let dev = res.device().as_cuda_device()?;
+    let cu_stream = dev.cuda_stream();
+    let write_q8 = xn_dst.is_some()
+        && next_norm.is_some()
+        && tokens > 0
+        && tokens <= HC_FUSED_MAX_TOKENS
+        && hidden.is_multiple_of(32);
+    let mut scratch_map = if write_q8 {
+        Some(HC_Q8_SCRATCH.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap())
+    } else {
+        None
+    };
+    let q8_bytes = (width / 32) * tokens * 48;
+    let q8_ptr = if let (Some(ref mut map), Some(xn_t)) = (&mut scratch_map, xn_dst) {
+        let entry = match map.entry(cu_stream.cu_stream() as usize) {
+            std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(HcQ8Entry::alloc(dev, q8_bytes.max(128 * 1024))?)
+            }
+        };
+        let ptr = entry.ensure(dev, q8_bytes)?;
+        entry.key = Some(HcQ8Key {
+            _src: xn_t.clone(),
+            ptr: dev_ptr(xn_t)?,
+            tokens,
+            width,
+            dtype: xn_t.dtype(),
+        });
+        ptr as *mut core::ffi::c_void
+    } else {
+        std::ptr::null_mut()
+    };
+    unsafe {
+        ffi::qwen4_hc_combine(
+            dev_ptr(&res)? as *const _,
+            dev_ptr(&block_out)? as *const _,
+            dev_ptr(&inject)? as *const _,
+            dev_ptr(res_dst)? as *mut _,
+            opt_ptr(next_norm)? as *const f32,
+            opt_ptr(xn_dst)? as *mut _,
+            q8_ptr,
+            rows as i32,
+            hc as i32,
+            hidden as i32,
+            eps as f32,
+            dtype_code(res.dtype())?,
+            cu_stream.cu_stream() as i64,
+        );
+    }
+    Ok(())
+}
+
+/// `res + block_out * 2 * sigmoid(inject / hc)` per stream, plus the next mixer's grouped norm.
+/// When `next_norm` is set and `tokens <= HC_FUSED_MAX_TOKENS`, also populates the per-stream
+/// `HC_Q8_SCRATCH` directly from warp registers so the following `hc_down_inject_act_quant` skips
+/// launching a separate quantization kernel.
 pub fn hc_combine(
     res: &Tensor,
     block_out: &Tensor,
@@ -712,32 +1190,11 @@ pub fn hc_combine(
     hc: usize,
     eps: f64,
 ) -> Result<(Tensor, Option<Tensor>)> {
-    let res = res.contiguous()?;
-    let block_out = block_out.contiguous()?;
-    let inject = inject.contiguous()?;
-    let width = res.dim(candle_core::D::Minus1)?;
-    let hidden = width / hc;
-    let rows = res.elem_count() / hidden;
     let out = empty(res.dims(), res.dtype(), res.device())?;
     let xn = next_norm
         .map(|_| empty(res.dims(), res.dtype(), res.device()))
         .transpose()?;
-    unsafe {
-        ffi::qwen4_hc_combine(
-            dev_ptr(&res)? as *const _,
-            dev_ptr(&block_out)? as *const _,
-            dev_ptr(&inject)? as *const _,
-            dev_ptr(&out)? as *mut _,
-            opt_ptr(next_norm)? as *const f32,
-            opt_ptr(xn.as_ref())? as *mut _,
-            rows as i32,
-            hc as i32,
-            hidden as i32,
-            eps as f32,
-            dtype_code(res.dtype())?,
-            stream(res.device())?,
-        );
-    }
+    hc_combine_into(res, block_out, inject, next_norm, hc, eps, &out, xn.as_ref())?;
     Ok((out, xn))
 }
 
@@ -1135,6 +1592,52 @@ pub fn qsa_attention(args: QsaAttentionArgs<'_>) -> Result<Tensor> {
             dev_ptr(&out)? as *mut _,
             opt_ptr(part_acc.as_ref())? as *mut f32,
             opt_ptr(part_ml.as_ref())? as *mut f32,
+            half_dtype_code(q.dtype())?,
+            stream(device)?,
+        );
+    }
+    Ok(out)
+}
+
+/// Dense causal Tensor-Core attention (`0..=pos`) directly over the paged KV cache for
+/// `q: [tokens, q_heads, 256]`, avoiding O(N^2) score materialization during prefill.
+pub fn qsa_dense_attention(
+    q: &Tensor,
+    key_cache: &Tensor,
+    value_cache: &Tensor,
+    layout: &TokenLayout,
+    paged: &PagedView<'_>,
+    n_kv_heads: usize,
+    scale: f32,
+) -> Result<Tensor> {
+    let q = q.contiguous()?;
+    let (_n_tokens, n_q_heads, head_dim) = q.dims3()?;
+    if head_dim != ATTN_HEAD_DIM {
+        candle_core::bail!("QSA dense attention requires head dim {ATTN_HEAD_DIM}, got {head_dim}");
+    }
+    let device = q.device();
+    let flashinfer_layout = key_cache.rank() == 4;
+    let out = empty(q.dims(), q.dtype(), device)?;
+    unsafe {
+        ffi::qwen4_qsa_attention(
+            dev_ptr(&q)? as *const _,
+            dev_ptr(key_cache)? as *const _,
+            dev_ptr(value_cache)? as *const _,
+            layout.ffi()?,
+            paged.ffi()?,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            1,
+            n_q_heads as i32,
+            n_kv_heads as i32,
+            1,
+            i32::MAX,
+            scale,
+            i32::from(flashinfer_layout),
+            dev_ptr(&out)? as *mut _,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
             half_dtype_code(q.dtype())?,
             stream(device)?,
         );

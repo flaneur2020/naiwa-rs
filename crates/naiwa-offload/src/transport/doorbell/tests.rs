@@ -9,14 +9,18 @@ fn topk_doorbell_round_trips_ids_and_weights() {
     let Ok(dev) = Device::new_cuda(0) else {
         return;
     };
-    let Ok(Some(bell)) = TopkDoorbell::new(&dev, 8) else {
+    let Ok(Some(bell)) = TopkDoorbell::new(&dev, 8, 16) else {
         return;
     };
     let ids = Tensor::new(&[3u32, 7, 1, 5], &dev).unwrap();
     let ws = Tensor::new(&[0.5f32, 0.25, 0.125, 0.0625], &dev).unwrap();
-    let (got_ids, got_ws) = bell.publish_and_read(&ids, &ws, 4).unwrap();
+    let x = Tensor::new(&[1.5f32, -2.0, 0.25, 4.0], &dev).unwrap();
+    let pub_state = bell.publish(&ids, &ws, Some(&x), 4).unwrap();
+    let (got_ids, got_ws, x_meta) = bell.wait_and_read(pub_state, 4).unwrap();
     assert_eq!(got_ids, vec![3, 7, 1, 5]);
     assert_eq!(got_ws, vec![0.5, 0.25, 0.125, 0.0625]);
+    let got_x = bell.read_x(x_meta.expect("x piggybacked")).into_f32_vec();
+    assert_eq!(got_x, vec![1.5f32, -2.0, 0.25, 4.0]);
 }
 
 #[test]

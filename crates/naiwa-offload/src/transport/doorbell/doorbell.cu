@@ -17,13 +17,19 @@ __global__ void doorbell_d2h_kernel(
     int n0,
     volatile uint32_t* dst1,
     const uint32_t* src1,
-    int n1)
+    int n1,
+    volatile uint32_t* dst2,
+    const uint32_t* src2,
+    int n2)
 {
     for (int i = threadIdx.x; i < n0; i += blockDim.x) {
         dst0[i] = src0[i];
     }
     for (int i = threadIdx.x; i < n1; i += blockDim.x) {
         dst1[i] = src1[i];
+    }
+    for (int i = threadIdx.x; i < n2; i += blockDim.x) {
+        dst2[i] = src2[i];
     }
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -40,12 +46,16 @@ extern "C" void doorbell_d2h(
     void* dst1,
     const void* src1,
     int n1,
+    void* dst2,
+    const void* src2,
+    int n2,
     int64_t stream)
 {
-    doorbell_d2h_kernel<<<1, 128, 0, (cudaStream_t)stream>>>(
+    doorbell_d2h_kernel<<<1, 256, 0, (cudaStream_t)stream>>>(
         (volatile uint32_t*)d_seq,
         (volatile uint32_t*)dst0, (const uint32_t*)src0, n0,
-        (volatile uint32_t*)dst1, (const uint32_t*)src1, n1);
+        (volatile uint32_t*)dst1, (const uint32_t*)src1, n1,
+        (volatile uint32_t*)dst2, (const uint32_t*)src2, n2);
 }
 
 // Unbounded spin on purpose: the producer is a host worker that always publishes (even on error),

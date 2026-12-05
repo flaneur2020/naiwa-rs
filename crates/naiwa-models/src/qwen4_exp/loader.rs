@@ -359,36 +359,34 @@ fn load_gdn(
     let qkv_name = format!("{blk}.attn_qkv.weight");
     let gate_name = format!("{blk}.attn_gate.weight");
     let qkv_gate_name = format!("{blk}.attn_qkv_gate.weight");
-    let (in_proj_qkv, in_proj_z) = if archive.contains_tensor(&qkv_name) {
+    let (in_proj_qkv, in_proj_z, in_proj_qkv_z) = if archive.contains_tensor(&qkv_name) {
         (
             load_qlinear(archive, &qkv_name, device, dtype)?,
             load_qlinear(archive, &gate_name, device, dtype)?,
+            None,
         )
     } else {
-        // Unsloth / llama.cpp #33626 merged `[attn_qkv | attn_gate]` along rows.
-        let inner = cfg.gdn.num_v_heads * cfg.gdn.head_v_dim;
-        let qkv_rows = 2 * cfg.gdn.num_k_heads * cfg.gdn.head_k_dim + inner;
-        (
-            load_qlinear_rows(archive, &qkv_gate_name, 0, qkv_rows, device, dtype)?,
-            load_qlinear_rows(archive, &qkv_gate_name, qkv_rows, inner, device, dtype)?,
-        )
+        // Unsloth / llama.cpp #33626 merged `[attn_qkv | attn_gate]` along rows — keep merged
+        // so both decode and prefill execute in a single launch without duplicating VRAM.
+        let merged = load_qlinear(archive, &qkv_gate_name, device, dtype)?;
+        let dummy = QLinear::from_dense(Tensor::zeros((1, 1), dtype, device)?, None);
+        (dummy.clone(), dummy, Some(merged))
     };
 
     let beta_name = format!("{blk}.ssm_beta.weight");
     let alpha_name = format!("{blk}.ssm_alpha.weight");
     let ba_name = format!("{blk}.ssm_beta_alpha.weight");
-    let (in_proj_b, in_proj_a) = if archive.contains_tensor(&beta_name) {
+    let (in_proj_b, in_proj_a, in_proj_ba) = if archive.contains_tensor(&beta_name) {
         (
             load_qlinear(archive, &beta_name, device, dtype)?,
             load_qlinear(archive, &alpha_name, device, dtype)?,
+            None,
         )
     } else {
         // Unsloth / llama.cpp #33626 merged `[ssm_beta | ssm_alpha]` along rows.
-        let hv = cfg.gdn.num_v_heads;
-        (
-            load_qlinear_rows(archive, &ba_name, 0, hv, device, dtype)?,
-            load_qlinear_rows(archive, &ba_name, hv, hv, device, dtype)?,
-        )
+        let merged = load_qlinear(archive, &ba_name, device, dtype)?;
+        let dummy = QLinear::from_dense(Tensor::zeros((1, 1), dtype, device)?, None);
+        (dummy.clone(), dummy, Some(merged))
     };
     let out_proj = load_qlinear(archive, &format!("{blk}.ssm_out.weight"), device, dtype)?;
     let conv_weight = load_dense(archive, &format!("{blk}.ssm_conv1d.weight"), device, dtype)?;
@@ -403,8 +401,10 @@ fn load_gdn(
         cfg: cfg.gdn.clone(),
         in_proj_qkv,
         in_proj_z,
+        in_proj_qkv_z,
         in_proj_b,
         in_proj_a,
+        in_proj_ba,
         conv_weight,
         a_log,
         dt_bias,
