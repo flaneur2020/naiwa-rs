@@ -1,0 +1,130 @@
+{
+  "mode": "clean",
+  "rounds": 3,
+  "requests": 3,
+  "drafting": "off",
+  "body": {
+    "messages": [
+      {
+        "role": "user",
+        "content": "Write a detailed description of how a database index works."
+      }
+    ],
+    "max_tokens": 128,
+    "temperature": 0,
+    "top_p": 1,
+    "seed": 0,
+    "enable_thinking": false,
+    "reasoning_effort": "off"
+  },
+  "arms": [
+    {
+      "name": "naiwa_nospec",
+      "drafting": "off",
+      "url": "http://127.0.0.1:15951",
+      "env": {
+        "MISTRALRS_MOE_DET_COMBINE": "1",
+        "NAIWA_CPU_BEFORE_DMA": "1",
+        "NAIWA_SINGLE_GPU_SAMPLE": "1",
+        "NAIWA_CPU_SPIN_US": "20000",
+        "NAIWA_CPU_MOE_THREADS": "5",
+        "NAIWA_CPU_PHYSICAL_LAYOUT": "1",
+        "NAIWA_PROMOTE_MAX": "1",
+        "NAIWA_PROMOTE_MIN_HITS": "4"
+      },
+      "argv": [
+        "target/release/naiwa-rs",
+        "serve",
+        "-m", "/home/yazhou/Models/qwen4-35b-a3b",
+        "--cpu-moe",
+        "--expert-cache-gb", "auto",
+        "--pcie-frac", "0.35",
+        "--prefill-stream",
+        "--prefill-stream-min-tokens", "64",
+        "--max-num-batched-tokens", "8192",
+        "--max-prefill-chunk-tokens", "8192",
+        "--max-seqs", "1",
+        "--no-lookahead",
+        "--pa-context-len", "4096",
+        "--prefix-cache-n", "1",
+        "--host", "127.0.0.1",
+        "--port", "15951",
+        "--disable-access-log"
+      ]
+    },
+    {
+      "name": "naiwa_mtp1",
+      "drafting": "on",
+      "url": "http://127.0.0.1:15951",
+      "env": {
+        "MISTRALRS_MOE_DET_COMBINE": "1",
+        "NAIWA_CPU_BEFORE_DMA": "1",
+        "NAIWA_SINGLE_GPU_SAMPLE": "1",
+        "NAIWA_CPU_SPIN_US": "20000",
+        "NAIWA_CPU_MOE_THREADS": "5",
+        "NAIWA_CPU_PHYSICAL_LAYOUT": "1",
+        "NAIWA_PROMOTE_MAX": "1",
+        "NAIWA_PROMOTE_MIN_HITS": "4"
+      },
+      "argv": [
+        "target/release/naiwa-rs",
+        "serve",
+        "-m", "/home/yazhou/Models/qwen4-35b-a3b",
+        "--cpu-moe",
+        "--expert-cache-gb", "auto",
+        "--pcie-frac", "0.40",
+        "--prefill-stream",
+        "--prefill-stream-min-tokens", "64",
+        "--max-num-batched-tokens", "8192",
+        "--max-prefill-chunk-tokens", "8192",
+        "--max-seqs", "1",
+        "--no-lookahead",
+        "--pa-context-len", "4096",
+        "--prefix-cache-n", "1",
+        "--mtp",
+        "--mtp-n-predict", "1",
+        "--mtp-draft-sampling", "greedy",
+        "--host", "127.0.0.1",
+        "--port", "15951",
+        "--disable-access-log"
+      ]
+    },
+    {
+      "name": "naiwa_mtp2",
+      "drafting": "on",
+      "url": "http://127.0.0.1:15951",
+      "env": {
+        "MISTRALRS_MOE_DET_COMBINE": "1",
+        "NAIWA_CPU_BEFORE_DMA": "1",
+        "NAIWA_SINGLE_GPU_SAMPLE": "1",
+        "NAIWA_CPU_SPIN_US": "20000",
+        "NAIWA_CPU_MOE_THREADS": "5",
+        "NAIWA_CPU_PHYSICAL_LAYOUT": "1",
+        "NAIWA_PROMOTE_MAX": "1",
+        "NAIWA_PROMOTE_MIN_HITS": "4"
+      },
+      "argv": [
+        "target/release/naiwa-rs",
+        "serve",
+        "-m", "/home/yazhou/Models/qwen4-35b-a3b",
+        "--cpu-moe",
+        "--expert-cache-gb", "auto",
+        "--pcie-frac", "0.40",
+        "--prefill-stream",
+        "--prefill-stream-min-tokens", "64",
+        "--max-num-batched-tokens", "8192",
+        "--max-prefill-chunk-tokens", "8192",
+        "--max-seqs", "1",
+        "--no-lookahead",
+        "--pa-context-len", "4096",
+        "--prefix-cache-n", "1",
+        "--mtp",
+        "--mtp-n-predict", "2",
+        "--mtp-draft-sampling", "greedy",
+        "--host", "127.0.0.1",
+        "--port", "15951",
+        "--disable-access-log"
+      ]
+    }
+  ]
+}

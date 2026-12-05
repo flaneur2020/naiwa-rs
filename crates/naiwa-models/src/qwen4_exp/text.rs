@@ -466,29 +466,38 @@ impl Qwen4ExpModel {
         let spec_hidden = input.capture_spec_hidden.then(|| res.clone());
 
         probe::boundary(&res, self.layers.len(), "tail_start");
-        let xn = match pending_norm {
-            Some(xn) => xn,
-            None => self.final_mixer.norm(&res)?,
-        };
-        let flat_xn = xn.reshape((n_tokens, self.cfg.hc_hidden_size()))?;
-        let selected_xn = match input.logit_indices {
-            Some(indices) => {
-                let idx_t = Tensor::from_slice(indices, (indices.len(),), &self.device)?;
-                flat_xn.index_select(&idx_t, 0)?
-            }
-            None => flat_xn,
-        };
-        let xs_final = self.final_mixer.mix(&selected_xn)?;
-        let last_final_hidden =
-            (input.kind == ForwardKind::Prefill && input.logit_indices.is_some())
-                .then(|| xs_final.clone());
-        probe::boundary(&xs_final, self.layers.len(), "head_start");
-        let logits = if input.logits_raw {
-            self.lm_head_forward_raw(&xs_final)?
+        let (logits, last_final_hidden) = if matches!(input.logit_indices, Some([])) {
+            let logits_dtype = if input.logits_raw { self.dtype } else { DType::F32 };
+            (
+                Tensor::zeros((0, self.cfg.vocab_size), logits_dtype, &self.device)?,
+                None,
+            )
         } else {
-            self.lm_head_forward(&xs_final)?
+            let xn = match pending_norm {
+                Some(xn) => xn,
+                None => self.final_mixer.norm(&res)?,
+            };
+            let flat_xn = xn.reshape((n_tokens, self.cfg.hc_hidden_size()))?;
+            let selected_xn = match input.logit_indices {
+                Some(indices) => {
+                    let idx_t = Tensor::from_slice(indices, (indices.len(),), &self.device)?;
+                    flat_xn.index_select(&idx_t, 0)?
+                }
+                None => flat_xn,
+            };
+            let xs_final = self.final_mixer.mix(&selected_xn)?;
+            let last_final_hidden =
+                (input.kind == ForwardKind::Prefill && input.logit_indices.is_some())
+                    .then(|| xs_final.clone());
+            probe::boundary(&xs_final, self.layers.len(), "head_start");
+            let logits = if input.logits_raw {
+                self.lm_head_forward_raw(&xs_final)?
+            } else {
+                self.lm_head_forward(&xs_final)?
+            };
+            probe::boundary(&logits, self.layers.len(), "head_end");
+            (logits, last_final_hidden)
         };
-        probe::boundary(&logits, self.layers.len(), "head_end");
 
         Ok(ForwardOutput {
             logits,

@@ -404,7 +404,7 @@ impl PrefillStream {
         });
         crate::dbg_note("prefill_stream", &format!("layer {layer} rows {rows} stride {stride} gap={gap:?} pf={prefetch:?} dma_wait={waited:?} compute={:?}{}", t_compute.elapsed(), transport.unwrap_or_default()));
         buf.released = Some(self.copy.mark(DmaLane::Compute)?);
-        if self.borrows() {
+        if self.borrows() && layer + 1 >= self.layers.read().len() {
             self.copy.handoff(DmaLane::Compute)?;
             self.copy.sync(DmaLane::Copy)?;
         }

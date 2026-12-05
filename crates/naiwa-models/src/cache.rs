@@ -479,23 +479,39 @@ impl HybridCache {
             offload.snapshot_blocks_to_cpu(block_table)?
         } else {
             let mut kv_layers = Vec::new();
+            let contiguous = block_table.len() <= 1
+                || block_table.windows(2).all(|w| w[1] == w[0] + 1);
+            let mut idx_cache: Option<Tensor> = None;
             for (layer_idx, kv_opt) in self.kv_caches.iter().enumerate() {
                 if let Some((kc, vc)) = kv_opt {
-                    let (k_cpu, v_cpu) = if block_table.len() == 1 {
-                        let b = block_table[0] as usize;
+                    let (k_cpu, v_cpu) = if block_table.is_empty() {
                         (
-                            kc.narrow(0, b, 1)?.to_device(&Device::Cpu)?,
-                            vc.narrow(0, b, 1)?.to_device(&Device::Cpu)?,
+                            kc.narrow(0, 0, 0)?.to_device(&Device::Cpu)?,
+                            vc.narrow(0, 0, 0)?.to_device(&Device::Cpu)?,
+                        )
+                    } else if contiguous {
+                        let start_b = block_table[0] as usize;
+                        let n = block_table.len();
+                        (
+                            kc.narrow(0, start_b, n)?.to_device(&Device::Cpu)?,
+                            vc.narrow(0, start_b, n)?.to_device(&Device::Cpu)?,
                         )
                     } else {
-                        let mut ks = Vec::with_capacity(block_table.len());
-                        let mut vs = Vec::with_capacity(block_table.len());
-                        for &blk in block_table {
-                            let b = blk as usize;
-                            ks.push(kc.narrow(0, b, 1)?.to_device(&Device::Cpu)?);
-                            vs.push(vc.narrow(0, b, 1)?.to_device(&Device::Cpu)?);
-                        }
-                        (Tensor::cat(&ks, 0)?, Tensor::cat(&vs, 0)?)
+                        let idx = match &idx_cache {
+                            Some(t) => t,
+                            None => {
+                                let t = Tensor::from_slice(
+                                    block_table,
+                                    (block_table.len(),),
+                                    kc.device(),
+                                )?;
+                                idx_cache.insert(t)
+                            }
+                        };
+                        (
+                            kc.index_select(idx, 0)?.to_device(&Device::Cpu)?,
+                            vc.index_select(idx, 0)?.to_device(&Device::Cpu)?,
+                        )
                     };
                     kv_layers.push((layer_idx, k_cpu, v_cpu));
                 }
@@ -531,14 +547,25 @@ impl HybridCache {
         if let Some(offload) = &self.kv_offload {
             offload.restore_blocks_from_cpu(block_table, kv_layers)?;
         } else {
+            let contiguous = block_table.len() <= 1
+                || block_table.windows(2).all(|w| w[1] == w[0] + 1);
             for (layer_idx, k_cpu, v_cpu) in kv_layers {
                 if let Some(Some((kc, vc))) = self.kv_caches.get(*layer_idx) {
+                    if block_table.is_empty() {
+                        continue;
+                    }
                     let dev = kc.device();
                     let k_dev = k_cpu.to_device(dev)?;
                     let v_dev = v_cpu.to_device(dev)?;
-                    for (i, &blk) in block_table.iter().enumerate() {
-                        kc.slice_set(&k_dev.narrow(0, i, 1)?, 0, blk as usize)?;
-                        vc.slice_set(&v_dev.narrow(0, i, 1)?, 0, blk as usize)?;
+                    if contiguous {
+                        let start_b = block_table[0] as usize;
+                        kc.slice_set(&k_dev, 0, start_b)?;
+                        vc.slice_set(&v_dev, 0, start_b)?;
+                    } else {
+                        for (i, &blk) in block_table.iter().enumerate() {
+                            kc.slice_set(&k_dev.narrow(0, i, 1)?, 0, blk as usize)?;
+                            vc.slice_set(&v_dev.narrow(0, i, 1)?, 0, blk as usize)?;
+                        }
                     }
                 }
             }

@@ -849,7 +849,7 @@ impl EngineWorker {
                     kv_lens: &[end],
                     paged_meta: &meta,
                     kind: ForwardKind::Prefill,
-                    logit_indices: is_final_chunk.then_some(&last_idx[..]),
+                    logit_indices: Some(if is_final_chunk { &last_idx[..] } else { &[] }),
                     capture_spec_hidden: mtp_enabled,
                     capture_verify_stash: false,
                     logits_raw: seq.sampler.is_greedy(),
