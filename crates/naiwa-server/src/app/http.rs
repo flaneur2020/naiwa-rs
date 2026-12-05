@@ -297,6 +297,8 @@ struct ChatCompletionRequest {
     #[serde(default)]
     enable_thinking: Option<bool>,
     #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
     chat_template_kwargs: Option<Value>,
     #[serde(default)]
     ignore_eos: bool,
@@ -312,11 +314,19 @@ async fn chat_completions(
             .and_then(|v| v.get("enable_thinking"))
             .and_then(Value::as_bool)
     });
+    let reasoning_effort = req.reasoning_effort.as_deref().or_else(|| {
+        req.chat_template_kwargs.as_ref().and_then(|v| {
+            v.get("reasoning_effort")
+                .or_else(|| v.get("effort"))
+                .and_then(Value::as_str)
+        })
+    });
 
     let rendered = match state.engine.tokenizer().apply_chat_template(
         &req.messages,
         true,
         enable_thinking,
+        reasoning_effort,
         req.tools.as_ref(),
     ) {
         Ok(s) => s,
@@ -517,6 +527,7 @@ async fn anthropic_messages(
             role: "system".to_string(),
             content: sys,
             tool_calls: None,
+            tool_call_id: None,
             reasoning_content: None,
         });
     }
@@ -525,7 +536,7 @@ async fn anthropic_messages(
     let rendered = match state
         .engine
         .tokenizer()
-        .apply_chat_template(&messages, true, None, None)
+        .apply_chat_template(&messages, true, None, None, None)
     {
         Ok(s) => s,
         Err(e) => {

@@ -64,7 +64,7 @@ fn build_gguf_tokenizer(archive: &GgufArchive) -> anyhow::Result<Tokenizer> {
         _ => "qwen35",
     };
     let (regex, use_nfc) = match pre {
-        "qwen35" => (QWEN35_REGEX, true),
+        "qwen35" | "qwen4" => (QWEN35_REGEX, true),
         _ => (QWEN2_REGEX, false),
     };
 

@@ -37,6 +37,7 @@ pub struct GpuCacheMoeProvider {
     lookahead: bool,
     profile: Option<Arc<Profile>>,
     planned_layer_slots: Option<Vec<usize>>,
+    num_layers: Option<usize>,
     slab: OnceLock<Option<Arc<Slab>>>,
     borrow_gate: Arc<BorrowGate>,
 }
@@ -55,12 +56,17 @@ impl GpuCacheMoeProvider {
             cache_gb,
             inner: Mutex::new(ProviderInner { remaining_bytes: (cache_gb * (1u64 << 30) as f64) as u64, bytes_per_layer: None }),
             layers: Arc::default(), staging: Arc::default(), prefill, pcie_frac, lookahead_swaps,
-            lookahead, profile, planned_layer_slots: None, slab: OnceLock::new(), borrow_gate: Arc::default(),
+            lookahead, profile, planned_layer_slots: None, num_layers: None, slab: OnceLock::new(), borrow_gate: Arc::default(),
         }
     }
 
     pub fn with_layer_slots(mut self, slots: Vec<usize>) -> Self {
         self.planned_layer_slots = Some(slots);
+        self
+    }
+
+    pub fn with_num_layers(mut self, num_layers: usize) -> Self {
+        self.num_layers = Some(num_layers.max(1));
         self
     }
 
@@ -187,7 +193,7 @@ impl RoutedExpertsProvider for GpuCacheMoeProvider {
 
         let mut inner = self.inner.lock().unwrap();
         if inner.bytes_per_layer.is_none() {
-            let est_layers = 48u64;
+            let est_layers = self.num_layers.unwrap_or(48) as u64;
             if let Some(free) = free_bytes(&ctx.layer_device) {
                 info!("expert cache: layer 0 budget decision, {:.0} MiB device free now, {:.0} MiB requested", mib(free), self.cache_gb * 1024.0);
             }

@@ -71,7 +71,7 @@ pub fn estimate_model_vram(
         && archive
             .tensor_info("token_embd.weight")
             .ok()
-            .is_some_and(|info| matches!(info.dtype().raw(), 18 | 20 | 21 | 22 | 23 | 39));
+            .is_some_and(|info| matches!(info.dtype().raw(), 18 | 20 | 21 | 22 | 23 | 42));
 
     let mut base_dense_bytes = 0u64;
     let mut mtp_dense_bytes = 0u64;
@@ -207,23 +207,78 @@ fn load_qlinear(
     }
 }
 
+/// Load a contiguous row range `[row_start, row_start + row_count)` from a 2D GGUF tensor as a
+/// `QLinear` (byte-exact row slice for both dense F32/F16/BF16 and quantized GGML blocks).
+fn load_qlinear_rows(
+    archive: &GgufArchive,
+    name: &str,
+    row_start: usize,
+    row_count: usize,
+    device: &Device,
+    model_dtype: DType,
+) -> Result<QLinear> {
+    let info = archive
+        .tensor_info(name)
+        .with_context(|| format!("missing GGUF tensor `{name}`"))?;
+    let raw = info.dtype().raw();
+    if let Some(src_dt) = match raw {
+        0 => Some(DType::F32),
+        1 => Some(DType::F16),
+        30 => Some(DType::BF16),
+        _ => None,
+    } {
+        let data = archive.tensor_data(name)?;
+        let shape = info.shape();
+        if shape.len() != 2 {
+            bail!("expected 2D tensor `{name}`, got shape {shape:?}");
+        }
+        let (rows, cols) = (shape[0], shape[1]);
+        let row_end = row_start + row_count;
+        if row_count == 0 || row_end > rows {
+            bail!("invalid row range {row_start}..{row_end} for `{name}` with {rows} rows");
+        }
+        let row_bytes = data.bytes().len() / rows;
+        let slice = &data.bytes()[row_start * row_bytes..row_end * row_bytes];
+        let mut t = Tensor::from_raw_buffer(slice, src_dt, &[row_count, cols], &Device::Cpu)?
+            .to_device(device)?;
+        if src_dt != model_dtype {
+            t = t.to_dtype(model_dtype)?;
+        }
+        Ok(QLinear::from_dense(t, None))
+    } else {
+        let qt = Arc::new(archive.load_qtensor_rows(name, row_start, row_count, device)?);
+        Ok(QLinear::from_qtensor(qt, None))
+    }
+}
+
 fn load_hyper(
     archive: &GgufArchive,
     norm_name: &str,
     down_name: &str,
     up_name: &str,
     inject_name: Option<&str>,
+    merged_down_inject: Option<&str>,
     cfg: &Qwen4ExpConfig,
     device: &Device,
     dtype: DType,
 ) -> Result<GatedResidual> {
     // GGUF stores shifted norms as `(1 + w)` already — load directly as F32 without shifting!
     let norm_weight = load_dense(archive, norm_name, device, DType::F32)?;
-    let down = load_qlinear(archive, down_name, device, dtype)?;
+    let (down, inject) = if archive.contains_tensor(down_name) {
+        let down = load_qlinear(archive, down_name, device, dtype)?;
+        let inject = inject_name
+            .map(|n| load_qlinear(archive, n, device, dtype))
+            .transpose()?;
+        (down, inject)
+    } else if let Some(merged) = merged_down_inject.filter(|n| archive.contains_tensor(n)) {
+        // Unsloth / llama.cpp #33626 merged `[down (hc_lowrank) | inject (hc_count)]` along rows.
+        let down = load_qlinear_rows(archive, merged, 0, cfg.hc_lowrank, device, dtype)?;
+        let inject = load_qlinear_rows(archive, merged, cfg.hc_lowrank, cfg.hc_count, device, dtype)?;
+        (down, Some(inject))
+    } else {
+        bail!("missing GGUF tensor `{down_name}` (and no merged `{merged_down_inject:?}`)");
+    };
     let up = load_qlinear(archive, up_name, device, dtype)?;
-    let inject = inject_name
-        .map(|n| load_qlinear(archive, n, device, dtype))
-        .transpose()?;
     Ok(GatedResidual {
         norm_weight,
         down,
@@ -301,10 +356,40 @@ fn load_gdn(
     device: &Device,
     dtype: DType,
 ) -> Result<GatedDeltaNet> {
-    let in_proj_qkv = load_qlinear(archive, &format!("{blk}.attn_qkv.weight"), device, dtype)?;
-    let in_proj_z = load_qlinear(archive, &format!("{blk}.attn_gate.weight"), device, dtype)?;
-    let in_proj_b = load_qlinear(archive, &format!("{blk}.ssm_beta.weight"), device, dtype)?;
-    let in_proj_a = load_qlinear(archive, &format!("{blk}.ssm_alpha.weight"), device, dtype)?;
+    let qkv_name = format!("{blk}.attn_qkv.weight");
+    let gate_name = format!("{blk}.attn_gate.weight");
+    let qkv_gate_name = format!("{blk}.attn_qkv_gate.weight");
+    let (in_proj_qkv, in_proj_z) = if archive.contains_tensor(&qkv_name) {
+        (
+            load_qlinear(archive, &qkv_name, device, dtype)?,
+            load_qlinear(archive, &gate_name, device, dtype)?,
+        )
+    } else {
+        // Unsloth / llama.cpp #33626 merged `[attn_qkv | attn_gate]` along rows.
+        let inner = cfg.gdn.num_v_heads * cfg.gdn.head_v_dim;
+        let qkv_rows = 2 * cfg.gdn.num_k_heads * cfg.gdn.head_k_dim + inner;
+        (
+            load_qlinear_rows(archive, &qkv_gate_name, 0, qkv_rows, device, dtype)?,
+            load_qlinear_rows(archive, &qkv_gate_name, qkv_rows, inner, device, dtype)?,
+        )
+    };
+
+    let beta_name = format!("{blk}.ssm_beta.weight");
+    let alpha_name = format!("{blk}.ssm_alpha.weight");
+    let ba_name = format!("{blk}.ssm_beta_alpha.weight");
+    let (in_proj_b, in_proj_a) = if archive.contains_tensor(&beta_name) {
+        (
+            load_qlinear(archive, &beta_name, device, dtype)?,
+            load_qlinear(archive, &alpha_name, device, dtype)?,
+        )
+    } else {
+        // Unsloth / llama.cpp #33626 merged `[ssm_beta | ssm_alpha]` along rows.
+        let hv = cfg.gdn.num_v_heads;
+        (
+            load_qlinear_rows(archive, &ba_name, 0, hv, device, dtype)?,
+            load_qlinear_rows(archive, &ba_name, hv, hv, device, dtype)?,
+        )
+    };
     let out_proj = load_qlinear(archive, &format!("{blk}.ssm_out.weight"), device, dtype)?;
     let conv_weight = load_dense(archive, &format!("{blk}.ssm_conv1d.weight"), device, dtype)?;
     // GGUF stores `ssm_a` = -exp(A_log), so A_log = (-ssm_a).log() in F32.
@@ -528,6 +613,7 @@ fn load_mtp_head(
         &format!("{blk}.hc_attn_down.weight"),
         &format!("{blk}.hc_attn_up.weight"),
         Some(&format!("{blk}.hc_attn_inject.weight")),
+        Some(&format!("{blk}.hc_attn_down_inject.weight")),
         cfg,
         device,
         dtype,
@@ -538,6 +624,7 @@ fn load_mtp_head(
         &format!("{blk}.hc_ffn_down.weight"),
         &format!("{blk}.hc_ffn_up.weight"),
         Some(&format!("{blk}.hc_ffn_inject.weight")),
+        Some(&format!("{blk}.hc_ffn_down_inject.weight")),
         cfg,
         device,
         dtype,
@@ -561,6 +648,7 @@ fn load_mtp_head(
         &format!("{blk}.nextn.hc_head_norm.weight"),
         &format!("{blk}.nextn.hc_head_down.weight"),
         &format!("{blk}.nextn.hc_head_up.weight"),
+        None,
         None,
         cfg,
         device,
@@ -615,7 +703,7 @@ pub fn load_qwen4_exp_from_archive(
             21 => Some(candle_core::quantized::GgmlDType::IQ3_S),
             22 => Some(candle_core::quantized::GgmlDType::IQ2_S),
             23 => Some(candle_core::quantized::GgmlDType::IQ4XS),
-            39 => Some(candle_core::quantized::GgmlDType::Q2_0),
+            42 => Some(candle_core::quantized::GgmlDType::Q2_0),
             _ => None,
         };
         if let Some(qdt) = host_iq_dtype {
@@ -648,6 +736,7 @@ pub fn load_qwen4_exp_from_archive(
         "output_hc_norm.weight",
         "output_hc_down.weight",
         "output_hc_up.weight",
+        None,
         None,
         &cfg,
         device,
@@ -683,6 +772,7 @@ pub fn load_qwen4_exp_from_archive(
             &format!("{blk}.hc_attn_down.weight"),
             &format!("{blk}.hc_attn_up.weight"),
             Some(&format!("{blk}.hc_attn_inject.weight")),
+            Some(&format!("{blk}.hc_attn_down_inject.weight")),
             &cfg,
             device,
             dtype,
@@ -693,6 +783,7 @@ pub fn load_qwen4_exp_from_archive(
             &format!("{blk}.hc_ffn_down.weight"),
             &format!("{blk}.hc_ffn_up.weight"),
             Some(&format!("{blk}.hc_ffn_inject.weight")),
+            Some(&format!("{blk}.hc_ffn_down_inject.weight")),
             &cfg,
             device,
             dtype,

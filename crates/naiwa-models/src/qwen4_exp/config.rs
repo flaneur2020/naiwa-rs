@@ -125,7 +125,22 @@ impl Qwen4ExpConfig {
         let usize_at = |suffix: &str| metadata_usize(archive, &key(suffix));
 
         let head_dim = usize_at("attention.key_length")?;
-        let num_hidden_layers = usize_at("block_count")?;
+        let raw_block_count = usize_at("block_count")?;
+        let nextn = metadata_usize(archive, &key("nextn_predict_layers")).unwrap_or(0);
+        // Unsloth Qwen4-35B-A3B packs the MTP layer inside `block_count` (`blk.40` of 41), whereas
+        // external MTP sidecars (e.g. Flash-Next `--mmproj mtp-component.gguf` or trunk40 + MTP)
+        // place the MTP block right after `block_count` (`blk.48` / `blk.40`).
+        let (num_hidden_layers, mtp_block_idx) = if nextn > 0
+            && raw_block_count > nextn
+            && archive.contains_tensor(&format!("blk.{}.nextn.eh_proj.weight", raw_block_count - 1))
+        {
+            (raw_block_count - nextn, Some(raw_block_count - 1))
+        } else {
+            (
+                raw_block_count,
+                detect_external_mtp_block(archive, raw_block_count, nextn),
+            )
+        };
         let hidden_size = usize_at("embedding_length")?;
         let num_attention_heads = usize_at("attention.head_count")?;
         let num_key_value_heads = usize_at("attention.head_count_kv")?;
@@ -135,13 +150,14 @@ impl Qwen4ExpConfig {
         let rotary_dim = usize_at("rope.dimension_count")?;
 
         let compress_ratios = u64_array(archive, &key("attention.compress_ratios"))?;
-        if compress_ratios.len() != num_hidden_layers {
+        if compress_ratios.len() != num_hidden_layers && compress_ratios.len() != raw_block_count {
             bail!(
-                "GGUF lists {} compress ratios for {num_hidden_layers} layers",
+                "GGUF lists {} compress ratios for {num_hidden_layers} trunk ({raw_block_count} total) layers",
                 compress_ratios.len()
             );
         }
-        let layer_types: Vec<LayerType> = compress_ratios
+        let trunk_ratios = &compress_ratios[..num_hidden_layers];
+        let layer_types: Vec<LayerType> = trunk_ratios
             .iter()
             .map(|&r| {
                 if r > 0 {
@@ -151,7 +167,7 @@ impl Qwen4ExpConfig {
                 }
             })
             .collect();
-        let compress_ratio = compress_ratios.iter().copied().max().unwrap_or(0) as usize;
+        let compress_ratio = trunk_ratios.iter().copied().max().unwrap_or(0) as usize;
 
         let qsa = QsaConfig {
             n_heads: usize_at("attention.indexer.head_count")?,
@@ -229,7 +245,9 @@ impl Qwen4ExpConfig {
             let heads_per_ngram = usize_at("ple.heads_per_ngram")?;
             let row_dim = usize_at("embedding_length_per_layer_input")?;
             let conv_kernel_size = usize_at("ple.conv_kernel")?;
-            let eos = usize_at("ple.eos_token_id")? as u32;
+            let eos = usize_at("ple.eos_token_id")
+                .or_else(|_| metadata_usize(archive, "tokenizer.ggml.eos_token_id"))?
+                as u32;
             let hash = PleHashConstants {
                 layer_multipliers: u64_array(archive, &key("ple.layer_multipliers"))?,
                 head_vocab_sizes: u64_array(archive, &key("ple.head_vocab_sizes"))?,
@@ -256,7 +274,6 @@ impl Qwen4ExpConfig {
             (None, eos)
         };
 
-        let mtp_block_idx = detect_mtp_block(archive, num_hidden_layers);
         let mtp_num_experts = if archive.metadata_value(&key("mtp.expert_count")).is_some() {
             metadata_usize(archive, &key("mtp.expert_count"))?
         } else {
@@ -308,9 +325,12 @@ impl Qwen4ExpConfig {
     }
 }
 
-fn detect_mtp_block(archive: &GgufArchive, num_layers: usize) -> Option<usize> {
-    let nextn = metadata_usize(archive, &format!("{ARCHITECTURE}.nextn_predict_layers")).ok()?;
-    (1..=nextn).rev().find_map(|offset| {
+fn detect_external_mtp_block(
+    archive: &GgufArchive,
+    num_layers: usize,
+    nextn: usize,
+) -> Option<usize> {
+    (1..=nextn.max(1)).rev().find_map(|offset| {
         let candidate = num_layers + offset - 1;
         archive
             .contains_tensor(&format!("blk.{candidate}.nextn.eh_proj.weight"))

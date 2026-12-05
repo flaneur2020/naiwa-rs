@@ -233,6 +233,9 @@ impl MoEExperts {
         let Some(act_code) = self.act.cuda_code() else {
             return Ok(None);
         };
+        if self.gate.dtype() != self.up.dtype() {
+            return Ok(None);
+        }
         let ids_u32 = ids2d.flatten_all()?.to_dtype(DType::U32)?.contiguous()?;
         let w_f32 = w2d.flatten_all()?.to_dtype(DType::F32)?.contiguous()?;
         let (ids_s, ids_l) = ids_u32.storage_and_layout();

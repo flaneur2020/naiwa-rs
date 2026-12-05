@@ -587,6 +587,51 @@ impl GgufArchive {
             device,
         )
     }
+
+    /// Load a contiguous row range `[row_start, row_start + row_count)` from a 2D GGUF tensor
+    /// (`[rows, cols]`) as a `QTensor` without dequantizing or re-quantizing.
+    ///
+    /// Every GGML quantization format packs blocks strictly along the inner dimension (`cols`),
+    /// so each row is byte-aligned (`cols / block_size * type_size` bytes).
+    pub fn load_qtensor_rows(
+        &self,
+        name: &str,
+        row_start: usize,
+        row_count: usize,
+        device: &Device,
+    ) -> Result<QTensor> {
+        let data = self.tensor_data(name)?;
+        let info = data.info();
+        if self.shards[info.shard_index].endian != GgufEndian::Little {
+            candle_core::bail!("big-endian GGUF tensor loading is not supported");
+        }
+        if info.shape.len() != 2 {
+            candle_core::bail!(
+                "load_qtensor_rows requires a 2D tensor for `{name}`, got shape {:?}",
+                info.shape
+            );
+        }
+        let (rows, cols) = (info.shape[0], info.shape[1]);
+        let row_end = row_start.checked_add(row_count).ok_or_else(|| {
+            Error::msg(format!("row range overflow for `{name}`"))
+        })?;
+        if row_count == 0 || row_end > rows {
+            candle_core::bail!(
+                "invalid row range {row_start}..{row_end} for `{name}` with {rows} rows"
+            );
+        }
+        let dtype = info.dtype.candle_dtype()?;
+        let bytes = data.bytes();
+        if !bytes.len().is_multiple_of(rows) {
+            candle_core::bail!(
+                "GGUF tensor `{name}` byte length {} is not divisible by {rows} rows",
+                bytes.len()
+            );
+        }
+        let row_bytes = bytes.len() / rows;
+        let slice = &bytes[row_start * row_bytes..row_end * row_bytes];
+        qtensor_from_gguf_data(dtype, slice, vec![row_count, cols], device)
+    }
 }
 
 pub(super) fn qtensor_from_gguf_data(
@@ -2187,5 +2232,34 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn load_qtensor_rows_slices_2d_quantized_tensor() {
+        // 6 rows x 32 cols in Q8_0 (34 bytes per 32-element block => 34 bytes per row).
+        let vals: Vec<f32> = (0..6 * 32).map(|i| ((i as f32) * 0.13).sin()).collect();
+        let full_t = candle_core::Tensor::from_vec(vals, (6, 32), &Device::Cpu).unwrap();
+        let qt = QTensor::quantize(&full_t, GgmlDType::Q8_0).unwrap();
+        let raw_bytes = qt.data().unwrap().into_owned();
+        let file = write_test_gguf(
+            &base_metadata(),
+            &[TestTensor {
+                name: "merged.weight",
+                shape: vec![6, 32],
+                dtype: 8, // Q8_0
+                data: raw_bytes,
+                offset: None,
+            }],
+            DEFAULT_ALIGNMENT,
+        );
+        let archive = GgufArchive::open_file(file.path()).unwrap();
+        let full = archive.load_qtensor("merged.weight", &Device::Cpu).unwrap().dequantize(&Device::Cpu).unwrap();
+        let top = archive.load_qtensor_rows("merged.weight", 0, 4, &Device::Cpu).unwrap().dequantize(&Device::Cpu).unwrap();
+        let bot = archive.load_qtensor_rows("merged.weight", 4, 2, &Device::Cpu).unwrap().dequantize(&Device::Cpu).unwrap();
+        assert_eq!(top.dims(), &[4, 32]);
+        assert_eq!(bot.dims(), &[2, 32]);
+        assert_eq!(top.to_vec2::<f32>().unwrap(), full.narrow(0, 0, 4).unwrap().to_vec2::<f32>().unwrap());
+        assert_eq!(bot.to_vec2::<f32>().unwrap(), full.narrow(0, 4, 2).unwrap().to_vec2::<f32>().unwrap());
+        assert!(archive.load_qtensor_rows("merged.weight", 5, 2, &Device::Cpu).is_err());
     }
 }

@@ -106,6 +106,7 @@ pub async fn run_serve(
         prefix_cache_n: runtime.prefix_cache_n,
         prompt_step_ceiling: Some(prompt_ceiling),
         kv_offload: kv_offload_cfg,
+        max_model_len: model_opts.source.max_model_len,
     };
 
     let engine = EngineHandle::spawn(

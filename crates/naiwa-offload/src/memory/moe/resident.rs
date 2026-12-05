@@ -114,11 +114,19 @@ pub fn build(
 /// candle's own quantizer has no Q2_0 arm (its block type is built from GGUF data only), so the packing
 /// is done here; every other dtype would be `QTensor::quantize`.
 fn requantize_one(bytes: &[u8], src_dtype: GgmlDType, out: usize, inn: usize) -> Result<Vec<u8>> {
-    let storage = QStorage::from_data(Cow::Borrowed(bytes), &Device::Cpu, src_dtype)?;
-    let block = QTensor::new(storage, (out, inn))?;
-    let dense: Tensor = block.dequantize(&Device::Cpu)?;
-    let dense = dense.to_dtype(candle_core::DType::F32)?.flatten_all()?;
-    let dense = dense.to_vec1::<f32>()?;
+    let dense = if naiwa_quant::gguf::dequant::is_fork_iq(src_dtype) {
+        let mut buf = vec![0f32; out * inn];
+        naiwa_quant::gguf::dequant::dequantize(bytes, src_dtype, &mut buf)?;
+        buf
+    } else {
+        let storage = QStorage::from_data(Cow::Borrowed(bytes), &Device::Cpu, src_dtype)?;
+        let block = QTensor::new(storage, (out, inn))?;
+        let dense: Tensor = block.dequantize(&Device::Cpu)?;
+        dense
+            .to_dtype(candle_core::DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?
+    };
     let mut packed = vec![0u8; dense.len() / QK2_0 * Q2_0_BYTES];
     quantize_q2_0(&dense, &mut packed);
     Ok(packed)
@@ -130,6 +138,10 @@ fn requantize(src: &QTensor, device: &Device) -> Result<Arc<QTensor>> {
     let (num_experts, out, inn) = src.shape().dims3()?;
     let src_dtype = src.dtype();
     let src_bytes = src.data()?;
+    if src_dtype == GgmlDType::Q2_0 {
+        let storage = naiwa_quant::gguf::q2_0::storage_for_device(&src_bytes, device)?;
+        return Ok(Arc::new(QTensor::new(storage, Shape::from_dims(&[num_experts, out, inn]))?));
+    }
     let src_stride = src.storage_size_in_bytes() / num_experts;
     if src_bytes.len() != src_stride * num_experts {
         candle_core::bail!(

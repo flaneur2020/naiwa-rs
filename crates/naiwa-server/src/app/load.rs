@@ -245,7 +245,8 @@ pub fn load_model(
             model_opts.lookahead_swaps,
             !model_opts.no_lookahead,
             profile.clone(),
-        );
+        )
+        .with_num_layers(cfg.num_hidden_layers);
         if let Some(prof) = &profile {
             let cache_bytes = (cache_gb * 1024.0 * 1024.0 * 1024.0) as u64;
             let planned = prof.plan_layer_slots(

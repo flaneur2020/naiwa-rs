@@ -46,6 +46,8 @@ pub struct EngineConfig {
     pub prompt_step_ceiling: Option<Arc<AtomicUsize>>,
     /// Optional host-RAM sparse KV offload configuration (`--kv-offload`).
     pub kv_offload: Option<KvOffloadConfig>,
+    /// Optional runtime context length cap (`--max-model-len`).
+    pub max_model_len: Option<usize>,
 }
 
 impl Default for EngineConfig {
@@ -62,6 +64,7 @@ impl Default for EngineConfig {
             prefix_cache_n: 0,
             prompt_step_ceiling: None,
             kv_offload: None,
+            max_model_len: None,
         }
     }
 }
@@ -217,7 +220,11 @@ impl EngineHandle {
         if cfg.mtp.is_some() && !model.has_mtp() {
             anyhow::bail!("MTP enabled in EngineConfig, but model has no loaded MTP head");
         }
-        let max_model_len = model.config().max_position_embeddings;
+        let max_model_len = cfg
+            .max_model_len
+            .map_or(model.config().max_position_embeddings, |cap| {
+                cap.min(model.config().max_position_embeddings)
+            });
         let mtp_lanes = cfg.mtp.as_ref().map_or(1, |m| (m.n_predict + 1).max(2));
         let cache = HybridCache::new_with_options(
             model.config(),

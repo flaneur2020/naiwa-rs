@@ -131,9 +131,10 @@ impl PrefillStream {
         { let _g = self.borrow_gate.lock_access(); self.borrow_gate.set_borrowed(true); }
         let base = slab.base()?;
         self.copy.handoff(DmaLane::Compute)?;
+        let zeroed = loaned.min(slab.bytes());
         #[cfg(feature = "cuda")]
-        unsafe { self.copy.zero(DmaLane::Copy, base, loaned.max(650usize << 20).min(slab.bytes()))?; }
-        let emptied = cache.empty_range(base, base + loaned as u64);
+        unsafe { self.copy.zero(DmaLane::Copy, base, zeroed)?; }
+        let emptied = cache.empty_range(base, base + zeroed as u64);
         self.copy.sync(DmaLane::Copy)?;
         crate::dbg_note("prefill_borrow", &format!("chunk: borrowed {:.0} MiB of the pool in {stride} range(s), {emptied} slots emptied", mib(loaned)));
         Ok(())
