@@ -9,6 +9,7 @@ rust-version.workspace = true
 [dependencies]
 anyhow.workspace = true
 candle-core.workspace = true
+half.workspace = true
 minijinja.workspace = true
 naiwa-attn.workspace = true
 naiwa-dflash2.workspace = true

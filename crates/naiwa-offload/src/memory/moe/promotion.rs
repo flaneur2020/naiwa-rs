@@ -86,16 +86,31 @@ impl CachedLayer {
                     .min_by_key(|(slot, s)| {
                         let v_ex = s.expert.unwrap();
                         let v_hits = st.hit_counts.get(v_ex).copied().unwrap_or(0);
-                        (s.last_use > 0, v_hits, s.last_use, *slot)
+                        // Profile-seeded slots are filled in descending frequency rank (slot 0 =
+                        // hottest), so break ties by Reverse(*slot) to evict the coldest tail first.
+                        (s.last_use > 0, v_hits, s.last_use, std::cmp::Reverse(*slot))
                     })
                     .map(|(slot, s)| {
                         let v_ex = s.expert.unwrap();
                         let v_hits = st.hit_counts.get(v_ex).copied().unwrap_or(0);
                         (slot, s.last_use, v_hits)
                     });
-                let is_cold_victim = empty.is_some() || victim.is_some_and(|(_, lu, _)| lu == 0);
-                let eff_cap = if is_cold_victim { cold_cap } else { cap };
-                let eff_min_hits = if is_cold_victim { 1 } else { min_sightings };
+                let is_empty_slot = empty.is_some();
+                let is_cold_victim = is_empty_slot || victim.is_some_and(|(_, lu, _)| lu == 0);
+                let eff_cap = if is_empty_slot {
+                    cold_cap
+                } else if is_cold_victim {
+                    cap.max(2)
+                } else {
+                    cap
+                };
+                let eff_min_hits = if is_empty_slot {
+                    1
+                } else if is_cold_victim {
+                    2
+                } else {
+                    min_sightings
+                };
                 if promoted >= eff_cap {
                     break;
                 }

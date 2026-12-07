@@ -34,10 +34,27 @@ impl PostStep {
         unique_miss_ids: &[i32],
         enable_promotions: bool,
     ) -> Result<()> {
+        let need_promote = enable_promotions && !unique_miss_ids.is_empty();
+        // Skip eager background D2H mirroring while the GPU KV resident pool has plenty of free
+        // slots (> 64 pages = 256 tokens): no eviction is imminent, so avoiding per-step D2H
+        // eliminates 10x compute->copy handoffs and host wait barriers per decode cycle. Any
+        // unmirrored pages are mirrored lazily before eviction or in batched chunks on prefix
+        // snapshot.
+        let free_slots = inner
+            .layers
+            .get(layer_idx)
+            .and_then(|l| l.as_ref())
+            .map(|l| l.table.free_slot_count())
+            .unwrap_or(0);
+        let need_mirror = !completed_pages.is_empty() && free_slots <= 64;
+        if !need_promote && !need_mirror {
+            return Ok(());
+        }
+
         inner.pool.dma.handoff(DmaLane::Compute)?;
         let pb = inner.pool.page_bytes;
 
-        if enable_promotions && !unique_miss_ids.is_empty() {
+        if need_promote {
             let KvOffloadInner { pool, layers, .. } = inner;
             let layer = layers[layer_idx]
                 .as_mut()
@@ -60,7 +77,7 @@ impl PostStep {
             }
         }
 
-        if !completed_pages.is_empty() {
+        if need_mirror {
             Self::drain_pending_d2h(inner)?;
             let chunks = completed_pages.chunks(D2H_RX_PAGES);
             let num_chunks = chunks.len();

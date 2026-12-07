@@ -58,6 +58,11 @@ impl PageSlotTable {
     }
 
     #[inline]
+    pub(crate) fn free_slot_count(&self) -> usize {
+        self.free_slots.len()
+    }
+
+    #[inline]
     pub(crate) fn host_slot_table(&self) -> &[i32] {
         &self.host_slot_of
     }

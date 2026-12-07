@@ -1588,6 +1588,7 @@ version = "0.9.4"
 dependencies = [
  "anyhow",
  "candle-core",
+ "half",
  "minijinja",
  "naiwa-attn",
  "naiwa-dflash2",

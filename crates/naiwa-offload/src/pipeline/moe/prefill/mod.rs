@@ -441,9 +441,10 @@ impl PrefillStreams {
     }
 
     pub fn plan_after_kv(&self) -> Option<usize> {
-        // Reserve 256 MiB for lazy cuBLAS/MMQ/MoE scratch workspaces allocated on the first
-        // forward pass so the first prefill chunk never over-commits above actual runtime free VRAM.
-        let chunk = self.plan_inner(256 << 20, "post-kv")?;
+        // Reserve 160 MiB for lazy cuBLAS/MMQ/MoE scratch workspaces allocated on the first
+        // forward pass (measured ~114 MiB on RTX 4070) so the first prefill chunk never
+        // over-commits above actual runtime free VRAM without unnecessarily halving 1024 -> 512.
+        let chunk = self.plan_inner(160 << 20, "post-kv")?;
         info!("prefill: post-KV prompt step capped at {chunk} tokens");
         Some(chunk)
     }

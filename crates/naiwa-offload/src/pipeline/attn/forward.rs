@@ -7,7 +7,7 @@ use naiwa_attn::PagedAttnMeta;
 use super::cache::KvOffloadCache;
 use super::stages::{PostStep, PrepareWrite, PreparedKvStep, StageMiss, StagedMissBatch};
 
-const DECODE_FAST_MAX_TOKENS: usize = 4;
+const DECODE_FAST_MAX_TOKENS: usize = 8;
 const PREFILL_TILE_TOKENS: usize = 32;
 
 pub struct AttnOffloadRequest<'a> {
@@ -121,6 +121,41 @@ pub fn forward<C>(
     project_qkv: impl FnOnce() -> Result<(Tensor, Tensor, Tensor, C)>,
 ) -> Result<(Tensor, C)> {
     let prep = PrepareWrite::submit(&mut cache.lock_inner(), req.layer_idx, req.meta)?;
+    if prep.all_resident {
+        let (q_tok, k_tok, v_tok, carry) = project_qkv()?;
+        unsafe { kernels::kv_write_paged4_raw(&k_tok, &v_tok, prep.write_slots_4_dev, &prep.gpu_pool)? };
+        let max_items_hint = if req.dense_mode {
+            req.meta.max_context_len.max(1)
+        } else {
+            req.shape.topk * req.shape.ratio + req.shape.ratio - 1
+        };
+        let y_tok = kernels::qsa_attention_resident(kernels::QsaResidentAttnArgs {
+            q: &q_tok,
+            kv_pool: &prep.gpu_pool,
+            layout: req.layout,
+            paged: &req.paged,
+            selected: req.selected,
+            n_selected: req.n_selected,
+            gpu_slot_of: &prep.gpu_slot_of,
+            topk: req.shape.topk,
+            ratio: req.shape.ratio,
+            n_kv_heads: req.num_kv_heads,
+            max_items_hint,
+            scale: req.softmax_scale,
+        })?;
+        let approx_blocks = if req.dense_mode {
+            req.meta.max_context_len / req.shape.ratio
+        } else {
+            req.shape.topk.min(req.meta.max_context_len / req.shape.ratio)
+        };
+        cache
+            .stats()
+            .hits
+            .fetch_add((req.n_tokens * approx_blocks) as u64, std::sync::atomic::Ordering::Relaxed);
+        PostStep::submit(&mut cache.lock_inner(), req.layer_idx, &prep.completed_pages, &[], false)?;
+        return Ok((y_tok, carry));
+    }
+
     let runner = TileRunner::new(cache, req, &prep);
     let early = (req.n_tokens <= DECODE_FAST_MAX_TOKENS)
         .then(|| runner.partition(0, req.n_tokens))

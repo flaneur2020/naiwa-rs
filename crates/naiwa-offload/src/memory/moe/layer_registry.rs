@@ -52,7 +52,10 @@ impl Layers {
     pub(crate) fn empty_range(&self, base: u64, end: u64) -> usize {
         let layers = self.all();
         let mut ledger = self.lent.lock().unwrap();
-        ledger.clear();
+        // Do NOT clear `ledger` here: multi-chunk prefill calls `empty_range` on every chunk,
+        // and chunks 2..N see the already-emptied slots (`slot.expert == None`). Clearing here
+        // wiped out all ~960 displaced hot experts from chunk 1 so `refill_lent()` never refilled
+        // them on decode! `refill_lent()` drains `ledger` via `mem::take` once decode resumes.
         let mut held: Vec<(usize, usize, SlotHandle)> = Vec::new();
         let mut skipped = 0usize;
         for (li, layer) in layers.iter().enumerate() {

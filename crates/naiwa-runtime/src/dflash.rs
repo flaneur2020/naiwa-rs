@@ -9,9 +9,11 @@ use naiwa_dflash2::{DFlash2DraftModel, DFlash2KvCache};
 use naiwa_models::Qwen4ExpModel;
 
 use crate::mtp::VerifyOutcome;
-use crate::sampler::{logits_to_filtered_probs, Sampler};
+#[cfg(feature = "cuda")]
+use crate::sampler::filtered_probs_from_candidates;
+use crate::sampler::{logits_to_filtered_probs, logits_to_filtered_probs_bf16, Sampler};
 
-const DEFAULT_DFLASH_VOCAB: usize = 131_072;
+const DEFAULT_DFLASH_VOCAB: usize = 65_536;
 const SPECIAL_TOKEN_FLOOR: u32 = 248_000;
 
 fn env_dflash_vocab_override() -> Option<usize> {
@@ -196,16 +198,65 @@ pub fn dflash_verify_block(
     }
 
     // Stochastic rejection sampling (greedy draft proposal -> point-mass q(d) = 1.0 -> accept w.p. p_target(d)).
-    let logits_f32 = logits.to_dtype(DType::F32)?.to_vec2::<f32>()?;
     let params = sampler.params().clone();
+    let row_probs: Vec<Vec<(u32, f32)>> = {
+        #[cfg(feature = "cuda")]
+        let gpu_topk = if logits.device().is_cuda()
+            && params.top_k > 0
+            && params.top_k <= 32
+            && logits.dim(1)? <= 262_144
+        {
+            let eff_k = params.top_k.min(logits.dim(1)?);
+            let (ids, vals) = topk_candidates(logits, eff_k)?;
+            let rows = k + 1;
+            let mut out = Vec::with_capacity(rows);
+            for r in 0..rows {
+                let cands: Vec<(u32, f32)> = (0..eff_k)
+                    .map(|j| (ids[r * eff_k + j], vals[r * eff_k + j]))
+                    .collect();
+                out.push(filtered_probs_from_candidates(
+                    cands,
+                    params.temperature,
+                    params.top_k,
+                    params.top_p,
+                ));
+            }
+            Some(out)
+        } else {
+            None
+        };
+        #[cfg(not(feature = "cuda"))]
+        let gpu_topk: Option<Vec<Vec<(u32, f32)>>> = None;
+
+        if let Some(out) = gpu_topk {
+            out
+        } else if logits.dtype() == DType::BF16 {
+            let logits_bf16 = logits.to_vec2::<half::bf16>()?;
+            logits_bf16
+                .iter()
+                .map(|row| {
+                    logits_to_filtered_probs_bf16(
+                        row,
+                        params.temperature,
+                        params.top_k,
+                        params.top_p,
+                    )
+                })
+                .collect()
+        } else {
+            let logits_f32 = logits.to_dtype(DType::F32)?.to_vec2::<f32>()?;
+            logits_f32
+                .iter()
+                .map(|row| {
+                    logits_to_filtered_probs(row, params.temperature, params.top_k, params.top_p)
+                })
+                .collect()
+        }
+    };
+
     let mut accepted_drafts = Vec::with_capacity(k);
     for (i, &d_tok) in drafts.iter().enumerate() {
-        let pairs = logits_to_filtered_probs(
-            &logits_f32[i],
-            params.temperature,
-            params.top_k,
-            params.top_p,
-        );
+        let pairs = &row_probs[i];
         let p_t = pairs
             .iter()
             .find(|&&(id, _)| id == d_tok)
@@ -215,11 +266,12 @@ pub fn dflash_verify_block(
         } else {
             // Residual distribution max(0, p_target - 1_{id == d_tok}) simply zeros d_tok and renormalizes.
             let residual: Vec<(u32, f32)> = pairs
-                .into_iter()
+                .iter()
+                .copied()
                 .filter(|&(id, p)| id != d_tok && p > 0.0)
                 .collect();
             let bonus_token = if residual.is_empty() {
-                sampler.sample_from_f32(&logits_f32[i])
+                pairs.first().map_or(d_tok, |&(id, _)| id)
             } else {
                 let sum: f32 = residual.iter().map(|(_, p)| *p).sum::<f32>().max(1e-30);
                 let u = sampler.next_uniform();
@@ -243,7 +295,7 @@ pub fn dflash_verify_block(
             });
         }
     }
-    let bonus_token = sampler.sample_from_f32(&logits_f32[k]);
+    let bonus_token = sample_categorical_with_sampler(&row_probs[k], sampler);
     let keep_rows = k + 1;
     Ok(VerifyOutcome {
         accepted_drafts,
@@ -251,4 +303,16 @@ pub fn dflash_verify_block(
         bonus_token,
         keep_rows,
     })
+}
+
+fn sample_categorical_with_sampler(probs: &[(u32, f32)], sampler: &mut Sampler) -> u32 {
+    let u = sampler.next_uniform();
+    let mut acc = 0.0f32;
+    for &(id, p) in probs {
+        acc += p;
+        if u <= acc {
+            return id;
+        }
+    }
+    probs.first().map_or(0, |&(id, _)| id)
 }

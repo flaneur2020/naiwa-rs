@@ -49,14 +49,20 @@ impl CachedExperts {
             );
         }
         if num_tokens > threshold {
-            let ids_vec = topk_ids.flatten_all()?.to_vec1::<u32>()?;
-            {
-                let mut st = layer.cache.state.lock().unwrap();
-                for &id in &ids_vec { st.hit_counts[id as usize] += 1; }
-            }
-            if !crate::config::runtime().no_prefill_fill && !Slab::borrowing() {
-                if let Some(next) = layer.cache.layers.get(layer.weights.layer + 1) { next.spawn_fill(); }
-                layer.spawn_fill();
+            // Only accumulate prefill routing counts when `spawn_fill` is active (non-borrowing).
+            // During borrowing `--prefill-stream`, adding thousands of prompt tokens into
+            // `hit_counts` locks out decode-time LFU promotion and disables cold single-row CPU
+            // absorption (`max_hits < 3`) for the remainder of the session.
+            if !Slab::borrowing() {
+                let ids_vec = topk_ids.flatten_all()?.to_vec1::<u32>()?;
+                {
+                    let mut st = layer.cache.state.lock().unwrap();
+                    for &id in &ids_vec { st.hit_counts[id as usize] += 1; }
+                }
+                if !crate::config::runtime().no_prefill_fill {
+                    if let Some(next) = layer.cache.layers.get(layer.weights.layer + 1) { next.spawn_fill(); }
+                    layer.spawn_fill();
+                }
             }
             let out = if let Some(ps) = &self.prefill {
                 if let Some(out) = ps.forward(layer.weights.layer, xs, &topk_weights, topk_ids)? {

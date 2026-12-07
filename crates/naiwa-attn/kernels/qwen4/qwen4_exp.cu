@@ -999,49 +999,101 @@ static __global__ void __launch_bounds__(Q4_ATTN_WARPS * 32) q4_qsa_attention_ke
     }
   }
 
+  __shared__ uint4 sm_k[Q4_ATTN_ITEMS][Q4_ATTN_HEAD_DIM / 8];
+  __shared__ uint2 sm_v[Q4_ATTN_HEAD_DIM];
+  const int tid = threadIdx.x;
+
   const size_t head_stride_fi = (size_t)pg.block_size * Q4_ATTN_HEAD_DIM;
   for (int it0 = begin; it0 < end; it0 += Q4_ATTN_ITEMS) {
-    // Resolve and load a batch of items up front so the dependent loads overlap
-    const T *kp[Q4_ATTN_ITEMS];
-    const T *vp[Q4_ATTN_ITEMS];
-#pragma unroll
-    for (int j = 0; j < Q4_ATTN_ITEMS; ++j) {
-      const int it = min(it0 + j, end - 1);
-      int p;
-      if (it < n_block_items) {
-        p = selected[(size_t)t * topk + it / ratio] * ratio + it % ratio;
-      } else {
-        p = tail_start + (it - n_block_items);
-      }
-      const int blk = pg.block_tables[(size_t)seq * pg.max_blocks_per_seq +
-                                      p / pg.block_size];
-      const int off = p % pg.block_size;
-      const size_t head_base = (size_t)blk * n_kv_heads + g;
-      if (flashinfer_layout) {
-        const size_t base = head_base * head_stride_fi +
-                            (size_t)off * Q4_ATTN_HEAD_DIM + lane * 8;
-        kp[j] = k_cache + base;
-        vp[j] = v_cache + base;
-      } else {
-        kp[j] =
-            k_cache +
-            (head_base * (Q4_ATTN_HEAD_DIM / 8) + lane) * pg.block_size * 8 +
-            (size_t)off * 8;
-        vp[j] = v_cache +
-                (head_base * Q4_ATTN_HEAD_DIM + lane * 8) * pg.block_size + off;
-      }
-    }
     float kf[Q4_ATTN_ITEMS][8];
     float vf[Q4_ATTN_ITEMS][8];
+    const bool fast_qsa4 = !flashinfer_layout && (sizeof(T) == 2) &&
+                           (ratio == Q4_ATTN_ITEMS) &&
+                           ((pg.block_size & 3) == 0) &&
+                           ((it0 & 3) == 0) &&
+                           (it0 + Q4_ATTN_ITEMS <= n_block_items);
+    if (fast_qsa4) {
+      const int p0 = selected[(size_t)t * topk + (it0 >> 2)] * Q4_ATTN_ITEMS;
+      const int blk = pg.block_tables[(size_t)seq * pg.max_blocks_per_seq +
+                                      p0 / pg.block_size];
+      const int off0 = p0 % pg.block_size;
+      const size_t head_base = (size_t)blk * n_kv_heads + g;
+
+      // Cooperative load across all 128 threads (4 warps):
+      // K: 128 x 16B coalesced uint4 loads (4 consecutive off0..off0+3 = 64B line).
+      const int d_grp = tid >> 2;
+      const int j_k = tid & 3;
+      const T *k_src =
+          k_cache +
+          (head_base * (Q4_ATTN_HEAD_DIM / 8) + d_grp) * pg.block_size * 8 +
+          (size_t)(off0 + j_k) * 8;
+      sm_k[j_k][d_grp] = *reinterpret_cast<const uint4 *>(k_src);
+
+      // V: 256 x 8B coalesced uint2 loads along contiguous off0..off0+3 (16x fewer loads!).
+      const size_t v_base =
+          head_base * Q4_ATTN_HEAD_DIM * pg.block_size + off0;
+      sm_v[tid] = *reinterpret_cast<const uint2 *>(
+          v_cache + v_base + (size_t)tid * pg.block_size);
+      sm_v[tid + 128] = *reinterpret_cast<const uint2 *>(
+          v_cache + v_base + (size_t)(tid + 128) * pg.block_size);
+      __syncthreads();
+
 #pragma unroll
-    for (int j = 0; j < Q4_ATTN_ITEMS; ++j) {
-      q4_load8(kp[j], kf[j]);
-      if (flashinfer_layout) {
-        q4_load8(vp[j], vf[j]);
-      } else {
+      for (int j = 0; j < Q4_ATTN_ITEMS; ++j) {
+        q4_load8(reinterpret_cast<const T *>(&sm_k[j][lane]), kf[j]);
+      }
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-          vf[j][i] = q4_f(vp[j][(size_t)i * pg.block_size]);
+      for (int i = 0; i < 8; ++i) {
+        const uint2 v4 = sm_v[lane * 8 + i];
+        const T *vp4 = reinterpret_cast<const T *>(&v4);
+        vf[0][i] = q4_f(vp4[0]);
+        vf[1][i] = q4_f(vp4[1]);
+        vf[2][i] = q4_f(vp4[2]);
+        vf[3][i] = q4_f(vp4[3]);
+      }
+      __syncthreads();
+    } else {
+      // Resolve and load a batch of items up front so the dependent loads overlap
+      const T *kp[Q4_ATTN_ITEMS];
+      const T *vp[Q4_ATTN_ITEMS];
+#pragma unroll
+      for (int j = 0; j < Q4_ATTN_ITEMS; ++j) {
+        const int it = min(it0 + j, end - 1);
+        int p;
+        if (it < n_block_items) {
+          p = selected[(size_t)t * topk + it / ratio] * ratio + it % ratio;
+        } else {
+          p = tail_start + (it - n_block_items);
+        }
+        const int blk = pg.block_tables[(size_t)seq * pg.max_blocks_per_seq +
+                                        p / pg.block_size];
+        const int off = p % pg.block_size;
+        const size_t head_base = (size_t)blk * n_kv_heads + g;
+        if (flashinfer_layout) {
+          const size_t base = head_base * head_stride_fi +
+                              (size_t)off * Q4_ATTN_HEAD_DIM + lane * 8;
+          kp[j] = k_cache + base;
+          vp[j] = v_cache + base;
+        } else {
+          kp[j] =
+              k_cache +
+              (head_base * (Q4_ATTN_HEAD_DIM / 8) + lane) * pg.block_size * 8 +
+              (size_t)off * 8;
+          vp[j] = v_cache +
+                  (head_base * Q4_ATTN_HEAD_DIM + lane * 8) * pg.block_size +
+                  off;
+        }
+      }
+#pragma unroll
+      for (int j = 0; j < Q4_ATTN_ITEMS; ++j) {
+        q4_load8(kp[j], kf[j]);
+        if (flashinfer_layout) {
+          q4_load8(vp[j], vf[j]);
+        } else {
+#pragma unroll
+          for (int i = 0; i < 8; ++i) {
+            vf[j][i] = q4_f(vp[j][(size_t)i * pg.block_size]);
+          }
         }
       }
     }
@@ -5168,6 +5220,241 @@ extern "C" void naiwa_qwen4_qsa_attention_partial(
   });
 }
 
+// Fast all-resident QSA attention over the interleaved 4-token GPU KV pool (`kv_pool` + `gpu_slot_of`).
+// Skips hit/miss partitioning, host doorbell round-trip, and LSE merge when all pages are GPU-resident.
+// Uses cooperative 128-thread uint4 loads into 4 KB shared memory so all 4 warps share a single
+// coalesced load of each 4-token page's K and V vectors.
+template <typename T>
+static __global__ void __launch_bounds__(Q4_ATTN_WARPS * 32)
+q4_qsa_attention_resident_kernel(
+    const T *__restrict__ q, const T *__restrict__ kv_pool, Q4Tokens l,
+    Q4Paged pg, const int *__restrict__ selected,
+    const int *__restrict__ n_selected, const int *__restrict__ gpu_slot_of,
+    int topk, int ratio, int n_q_heads, int n_kv_heads, int items_per_split,
+    float scale, T *__restrict__ out, float *__restrict__ part_acc,
+    float *__restrict__ part_ml) {
+  const int t = blockIdx.x;
+  const int g = blockIdx.y;
+  const int split = blockIdx.z;
+  const int splits = gridDim.z;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int group = n_q_heads / n_kv_heads;
+
+  int seq;
+  const int pos = q4_pos_of(l, pg, t, seq);
+  int n_block_items = 0;
+  int n_items = 0;
+  int tail_gpu_slot = -1;
+  if (pos >= 0) {
+    const int nb = (pos + 1) / ratio;
+    const int tail_start = nb * ratio;
+    const int tail_len = pos + 1 - tail_start;
+    n_block_items = (selected != nullptr) ? (n_selected[t] * ratio) : tail_start;
+    if (tail_len > 0) {
+      const int tail_page_id = (int)(q4_slot(pg, seq, tail_start) / ratio);
+      tail_gpu_slot = gpu_slot_of[tail_page_id];
+    }
+    n_items = n_block_items + tail_len;
+  }
+  const int begin = split * items_per_split;
+  const int end = min(n_items, begin + items_per_split);
+
+  float qv[Q4_ATTN_MAX_HEADS_PER_WARP][8];
+  float acc[Q4_ATTN_MAX_HEADS_PER_WARP][8];
+  float m[Q4_ATTN_MAX_HEADS_PER_WARP];
+  float s[Q4_ATTN_MAX_HEADS_PER_WARP];
+  int n_heads_here = 0;
+#pragma unroll
+  for (int hh = 0; hh < Q4_ATTN_MAX_HEADS_PER_WARP; ++hh) {
+    const int h = warp + hh * Q4_ATTN_WARPS;
+    m[hh] = -FLT_MAX;
+    s[hh] = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      acc[hh][i] = 0.0f;
+      qv[hh][i] = 0.0f;
+    }
+    if (h < group) {
+      n_heads_here = hh + 1;
+      const int qh = g * group + h;
+      q4_load8(q + ((size_t)t * n_q_heads + qh) * Q4_ATTN_HEAD_DIM + lane * 8,
+               qv[hh]);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        qv[hh][i] *= scale;
+      }
+    }
+  }
+
+  __shared__ uint4 sm_k[Q4_ATTN_ITEMS][Q4_ATTN_HEAD_DIM / 8];
+  __shared__ uint4 sm_v[Q4_ATTN_ITEMS][Q4_ATTN_HEAD_DIM / 8];
+
+  const size_t page_stride = (size_t)2 * n_kv_heads * 4 * Q4_ATTN_HEAD_DIM;
+  const size_t k_head_base = (size_t)g * 4 * Q4_ATTN_HEAD_DIM;
+  const size_t v_head_base = (size_t)(n_kv_heads + g) * 4 * Q4_ATTN_HEAD_DIM;
+  const int j_load = tid >> 5;   // 0..3
+  const int d_load = tid & 31;   // 0..31
+
+  for (int it0 = begin; it0 < end; it0 += Q4_ATTN_ITEMS) {
+    float kf[Q4_ATTN_ITEMS][8];
+    float vf[Q4_ATTN_ITEMS][8];
+    const bool full_page =
+        (sizeof(T) == 2) && (ratio == Q4_ATTN_ITEMS) && ((it0 & 3) == 0) &&
+        (it0 + Q4_ATTN_ITEMS <= n_block_items);
+    if (full_page) {
+      const int blk_idx = (selected != nullptr)
+                              ? selected[(size_t)t * topk + (it0 >> 2)]
+                              : (it0 >> 2);
+      const int page_id = (int)(q4_slot(pg, seq, blk_idx * Q4_ATTN_ITEMS) >> 2);
+      const int slot = gpu_slot_of[page_id];
+      const size_t base = (size_t)slot * page_stride;
+      sm_k[j_load][d_load] = *reinterpret_cast<const uint4 *>(
+          kv_pool + base + k_head_base + (size_t)j_load * Q4_ATTN_HEAD_DIM +
+          d_load * 8);
+      sm_v[j_load][d_load] = *reinterpret_cast<const uint4 *>(
+          kv_pool + base + v_head_base + (size_t)j_load * Q4_ATTN_HEAD_DIM +
+          d_load * 8);
+      __syncthreads();
+#pragma unroll
+      for (int j = 0; j < Q4_ATTN_ITEMS; ++j) {
+        q4_load8(reinterpret_cast<const T *>(&sm_k[j][lane]), kf[j]);
+        q4_load8(reinterpret_cast<const T *>(&sm_v[j][lane]), vf[j]);
+      }
+      __syncthreads();
+    } else {
+      const T *kp[Q4_ATTN_ITEMS];
+      const T *vp[Q4_ATTN_ITEMS];
+#pragma unroll
+      for (int j = 0; j < Q4_ATTN_ITEMS; ++j) {
+        const int it = min(it0 + j, end - 1);
+        int slot;
+        int off;
+        if (it < n_block_items) {
+          const int blk_idx = (selected != nullptr)
+                                  ? selected[(size_t)t * topk + it / ratio]
+                                  : (it / ratio);
+          const int page_id = (int)(q4_slot(pg, seq, blk_idx * ratio) / ratio);
+          slot = gpu_slot_of[page_id];
+          off = it % ratio;
+        } else {
+          slot = tail_gpu_slot;
+          off = it - n_block_items;
+        }
+        const size_t page_base =
+            (size_t)slot * page_stride + (size_t)off * Q4_ATTN_HEAD_DIM + lane * 8;
+        kp[j] = kv_pool + page_base + k_head_base;
+        vp[j] = kv_pool + page_base + v_head_base;
+      }
+#pragma unroll
+      for (int j = 0; j < Q4_ATTN_ITEMS; ++j) {
+        q4_load8(kp[j], kf[j]);
+        q4_load8(vp[j], vf[j]);
+      }
+    }
+
+#pragma unroll
+    for (int hh = 0; hh < Q4_ATTN_MAX_HEADS_PER_WARP; ++hh) {
+      if (hh < n_heads_here) {
+        float dot[Q4_ATTN_ITEMS];
+#pragma unroll
+        for (int j = 0; j < Q4_ATTN_ITEMS; ++j) {
+          dot[j] = 0.0f;
+#pragma unroll
+          for (int i = 0; i < 8; ++i) {
+            dot[j] = fmaf(qv[hh][i], kf[j][i], dot[j]);
+          }
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+#pragma unroll
+          for (int j = 0; j < Q4_ATTN_ITEMS; ++j) {
+            dot[j] += __shfl_xor_sync(0xffffffff, dot[j], o);
+          }
+        }
+        float m_new = m[hh];
+#pragma unroll
+        for (int j = 0; j < Q4_ATTN_ITEMS; ++j) {
+          if (it0 + j < end) {
+            m_new = fmaxf(m_new, dot[j]);
+          }
+        }
+        const float corr = __expf(m[hh] - m_new);
+        float psum = 0.0f;
+        float pj[Q4_ATTN_ITEMS];
+#pragma unroll
+        for (int j = 0; j < Q4_ATTN_ITEMS; ++j) {
+          pj[j] = it0 + j < end ? __expf(dot[j] - m_new) : 0.0f;
+          psum += pj[j];
+        }
+        s[hh] = s[hh] * corr + psum;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          float a = acc[hh][i] * corr;
+#pragma unroll
+          for (int j = 0; j < Q4_ATTN_ITEMS; ++j) {
+            a = fmaf(pj[j], vf[j][i], a);
+          }
+          acc[hh][i] = a;
+        }
+        m[hh] = m_new;
+      }
+    }
+  }
+
+#pragma unroll
+  for (int hh = 0; hh < Q4_ATTN_MAX_HEADS_PER_WARP; ++hh) {
+    if (hh >= n_heads_here) {
+      continue;
+    }
+    const int qh = g * group + warp + hh * Q4_ATTN_WARPS;
+    if (splits == 1) {
+      const float inv = s[hh] > 0.0f ? 1.0f / s[hh] : 0.0f;
+      T *o = out + ((size_t)t * n_q_heads + qh) * Q4_ATTN_HEAD_DIM + lane * 8;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        o[i] = q4_t<T>(acc[hh][i] * inv);
+      }
+    } else {
+      const size_t row = ((size_t)t * n_q_heads + qh) * splits + split;
+      float *a = part_acc + row * Q4_ATTN_HEAD_DIM + lane * 8;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        a[i] = acc[hh][i];
+      }
+      if (lane == 0) {
+        part_ml[row * 2] = m[hh];
+        part_ml[row * 2 + 1] = s[hh];
+      }
+    }
+  }
+}
+
+extern "C" void naiwa_qwen4_qsa_attention_resident(
+    const void *q, const void *kv_pool, Q4Tokens layout, Q4Paged paged,
+    const int *selected, const int *n_selected, const int *gpu_slot_of,
+    int topk, int ratio, int n_tokens, int n_q_heads, int n_kv_heads,
+    int splits, int items_per_split, float scale, void *out, float *part_acc,
+    float *part_ml, int dtype, int64_t stream) {
+  if (n_tokens <= 0 || splits <= 0) {
+    return;
+  }
+  const cudaStream_t s = (cudaStream_t)stream;
+  const dim3 grid(n_tokens, n_kv_heads, splits);
+  Q4_DISPATCH_HALF(dtype, {
+    q4_qsa_attention_resident_kernel<scalar_t><<<grid, Q4_ATTN_WARPS * 32, 0, s>>>(
+        (const scalar_t *)q, (const scalar_t *)kv_pool, layout, paged, selected,
+        n_selected, gpu_slot_of, topk, ratio, n_q_heads, n_kv_heads,
+        items_per_split, scale, (scalar_t *)out, part_acc, part_ml);
+    if (splits > 1) {
+      q4_qsa_attention_reduce_kernel<scalar_t>
+          <<<(size_t)n_tokens * n_q_heads, Q4_ATTN_HEAD_DIM, 0, s>>>(
+              part_acc, part_ml, splits, (scalar_t *)out);
+    }
+  });
+}
+
 extern "C" void naiwa_qwen4_qsa_merge_lse(
     const float *hit_acc, const float *hit_ml, int hit_splits,
     const float *miss_acc, const float *miss_ml, int miss_splits, void *out,
@@ -5394,6 +5681,187 @@ static __global__ void q4_dflash_causal_gqa_kernel(
   }
 }
 
+// GQA-grouped DFlash2 causal attention: 1 CTA per (t, kvh) shares every K/V load across all
+// `GQA` Q-heads in the group (4x lower HBM traffic over the 2048-token sliding window ring).
+template <typename T, int GQA>
+static __global__ void __launch_bounds__(256) q4_dflash_causal_gqa_grouped_kernel(
+    const T *__restrict__ q, const T *__restrict__ k_ctx,
+    const T *__restrict__ v_ctx, const T *__restrict__ k_blk,
+    const T *__restrict__ v_blk, const unsigned int *__restrict__ prefix_len_dev,
+    T *__restrict__ out, int m, int prefix_len_val, int ring_cap,
+    int sliding_window, int n_q_heads, int n_kv_heads, int is_causal,
+    float scale, float v_scale) {
+  constexpr int D = 128;
+  constexpr int NWARPS = 8;
+  const int t = blockIdx.x;
+  const int gqa_chunk = blockIdx.y;
+  const int qh_base = gqa_chunk * GQA;
+  if (t >= m || qh_base + GQA > n_q_heads) return;
+  const int gqa_ratio = n_q_heads / n_kv_heads;
+  const int kvh = qh_base / gqa_ratio;
+
+  const int warp = threadIdx.y; // 0..7
+  const int lane = threadIdx.x; // 0..31
+
+  const int prefix_len =
+      prefix_len_dev != nullptr ? (int)(*prefix_len_dev) : prefix_len_val;
+  const int max_ctx = sliding_window > m ? (sliding_window - m) : 0;
+  int ctx_count = prefix_len < max_ctx ? prefix_len : max_ctx;
+  if (ctx_count > ring_cap) ctx_count = ring_cap;
+  const int ctx_lo = prefix_len - ctx_count;
+  const int blk_end = is_causal ? (t + 1) : m;
+  const int total_kv = ctx_count + blk_end;
+
+  float qr[GQA][4];
+  float mw[GQA];
+  float sw[GQA];
+  float acc[GQA][4];
+#pragma unroll
+  for (int g = 0; g < GQA; ++g) {
+    const int qh = qh_base + g;
+    const T *q_ptr = q + ((size_t)t * n_q_heads + qh) * D + lane * 4;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      qr[g][i] = q4_f(q_ptr[i]) * scale;
+      acc[g][i] = 0.0f;
+    }
+    mw[g] = -FLT_MAX;
+    sw[g] = 0.0f;
+  }
+
+  const T *k_ctx_h = k_ctx + (size_t)kvh * ring_cap * D;
+  const T *v_ctx_h = v_ctx + (size_t)kvh * ring_cap * D;
+
+  int rp = (ctx_lo % ring_cap) + warp;
+  if (rp >= ring_cap) rp -= ring_cap;
+  for (int idx = warp; idx < ctx_count; idx += NWARPS) {
+    const T *kp = k_ctx_h + (size_t)rp * D + lane * 4;
+    const T *vp = v_ctx_h + (size_t)rp * D + lane * 4;
+    rp += NWARPS;
+    if (rp >= ring_cap) rp -= ring_cap;
+    float kv[4];
+    float vv[4];
+    if constexpr (sizeof(T) == 2) {
+      const uint2 kraw = *reinterpret_cast<const uint2 *>(kp);
+      const uint2 vraw = *reinterpret_cast<const uint2 *>(vp);
+      const T *ks = reinterpret_cast<const T *>(&kraw);
+      const T *vs_p = reinterpret_cast<const T *>(&vraw);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        kv[i] = q4_f(ks[i]);
+        vv[i] = q4_f(vs_p[i]);
+      }
+    } else {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        kv[i] = q4_f(kp[i]);
+        vv[i] = q4_f(vp[i]);
+      }
+    }
+#pragma unroll
+    for (int g = 0; g < GQA; ++g) {
+      float dot = 0.0f;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) dot = fmaf(qr[g][i], kv[i], dot);
+      dot = q4_warp_sum(dot);
+      const float m_new = fmaxf(mw[g], dot);
+      const float corr = (sw[g] > 0.0f) ? __expf(mw[g] - m_new) : 0.0f;
+      const float p = __expf(dot - m_new);
+      sw[g] = sw[g] * corr + p;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) acc[g][i] = fmaf(p, vv[i], acc[g][i] * corr);
+      mw[g] = m_new;
+    }
+  }
+  for (int idx = ctx_count + warp; idx < total_kv; idx += NWARPS) {
+    const int j = idx - ctx_count;
+    const size_t off = ((size_t)j * n_kv_heads + kvh) * D + lane * 4;
+    const T *kp = k_blk + off;
+    const T *vp = v_blk + off;
+    float kv[4];
+    float vv[4];
+    if constexpr (sizeof(T) == 2) {
+      const uint2 kraw = *reinterpret_cast<const uint2 *>(kp);
+      const uint2 vraw = *reinterpret_cast<const uint2 *>(vp);
+      const T *ks = reinterpret_cast<const T *>(&kraw);
+      const T *vs_p = reinterpret_cast<const T *>(&vraw);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        kv[i] = q4_f(ks[i]);
+        vv[i] = q4_f(vs_p[i]);
+      }
+    } else {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        kv[i] = q4_f(kp[i]);
+        vv[i] = q4_f(vp[i]);
+      }
+    }
+#pragma unroll
+    for (int g = 0; g < GQA; ++g) {
+      float dot = 0.0f;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) dot = fmaf(qr[g][i], kv[i], dot);
+      dot = q4_warp_sum(dot);
+      const float m_new = fmaxf(mw[g], dot);
+      const float corr = (sw[g] > 0.0f) ? __expf(mw[g] - m_new) : 0.0f;
+      const float p = __expf(dot - m_new);
+      sw[g] = sw[g] * corr + p;
+      const float pv = p * v_scale;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) acc[g][i] = fmaf(pv, vv[i], acc[g][i] * corr);
+      mw[g] = m_new;
+    }
+  }
+
+  __shared__ float sm_m[GQA][NWARPS];
+  __shared__ float sm_s[GQA][NWARPS];
+  __shared__ float sm_acc[GQA][NWARPS][D];
+
+#pragma unroll
+  for (int g = 0; g < GQA; ++g) {
+    if (lane == 0) {
+      sm_m[g][warp] = mw[g];
+      sm_s[g][warp] = sw[g];
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) sm_acc[g][warp][lane * 4 + i] = acc[g][i];
+  }
+  __syncthreads();
+
+  if (warp < GQA) {
+    const int g = warp;
+    float gm = -FLT_MAX;
+#pragma unroll
+    for (int w = 0; w < NWARPS; ++w) {
+      if (sm_s[g][w] > 0.0f) gm = fmaxf(gm, sm_m[g][w]);
+    }
+    float gs = 0.0f;
+    float w_corr[NWARPS];
+#pragma unroll
+    for (int w = 0; w < NWARPS; ++w) {
+      if (sm_s[g][w] > 0.0f) {
+        w_corr[w] = __expf(sm_m[g][w] - gm);
+        gs = fmaf(sm_s[g][w], w_corr[w], gs);
+      } else {
+        w_corr[w] = 0.0f;
+      }
+    }
+    const float inv_s = gs > 0.0f ? (1.0f / gs) : 0.0f;
+    const int qh = qh_base + g;
+    T *o_ptr = out + ((size_t)t * n_q_heads + qh) * D + lane * 4;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      float sum = 0.0f;
+#pragma unroll
+      for (int w = 0; w < NWARPS; ++w) {
+        sum = fmaf(sm_acc[g][w][lane * 4 + i], w_corr[w], sum);
+      }
+      o_ptr[i] = q4_t<T>(sum * inv_s);
+    }
+  }
+}
+
 // Write [N, n_kv_heads, head_dim] K/V directly into [n_kv_heads, ring_cap, head_dim] ring
 // at logical positions `start_pos .. start_pos + N`, fusing `v_scale`.
 template <typename T>
@@ -5495,6 +5963,19 @@ extern "C" void naiwa_qwen4_dflash_causal_gqa(
     int64_t stream) {
   if (m <= 0 || n_q_heads <= 0) return;
   const cudaStream_t s = (cudaStream_t)stream;
+  if (n_kv_heads > 0 && (n_q_heads % n_kv_heads) == 0 &&
+      ((n_q_heads / n_kv_heads) % 4) == 0) {
+    const dim3 grid(m, n_q_heads / 4, 1);
+    const dim3 block(32, 8, 1);
+    Q4_DISPATCH(dtype, {
+      q4_dflash_causal_gqa_grouped_kernel<scalar_t, 4><<<grid, block, 0, s>>>(
+          (const scalar_t *)q, (const scalar_t *)k_ctx, (const scalar_t *)v_ctx,
+          (const scalar_t *)k_blk, (const scalar_t *)v_blk, prefix_len_dev,
+          (scalar_t *)out, m, prefix_len_val, ring_cap, sliding_window,
+          n_q_heads, n_kv_heads, is_causal, scale, v_scale);
+    });
+    return;
+  }
   const dim3 grid(m, n_q_heads, 1);
   const dim3 block(32, 4, 1);
   Q4_DISPATCH(dtype, {

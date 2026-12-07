@@ -85,6 +85,14 @@ impl Route {
             let mut st = layer.state().lock().unwrap();
             st.tick += 1;
             let tick = st.tick;
+            // TinyLFU exponential aging: halve hit_counts every 128 decode steps (~600 tokens)
+            // so phase transitions (e.g. `<think>` prose -> codegen, or switching files/languages
+            // after long multi-thousand-token turns) never suffer stale-frequency LFU lock-out.
+            if tick.is_multiple_of(128) {
+                for c in &mut st.hit_counts {
+                    *c >>= 1;
+                }
+            }
             if crate::config::diag().work_trace {
                 let ids_rows: Vec<Vec<u32>> = ids_flat.chunks(top_k).map(<[u32]>::to_vec).collect();
                 let weight_rows: Vec<Vec<f32>> = weights_flat.chunks(top_k).map(<[f32]>::to_vec).collect();

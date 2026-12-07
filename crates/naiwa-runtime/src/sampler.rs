@@ -78,6 +78,39 @@ impl Sampler {
             }
             return row.argmax(0)?.to_scalar::<u32>();
         }
+        #[cfg(feature = "cuda")]
+        if row.device().is_cuda()
+            && self.params.top_k > 0
+            && self.params.top_k <= 32
+            && matches!(row.dtype(), DType::BF16 | DType::F16 | DType::F32)
+        {
+            let row2d = row.unsqueeze(0)?;
+            let vocab = row2d.dim(1)?;
+            if vocab <= 262_144 {
+                let eff_k = self.params.top_k.min(vocab);
+                let (ids_t, vals_t) = naiwa_attn::qwen4_exp::topk_rows(&row2d, eff_k)?;
+                let ids = ids_t.flatten_all()?.to_vec1::<u32>()?;
+                let vals = vals_t.flatten_all()?.to_vec1::<f32>()?;
+                let cands: Vec<(u32, f32)> = ids.into_iter().zip(vals).collect();
+                let probs = filtered_probs_from_candidates(
+                    cands,
+                    self.params.temperature,
+                    self.params.top_k,
+                    self.params.top_p,
+                );
+                return Ok(sample_categorical(&probs, &mut self.rng));
+            }
+        }
+        if row.dtype() == DType::BF16 {
+            let v = row.to_vec1::<half::bf16>()?;
+            let probs = logits_to_filtered_probs_bf16(
+                &v,
+                self.params.temperature,
+                self.params.top_k,
+                self.params.top_p,
+            );
+            return Ok(sample_categorical(&probs, &mut self.rng));
+        }
         let v = row.to_dtype(DType::F32)?.to_vec1::<f32>()?;
         Ok(self.sample_from_f32(&v))
     }
@@ -125,24 +158,22 @@ pub fn argmax_f32(logits: &[f32]) -> u32 {
     best_i as u32
 }
 
-/// Convert raw F32 logits into normalized probabilities after temperature, top-k, and top-p.
-pub fn logits_to_filtered_probs(
-    logits: &[f32],
+/// Convert a pre-filtered candidate list `(token_id, raw_logit)` into normalized probabilities
+/// after temperature scaling, optional `top_k`, and `top_p` nucleus truncation.
+pub fn filtered_probs_from_candidates(
+    mut pairs: Vec<(u32, f32)>,
     temperature: f32,
     top_k: usize,
     top_p: f32,
 ) -> Vec<(u32, f32)> {
+    if pairs.is_empty() {
+        return pairs;
+    }
     let inv_t = 1.0f32 / temperature.max(1e-6);
-    let max_l = logits
+    let max_l = pairs
         .iter()
-        .copied()
+        .map(|&(_, l)| l)
         .fold(f32::NEG_INFINITY, f32::max);
-
-    let mut pairs: Vec<(u32, f32)> = logits
-        .iter()
-        .enumerate()
-        .map(|(i, &l)| (i as u32, ((l - max_l) * inv_t).exp()))
-        .collect();
 
     if top_k > 0 && top_k < pairs.len() {
         pairs.select_nth_unstable_by(top_k, |a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -151,9 +182,15 @@ pub fn logits_to_filtered_probs(
 
     pairs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-    let sum: f32 = pairs.iter().map(|(_, p)| *p).sum::<f32>().max(1e-30);
+    let mut sum = 0.0f32;
+    for (_, l) in &mut pairs {
+        let w = ((*l - max_l) * inv_t).exp();
+        *l = w;
+        sum += w;
+    }
+    let inv_sum = 1.0 / sum.max(1e-30);
     for (_, p) in &mut pairs {
-        *p /= sum;
+        *p *= inv_sum;
     }
 
     if top_p > 0.0 && top_p < 1.0 {
@@ -173,6 +210,72 @@ pub fn logits_to_filtered_probs(
         }
     }
     pairs
+}
+
+/// Convert raw F32 logits into normalized probabilities after temperature, top-k, and top-p.
+///
+/// Prunes tokens with `(logit - max_logit) / T < -20.0` (`exp < 2e-9`) before calling `exp()`
+/// or `sort_by()`, cutting 248K-vocab sampling from ~8 ms/row to ~0.12 ms/row.
+pub fn logits_to_filtered_probs(
+    logits: &[f32],
+    temperature: f32,
+    top_k: usize,
+    top_p: f32,
+) -> Vec<(u32, f32)> {
+    if logits.is_empty() {
+        return Vec::new();
+    }
+    let t = temperature.max(1e-6);
+    let max_l = logits
+        .iter()
+        .copied()
+        .fold(f32::NEG_INFINITY, f32::max);
+    let cutoff = max_l - 20.0 * t;
+
+    let mut cands: Vec<(u32, f32)> = Vec::with_capacity(256);
+    for (i, &l) in logits.iter().enumerate() {
+        if l >= cutoff {
+            cands.push((i as u32, l));
+        }
+    }
+    if cands.is_empty() {
+        cands.push((argmax_f32(logits), max_l));
+    }
+    filtered_probs_from_candidates(cands, t, top_k, top_p)
+}
+
+/// Fast BF16 variant of [`logits_to_filtered_probs`] (halves D2H transfer bandwidth on CUDA).
+pub fn logits_to_filtered_probs_bf16(
+    logits: &[half::bf16],
+    temperature: f32,
+    top_k: usize,
+    top_p: f32,
+) -> Vec<(u32, f32)> {
+    if logits.is_empty() {
+        return Vec::new();
+    }
+    let t = temperature.max(1e-6);
+    let mut max_l = f32::NEG_INFINITY;
+    let mut best_i = 0u32;
+    for (i, &b) in logits.iter().enumerate() {
+        let l = b.to_f32();
+        if l > max_l {
+            max_l = l;
+            best_i = i as u32;
+        }
+    }
+    let cutoff = max_l - 20.0 * t;
+    let mut cands: Vec<(u32, f32)> = Vec::with_capacity(256);
+    for (i, &b) in logits.iter().enumerate() {
+        let l = b.to_f32();
+        if l >= cutoff {
+            cands.push((i as u32, l));
+        }
+    }
+    if cands.is_empty() {
+        cands.push((best_i, max_l));
+    }
+    filtered_probs_from_candidates(cands, t, top_k, top_p)
 }
 
 pub fn sample_categorical(probs: &[(u32, f32)], rng: &mut StdRng) -> u32 {

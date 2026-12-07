@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use candle_core::{DType, Device, Result, Tensor};
 
 use crate::memory::attn::{
-    KvGeometry, KvLayerPool, KvOffloadConfig, KvOffloadStats, KvStagingPool, KV_PAGE_TOKENS,
+    KvGeometry, KvLayerPool, KvOffloadConfig, KvOffloadStats, KvStagingPool, D2H_RX_PAGES,
+    KV_PAGE_TOKENS,
 };
 use crate::transport::{DmaLane, HostBuf, KvMissDoorbell};
 
@@ -149,11 +150,40 @@ impl KvOffloadCache {
         let KvOffloadInner { pool, layers, .. } = &mut *inner;
         let mut out = Vec::new();
         for (layer_idx, layer) in layers.iter_mut().enumerate().filter_map(|(i, l)| l.as_mut().map(|l| (i, l))) {
+            // Batch all unmirrored pages into D2H_RX_PAGES-sized async chunks so a 6K-16K prefix
+            // snapshot does ~60 batched syncs instead of 4,000+ per-page syncs.
+            let unmirrored: Vec<(usize, usize)> = block_pages(block_table, ppb)
+                .filter_map(|(_, pid)| {
+                    layer
+                        .table
+                        .slot_of(pid)
+                        .filter(|_| !layer.table.is_mirrored(pid))
+                        .map(|slot| (pid, slot))
+                })
+                .collect();
+            let rx_base = pool.pinned_rx.host_ptr();
+            for chunk in unmirrored.chunks(D2H_RX_PAGES) {
+                for (i, &(_pid, slot)) in chunk.iter().enumerate() {
+                    let src_ptr = layer.gpu_pool_ptr + (slot * pb) as u64;
+                    unsafe {
+                        pool.dma.d2h(DmaLane::Compute, rx_base.add(i * pb), src_ptr, pb)?;
+                    }
+                }
+                pool.dma.sync(DmaLane::Compute)?;
+                let rx_slice = pool.pinned_rx.as_slice();
+                for (i, &(pid, _slot)) in chunk.iter().enumerate() {
+                    layer
+                        .host_arena
+                        .ensure_page_mut(pid)
+                        .copy_from_slice(&rx_slice[i * pb..(i + 1) * pb]);
+                    layer.table.mark_mirrored(pid);
+                }
+                pool.stats
+                    .d2h_bytes
+                    .fetch_add((chunk.len() * pb) as u64, Ordering::Relaxed);
+            }
             let mut buf = vec![0u8; total * pb];
             for (idx, pid) in block_pages(block_table, ppb) {
-                if let Some(slot) = layer.table.slot_of(pid).filter(|_| !layer.table.is_mirrored(pid)) {
-                    KvOffloadInner::sync_mirror_page(pool, layer, pid, slot)?;
-                }
                 if let Some(src) = layer.host_arena.get_page(pid) {
                     buf[idx * pb..(idx + 1) * pb].copy_from_slice(src);
                 }
@@ -168,16 +198,50 @@ impl KvOffloadCache {
         inner.drain_pending_d2h()?;
         let (ppb, pb, dev) = (inner.block_size / KV_PAGE_TOKENS, inner.pool.page_bytes, inner.pool.device.clone());
         let needed = (block_table.iter().copied().max().unwrap_or(0) as usize + 1) * ppb;
-        let KvOffloadInner { cmd_ring, layers, .. } = &mut *inner;
+        let cu_stream = dev.as_cuda_device()?.cuda_stream().cu_stream();
+        let KvOffloadInner { pool, cmd_ring, layers, .. } = &mut *inner;
         for (layer_idx, raw_cpu, _) in kv_layers {
             let Some(Some(layer)) = layers.get_mut(*layer_idx) else { continue };
             layer.ensure_page_capacity(needed, &dev)?;
             let bytes = raw_cpu.flatten_all()?.to_vec1::<u8>()?;
-            for (idx, pid) in block_pages(block_table, ppb) {
-                if (idx + 1) * pb <= bytes.len() {
-                    layer.host_arena.ensure_page_mut(pid).copy_from_slice(&bytes[idx * pb..(idx + 1) * pb]);
-                    layer.table.reset_for_restore(pid);
+            // Keep 64 GPU resident slots free for incoming decode tokens; upload as many restored
+            // pages directly into the GPU resident pool as fit (prioritizing sinks + recent tail)
+            // so turn 2+ after a prefix-cache hit runs with 100% GPU KV hits instead of PCIe misses.
+            let pages: Vec<(usize, usize)> = block_pages(block_table, ppb)
+                .filter(|&(idx, _)| (idx + 1) * pb <= bytes.len())
+                .collect();
+            let warm_budget = layer.table.num_slots().saturating_sub(64);
+            let sink_keep = if pages.len() > warm_budget {
+                16.min(warm_budget)
+            } else {
+                0
+            };
+            let warm_start = pages.len().saturating_sub(warm_budget.saturating_sub(sink_keep));
+            layer.table.next_pin_epoch();
+            let mut uploaded = false;
+            for (pos, &(idx, pid)) in pages.iter().enumerate() {
+                let slice = &bytes[idx * pb..(idx + 1) * pb];
+                layer.host_arena.ensure_page_mut(pid).copy_from_slice(slice);
+                layer.table.reset_for_restore(pid);
+                if pos < sink_keep || pos >= warm_start {
+                    if let Some((slot, _)) = layer.table.acquire_slot(false) {
+                        let dst_ptr = layer.gpu_pool_ptr + (slot * pb) as u64;
+                        // SAFETY: `dst_ptr` points to a valid `pb`-byte resident GPU slot; we sync
+                        // `Compute` before `bytes` is dropped.
+                        unsafe {
+                            candle_core::cuda_backend::cudarc::driver::result::memcpy_htod_async(
+                                dst_ptr, slice, cu_stream,
+                            )
+                            .map_err(|e| candle_core::Error::Msg(format!("kv restore h2d: {e:?}")))?;
+                        }
+                        layer.table.bind_slot(pid, slot);
+                        layer.table.mark_mirrored(pid);
+                        uploaded = true;
+                    }
                 }
+            }
+            if uploaded {
+                pool.dma.sync(DmaLane::Compute)?;
             }
             layer.flush_patches(&dev, |dirty, tbl| cmd_ring.write_patches(dirty, tbl))?;
         }

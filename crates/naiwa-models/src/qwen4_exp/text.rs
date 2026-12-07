@@ -358,14 +358,12 @@ impl Qwen4ExpModel {
             && (1..=8).contains(&seq_len)
             && input.cache_slots == [0]
             && input.seq_spans == [(0, seq_len)]
-            && mode == QsaMode::Dense
             && input.logit_indices.is_none()
-            && cache.kv_offload().is_none()
             && self.cfg.gdn.head_k_dim == 128
             && self.cfg.gdn.head_v_dim == 128
             && matches!(self.dtype, DType::BF16 | DType::F16)
         {
-            if let Some(out) = self.try_forward_graphed(&xs, &cos_sin, input, cache, max_kv)? {
+            if let Some(out) = self.try_forward_graphed(&xs, &cos_sin, input, cache, max_kv, mode)? {
                 return Ok(out);
             }
         }
@@ -639,8 +637,7 @@ impl Qwen4ExpModel {
                 || self.device.as_cuda_device()?.cuda_stream().context().is_event_tracking()
                 || probe::enabled()
                 || !(1..=8).contains(&seq_len)
-                || mode != QsaMode::Dense
-                || cache.kv_offload().is_some()
+                || (tree_parents.is_some() && (mode != QsaMode::Dense || cache.kv_offload().is_some()))
                 || self.cfg.gdn.head_k_dim != 128
                 || self.cfg.gdn.head_v_dim != 128
                 || self.dtype != DType::BF16
@@ -656,6 +653,10 @@ impl Qwen4ExpModel {
             let mut qsa_ptr = 0u64;
             let mut active_lane = 0u32;
             let mut gdn_checked = false;
+            let has_kv_offload = cache.kv_offload().is_some();
+            if has_kv_offload {
+                qsa_ptr = 1;
+            }
             for (i, layer) in self.layers.iter().enumerate() {
                 match &layer.mixer {
                     Mixer::Linear(_) if !gdn_checked => {
@@ -709,11 +710,23 @@ impl Qwen4ExpModel {
             }
 
             let kv_bucket = kv_len.saturating_sub(1) / 512;
+            let is_sparse = mode != QsaMode::Dense;
+            let qsa_key = (kv_bucket << 1) | usize::from(is_sparse);
+            let graph_qsa_mode = if is_sparse {
+                let bucket_max_ctx = ((kv_bucket + 1) * 512).min(cache.num_blocks() * cache.block_size());
+                QsaMode::Sparse {
+                    max_blocks: (bucket_max_ctx / self.cfg.qsa.compress_ratio)
+                        .max(self.cfg.qsa.budget / self.cfg.qsa.compress_ratio + 1),
+                }
+            } else {
+                QsaMode::Dense
+            };
             let need_capture = slot.tail_graph.is_none()
                 || self.layers.iter().enumerate().any(|(i, l)| match &l.mixer {
                     Mixer::Linear(_) => slot.gdn_graphs[i].is_none(),
                     Mixer::Attention(_) => {
-                        !matches!(slot.qsa_graphs[i], Some((b, _, _)) if b == kv_bucket)
+                        !has_kv_offload
+                            && !matches!(slot.qsa_graphs[i], Some((b, _, _)) if b == qsa_key)
                     }
                 });
 
@@ -776,7 +789,8 @@ impl Qwen4ExpModel {
                 &spans,
                 &slots_arr,
                 &qsa_meta,
-                kv_bucket,
+                qsa_key,
+                graph_qsa_mode,
                 seq_len,
                 capture_spec_hidden,
                 capture_verify_stash,
@@ -798,7 +812,8 @@ impl Qwen4ExpModel {
         seq_spans: &[(usize, usize)],
         cache_slots: &[usize],
         qsa_meta: &PagedAttnMeta,
-        kv_bucket: usize,
+        qsa_key: usize,
+        qsa_mode: QsaMode,
         seq_len: usize,
         capture_spec_hidden: bool,
         capture_verify_stash: bool,
@@ -810,7 +825,7 @@ impl Qwen4ExpModel {
         let qsa_cos_sin = (slot.cos.clone(), slot.sin.clone());
         let qsa_layout = naiwa_attn::qwen4_exp::TokenLayout::rectangular(1, seq_len);
         let qsa_step = QsaStep {
-            mode: QsaMode::Dense,
+            mode: qsa_mode,
             layout: Some(&qsa_layout),
             cache_slots_dev: None,
             max_seqs: cache.max_seqs(),
@@ -947,86 +962,161 @@ impl Qwen4ExpModel {
                     }
                 }
                 Mixer::Attention(attn) => {
-                    let kv = cache.kv_layer(i).ok_or_else(|| {
-                        candle_core::Error::Msg(format!("HybridCache missing KV cache for layer {i}"))
-                    })?;
-                    let valid = matches!(slot.qsa_graphs[i], Some((b, _, _)) if b == kv_bucket);
-                    if !valid {
-                        let mut has_doorbell = false;
-                        let g = graph::capture_segment(stream, || {
-                            let xn = if has_pending_norm {
-                                naiwa_attn::qwen4_exp::seed_hc_q8_key(&slot.attn_xn)?;
-                                slot.attn_xn.clone()
-                            } else {
-                                layer.attn_hc.norm(&slot.res)?
+                    if let Some(offload) = cache.kv_offload() {
+                        // Hybrid graphed path with `--kv-offload`: all 30 GDN layers + tail run in
+                        // CUDA graphs, while the 10 offloaded QSA layers run eagerly with their
+                        // host-orchestrated resident/staged KV pipeline.
+                        let xn = if has_pending_norm {
+                            naiwa_attn::qwen4_exp::seed_hc_q8_key(&slot.attn_xn)?;
+                            slot.attn_xn.clone()
+                        } else {
+                            layer.attn_hc.norm(&slot.res)?
+                        };
+                        let (h, attn_inject) = layer.attn_hc.mix_and_inject(&xn)?;
+                        if let Some(tap_idx) = self.dflash_tap_index(i) {
+                            graph::copy_tensor_into(&h, &slot.aux_taps[tap_idx], stream)?;
+                        }
+                        let mixer_out = attn.forward(
+                            &h,
+                            &qsa_cos_sin,
+                            KvBackend::Offloaded {
+                                cache: offload,
+                                layer_idx: i,
+                                block_size: cache.block_size(),
+                            },
+                            qsa_meta,
+                            &qsa_step,
+                        )?;
+                        layer.attn_hc.combine_into(
+                            &slot.res,
+                            &mixer_out,
+                            &attn_inject,
+                            Some(&layer.mlp_hc),
+                            &slot.res_mid,
+                            Some(&slot.mlp_xn),
+                        )?;
+                        if !layer.mlp_hc.mix_and_inject_into(
+                            &slot.mlp_xn,
+                            &slot.mlp_h,
+                            &slot.mlp_inject,
+                        )? {
+                            let (mlp_h, mlp_inject) =
+                                layer.mlp_hc.mix_and_inject(&slot.mlp_xn)?;
+                            graph::copy_tensor_into(&mlp_h, &slot.mlp_h, stream)?;
+                            graph::copy_tensor_into(&mlp_inject, &slot.mlp_inject, stream)?;
+                        }
+                        let mlp_h_flat = slot.mlp_h.reshape((seq_len, self.cfg.hidden_size))?;
+                        if !layer.moe.route_and_shexp_gate_into(
+                            &mlp_h_flat,
+                            &slot.topk_weights,
+                            &slot.topk_ids,
+                            &slot.shexp_gate,
+                        )? {
+                            let (topk_w, topk_i, shexp_g) =
+                                layer.moe.route_and_shexp_gate(&mlp_h_flat)?;
+                            let shexp_g = match shexp_g {
+                                Some(sg) => sg,
+                                None => layer.moe.shared_expert_gate.forward(&mlp_h_flat)?,
                             };
-                            let (h, attn_inject) = layer.attn_hc.mix_and_inject(&xn)?;
-                            if let Some(tap_idx) = self.dflash_tap_index(i) {
-                                graph::copy_tensor_into(&h, &slot.aux_taps[tap_idx], stream)?;
-                            }
-                            let mixer_out = attn.forward(
-                                &h,
-                                &qsa_cos_sin,
-                                KvBackend::Standard(kv),
-                                qsa_meta,
-                                &qsa_step,
-                            )?;
-                            layer.attn_hc.combine_into(
-                                &slot.res,
-                                &mixer_out,
-                                &attn_inject,
-                                Some(&layer.mlp_hc),
-                                &slot.res_mid,
-                                Some(&slot.mlp_xn),
-                            )?;
-                            if !layer.mlp_hc.mix_and_inject_into(
-                                &slot.mlp_xn,
-                                &slot.mlp_h,
-                                &slot.mlp_inject,
-                            )? {
-                                let (mlp_h, mlp_inject) =
-                                    layer.mlp_hc.mix_and_inject(&slot.mlp_xn)?;
-                                graph::copy_tensor_into(&mlp_h, &slot.mlp_h, stream)?;
-                                graph::copy_tensor_into(&mlp_inject, &slot.mlp_inject, stream)?;
-                            }
-                            let mlp_h_flat = slot.mlp_h.reshape((seq_len, self.cfg.hidden_size))?;
-                            if !layer.moe.route_and_shexp_gate_into(
-                                &mlp_h_flat,
-                                &slot.topk_weights,
-                                &slot.topk_ids,
-                                &slot.shexp_gate,
-                            )? {
-                                let (topk_w, topk_i, shexp_g) =
-                                    layer.moe.route_and_shexp_gate(&mlp_h_flat)?;
-                                let shexp_g = match shexp_g {
-                                    Some(sg) => sg,
-                                    None => layer.moe.shared_expert_gate.forward(&mlp_h_flat)?,
-                                };
-                                graph::copy_tensor_into(&topk_i, &slot.topk_ids, stream)?;
-                                graph::copy_tensor_into(&topk_w, &slot.topk_weights, stream)?;
-                                graph::copy_tensor_into(&shexp_g, &slot.shexp_gate, stream)?;
-                            }
-                            has_doorbell = layer.moe.experts.record_route_doorbell(
-                                &slot.topk_ids,
-                                &slot.topk_weights,
-                                &slot.mlp_h,
-                            )?;
-                            let shared_raw = layer.moe.shared_expert.forward(&slot.mlp_h)?;
-                            graph::copy_tensor_into(&shared_raw, &slot.shared_out, stream)?;
-                            Ok(())
-                        })?;
-                        slot.qsa_graphs[i] = Some((kv_bucket, g, has_doorbell));
-                    }
-                    let (_, g, has_doorbell) = slot.qsa_graphs[i].as_ref().unwrap();
-                    if *has_doorbell {
+                            graph::copy_tensor_into(&topk_i, &slot.topk_ids, stream)?;
+                            graph::copy_tensor_into(&topk_w, &slot.topk_weights, stream)?;
+                            graph::copy_tensor_into(&shexp_g, &slot.shexp_gate, stream)?;
+                        }
                         layer.moe.experts.begin_prepublished_route(
                             &slot.topk_ids,
                             &slot.topk_weights,
                             &slot.mlp_h,
                             seq_len,
                         );
+                        let _ = layer.moe.experts.record_route_doorbell(
+                            &slot.topk_ids,
+                            &slot.topk_weights,
+                            &slot.mlp_h,
+                        )?;
+                        let shared_raw = layer.moe.shared_expert.forward(&slot.mlp_h)?;
+                        graph::copy_tensor_into(&shared_raw, &slot.shared_out, stream)?;
+                    } else {
+                        let kv = cache.kv_layer(i).ok_or_else(|| {
+                            candle_core::Error::Msg(format!("HybridCache missing KV cache for layer {i}"))
+                        })?;
+                        let valid = matches!(slot.qsa_graphs[i], Some((b, _, _)) if b == qsa_key);
+                        if !valid {
+                            let mut has_doorbell = false;
+                            let g = graph::capture_segment(stream, || {
+                                let xn = if has_pending_norm {
+                                    naiwa_attn::qwen4_exp::seed_hc_q8_key(&slot.attn_xn)?;
+                                    slot.attn_xn.clone()
+                                } else {
+                                    layer.attn_hc.norm(&slot.res)?
+                                };
+                                let (h, attn_inject) = layer.attn_hc.mix_and_inject(&xn)?;
+                                if let Some(tap_idx) = self.dflash_tap_index(i) {
+                                    graph::copy_tensor_into(&h, &slot.aux_taps[tap_idx], stream)?;
+                                }
+                                let mixer_out = attn.forward(
+                                    &h,
+                                    &qsa_cos_sin,
+                                    KvBackend::Standard(kv),
+                                    qsa_meta,
+                                    &qsa_step,
+                                )?;
+                                layer.attn_hc.combine_into(
+                                    &slot.res,
+                                    &mixer_out,
+                                    &attn_inject,
+                                    Some(&layer.mlp_hc),
+                                    &slot.res_mid,
+                                    Some(&slot.mlp_xn),
+                                )?;
+                                if !layer.mlp_hc.mix_and_inject_into(
+                                    &slot.mlp_xn,
+                                    &slot.mlp_h,
+                                    &slot.mlp_inject,
+                                )? {
+                                    let (mlp_h, mlp_inject) =
+                                        layer.mlp_hc.mix_and_inject(&slot.mlp_xn)?;
+                                    graph::copy_tensor_into(&mlp_h, &slot.mlp_h, stream)?;
+                                    graph::copy_tensor_into(&mlp_inject, &slot.mlp_inject, stream)?;
+                                }
+                                let mlp_h_flat = slot.mlp_h.reshape((seq_len, self.cfg.hidden_size))?;
+                                if !layer.moe.route_and_shexp_gate_into(
+                                    &mlp_h_flat,
+                                    &slot.topk_weights,
+                                    &slot.topk_ids,
+                                    &slot.shexp_gate,
+                                )? {
+                                    let (topk_w, topk_i, shexp_g) =
+                                        layer.moe.route_and_shexp_gate(&mlp_h_flat)?;
+                                    let shexp_g = match shexp_g {
+                                        Some(sg) => sg,
+                                        None => layer.moe.shared_expert_gate.forward(&mlp_h_flat)?,
+                                    };
+                                    graph::copy_tensor_into(&topk_i, &slot.topk_ids, stream)?;
+                                    graph::copy_tensor_into(&topk_w, &slot.topk_weights, stream)?;
+                                    graph::copy_tensor_into(&shexp_g, &slot.shexp_gate, stream)?;
+                                }
+                                has_doorbell = layer.moe.experts.record_route_doorbell(
+                                    &slot.topk_ids,
+                                    &slot.topk_weights,
+                                    &slot.mlp_h,
+                                )?;
+                                let shared_raw = layer.moe.shared_expert.forward(&slot.mlp_h)?;
+                                graph::copy_tensor_into(&shared_raw, &slot.shared_out, stream)?;
+                                Ok(())
+                            })?;
+                            slot.qsa_graphs[i] = Some((qsa_key, g, has_doorbell));
+                        }
+                        let (_, g, has_doorbell) = slot.qsa_graphs[i].as_ref().unwrap();
+                        if *has_doorbell {
+                            layer.moe.experts.begin_prepublished_route(
+                                &slot.topk_ids,
+                                &slot.topk_weights,
+                                &slot.mlp_h,
+                                seq_len,
+                            );
+                        }
+                        graph::launch_graph(g)?;
                     }
-                    graph::launch_graph(g)?;
                 }
             }
 
@@ -1103,12 +1193,14 @@ impl Qwen4ExpModel {
         input: &ForwardInput<'_>,
         cache: &mut HybridCache,
         max_kv: usize,
+        mode: QsaMode,
     ) -> Result<Option<ForwardOutput>> {
         let (_, seq_len, _) = xs.dims3()?;
         // Verify first GDN layer has value-major state with enough checkpoint lanes, and grab
         // stable cache pointers for identity invalidation.
         let mut gdn_ptr = 0u64;
-        let mut qsa_ptr = 0u64;
+        let has_kv_offload = cache.kv_offload().is_some();
+        let mut qsa_ptr = if has_kv_offload { 1u64 } else { 0u64 };
         let mut active_lane = 0u32;
         let mut gdn_checked = false;
         for (i, layer) in self.layers.iter().enumerate() {
@@ -1169,11 +1261,23 @@ impl Qwen4ExpModel {
         }
 
         let kv_bucket = max_kv.saturating_sub(1) / 512;
+        let is_sparse = mode != QsaMode::Dense;
+        let qsa_key = (kv_bucket << 1) | usize::from(is_sparse);
+        let graph_qsa_mode = if is_sparse {
+            let bucket_max_ctx = ((kv_bucket + 1) * 512).min(cache.num_blocks() * cache.block_size());
+            QsaMode::Sparse {
+                max_blocks: (bucket_max_ctx / self.cfg.qsa.compress_ratio)
+                    .max(self.cfg.qsa.budget / self.cfg.qsa.compress_ratio + 1),
+            }
+        } else {
+            QsaMode::Dense
+        };
         let need_capture = slot.tail_graph.is_none()
             || self.layers.iter().enumerate().any(|(i, l)| match &l.mixer {
                 Mixer::Linear(_) => slot.gdn_graphs[i].is_none(),
                 Mixer::Attention(_) => {
-                    !matches!(slot.qsa_graphs[i], Some((b, _, _)) if b == kv_bucket)
+                    !has_kv_offload
+                        && !matches!(slot.qsa_graphs[i], Some((b, _, _)) if b == qsa_key)
                 }
             });
 
@@ -1199,7 +1303,8 @@ impl Qwen4ExpModel {
             input.seq_spans,
             input.cache_slots,
             &qsa_meta,
-            kv_bucket,
+            qsa_key,
+            graph_qsa_mode,
             seq_len,
             input.capture_spec_hidden,
             input.capture_verify_stash,

@@ -2176,7 +2176,9 @@ impl EngineWorker {
 
         let mut used_graph = false;
         let fwd = (|| -> candle_core::Result<_> {
-            let logits_raw = seq.sampler.is_greedy();
+            // Keep BF16 raw logits for both greedy and stochastic verification: halves lm_head
+            // output / D2H bandwidth and shares one CUDA graph slot across sampling modes.
+            let logits_raw = true;
             if seq.cache_slot == 0 {
                 if let Some(out) = self.model.forward_decode_graphed_host(
                     &verify_tokens,

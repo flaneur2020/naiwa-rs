@@ -78,7 +78,7 @@ pub fn qtensor_matmul(weight: &Arc<QTensor>, xs: &Tensor) -> Result<Tensor> {
                     std::env::var("NAIWA_MMQ_MIN_BATCH")
                         .ok()
                         .and_then(|s| s.parse::<usize>().ok())
-                        .unwrap_or(5)
+                        .unwrap_or(8)
                 })
             };
             let nrows = weight.shape().dims2().map_or(0, |(n, _)| n);

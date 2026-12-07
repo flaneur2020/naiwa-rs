@@ -33,9 +33,10 @@ pub async fn run_serve(
             .get()
             .min(runtime.max_prefill_chunk_tokens.get());
         if model_opts.paged_attn.kv_offload {
-            // Keep prefill chunks <= 512 with --kv-offload so QSA sparse scores & prefill-stream
-            // scratch (~209 MiB) stay comfortably inside 12 GB VRAM even at 32K-64K+ contexts.
-            init_ceiling = init_ceiling.min(512);
+            // Keep prefill chunks bounded with --kv-offload so QSA sparse scores & prefill-stream
+            // scratch stay comfortably inside 12 GB VRAM even at 32K-64K+ contexts.
+            let cap = if model_opts.paged_attn.gpu_kv_mb >= 256 { 1024 } else { 512 };
+            init_ceiling = init_ceiling.min(cap);
         }
         naiwa_offload::pipeline::prefill::set_prompt_step_ceiling(init_ceiling);
     }

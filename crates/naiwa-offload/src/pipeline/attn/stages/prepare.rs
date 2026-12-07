@@ -20,6 +20,7 @@ pub struct PreparedKvStep {
     pub doorbell_hdr_dev: *mut u32,
     pub doorbell_pages_dev: *mut i32,
     pub max_stage_pages: usize,
+    pub all_resident: bool,
 }
 
 pub(crate) struct PrepareWrite;
@@ -111,11 +112,29 @@ impl PrepareWrite {
                 (kernels::dev_ptr(&t)? as *const i32, Some(t))
             }
         };
+        let mut all_resident = true;
+        'res_check: for (bt, &kv_len) in meta.host_block_tables.iter().zip(&meta.host_context_lens) {
+            let total = kv_len.div_ceil(KV_PAGE_TOKENS);
+            if total > layer.table.num_slots() {
+                all_resident = false;
+                break;
+            }
+            for p in 0..total {
+                let tok = p * KV_PAGE_TOKENS;
+                let pid = bt[tok / bs] as usize * ppb + (tok % bs) / KV_PAGE_TOKENS;
+                if layer.table.slot_of(pid).is_none() {
+                    all_resident = false;
+                    break 'res_check;
+                }
+            }
+        }
+
         Ok(PreparedKvStep {
             write_slots_4_dev, _write_slots_4_guard,
             gpu_pool: layer.gpu_pool.clone(), gpu_slot_of: layer.gpu_slot_of.clone(),
             completed_pages, doorbell_hdr_dev: inner.doorbell.hdr_dev_ptr(),
             doorbell_pages_dev: inner.doorbell.pages_dev_ptr(), max_stage_pages: pool.max_stage_pages,
+            all_resident,
         })
     }
 }

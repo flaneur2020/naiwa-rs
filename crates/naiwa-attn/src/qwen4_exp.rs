@@ -617,6 +617,29 @@ mod ffi {
             dtype: i32,
             stream: i64,
         );
+        #[link_name = "naiwa_qwen4_qsa_attention_resident"]
+        pub(super) fn qwen4_qsa_attention_resident(
+            q: *const c_void,
+            kv_pool: *const c_void,
+            layout: Q4Tokens,
+            paged: Q4Paged,
+            selected: *const i32,
+            n_selected: *const i32,
+            gpu_slot_of: *const i32,
+            topk: i32,
+            ratio: i32,
+            n_tokens: i32,
+            n_q_heads: i32,
+            n_kv_heads: i32,
+            splits: i32,
+            items_per_split: i32,
+            scale: f32,
+            out: *mut c_void,
+            part_acc: *mut f32,
+            part_ml: *mut f32,
+            dtype: i32,
+            stream: i64,
+        );
         #[link_name = "naiwa_qwen4_qsa_merge_lse"]
         pub(super) fn qwen4_qsa_merge_lse(
             hit_acc: *const f32,
@@ -2020,7 +2043,10 @@ pub fn qsa_attention(args: QsaAttentionArgs<'_>) -> Result<Tensor> {
         .div_ceil(ctas.max(1))
         .min(max_items.div_ceil(ATTN_MIN_ITEMS_PER_SPLIT))
         .clamp(1, ATTN_MAX_SPLITS);
-    let items_per_split = max_items.div_ceil(splits);
+    // Align `items_per_split` to `args.shape.ratio` (4) so every split starts on a block boundary
+    // and hits the cooperative coalesced `fast_qsa4` shared-memory path in `q4_qsa_attention_kernel`.
+    let ratio_align = args.shape.ratio.max(1);
+    let items_per_split = max_items.div_ceil(splits).div_ceil(ratio_align) * ratio_align;
     let out = empty(q.dims(), q.dtype(), device)?;
     let (part_acc, part_ml) = if splits > 1 {
         let rows = n_tokens * n_q_heads * splits;
@@ -2589,6 +2615,92 @@ pub fn qsa_attention_partial(args: QsaPartialAttnArgs<'_>) -> Result<QsaPartialO
         part_ml,
         splits,
     })
+}
+
+/// Arguments for [`qsa_attention_resident`].
+pub struct QsaResidentAttnArgs<'a> {
+    pub q: &'a Tensor,
+    pub kv_pool: &'a Tensor,
+    pub layout: &'a TokenLayout,
+    pub paged: &'a PagedView<'a>,
+    pub selected: Option<&'a Tensor>,
+    pub n_selected: Option<&'a Tensor>,
+    pub gpu_slot_of: &'a Tensor,
+    pub topk: usize,
+    pub ratio: usize,
+    pub n_kv_heads: usize,
+    pub max_items_hint: usize,
+    pub scale: f32,
+}
+
+/// All-resident coalesced QSA attention over the interleaved 4-token GPU KV pool (`kv_pool` +
+/// `gpu_slot_of`). Directly produces `[n_tokens, n_q_heads, head_dim]` without partitioning,
+/// doorbell sync, or LSE merge.
+pub fn qsa_attention_resident(args: QsaResidentAttnArgs<'_>) -> Result<Tensor> {
+    let q = args.q.contiguous()?;
+    let (n_tokens, n_q_heads, head_dim) = q.dims3()?;
+    if head_dim != ATTN_HEAD_DIM {
+        candle_core::bail!(
+            "qsa_attention_resident requires head_dim={ATTN_HEAD_DIM}, got {head_dim}"
+        );
+    }
+    if args.ratio != 4 {
+        candle_core::bail!(
+            "qsa_attention_resident requires ratio=4 for paged4 pool, got {}",
+            args.ratio
+        );
+    }
+    let device = q.device();
+    let out = empty(&[n_tokens, n_q_heads, ATTN_HEAD_DIM], q.dtype(), device)?;
+    if n_tokens == 0 {
+        return Ok(out);
+    }
+    let max_items = args.max_items_hint.max(1);
+    let ctas = n_tokens * args.n_kv_heads;
+    let splits = ATTN_TARGET_CTAS
+        .div_ceil(ctas.max(1))
+        .min(max_items.div_ceil(ATTN_MIN_ITEMS_PER_SPLIT))
+        .clamp(1, ATTN_MAX_SPLITS);
+    // Align `items_per_split` to `ratio = 4` so every split starts on a 4-token page boundary
+    // and hits the cooperative 128-thread uint4 shared-memory fast path.
+    let items_per_split = max_items
+        .div_ceil(splits)
+        .div_ceil(args.ratio)
+        * args.ratio;
+    let (part_acc, part_ml) = if splits > 1 {
+        let rows = n_tokens * n_q_heads * splits;
+        (
+            Some(empty(&[rows, ATTN_HEAD_DIM], DType::F32, device)?),
+            Some(empty(&[rows, 2], DType::F32, device)?),
+        )
+    } else {
+        (None, None)
+    };
+    unsafe {
+        ffi::qwen4_qsa_attention_resident(
+            dev_ptr(&q)? as *const _,
+            dev_ptr(args.kv_pool)? as *const _,
+            args.layout.ffi()?,
+            args.paged.ffi()?,
+            opt_ptr(args.selected)? as *const i32,
+            opt_ptr(args.n_selected)? as *const i32,
+            dev_ptr(args.gpu_slot_of)? as *const i32,
+            args.topk as i32,
+            args.ratio as i32,
+            n_tokens as i32,
+            n_q_heads as i32,
+            args.n_kv_heads as i32,
+            splits as i32,
+            items_per_split as i32,
+            args.scale,
+            dev_ptr(&out)? as *mut _,
+            opt_ptr(part_acc.as_ref())? as *mut f32,
+            opt_ptr(part_ml.as_ref())? as *mut f32,
+            half_dtype_code(q.dtype())?,
+            stream(device)?,
+        );
+    }
+    Ok(out)
 }
 
 /// Merge partial hit + optional miss split-K accumulators into `out` starting at `out_row_offset`
