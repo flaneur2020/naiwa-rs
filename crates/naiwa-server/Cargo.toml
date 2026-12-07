@@ -16,6 +16,7 @@ axum.workspace = true
 candle-core.workspace = true
 chrono.workspace = true
 clap.workspace = true
+crossterm.workspace = true
 dirs.workspace = true
 futures.workspace = true
 mimalloc.workspace = true
@@ -25,6 +26,9 @@ naiwa-models.workspace = true
 naiwa-offload = { workspace = true, optional = true }
 naiwa-quant.workspace = true
 naiwa-runtime.workspace = true
+nvml-wrapper.workspace = true
+parking_lot.workspace = true
+ratatui.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

@@ -37,6 +37,7 @@ byteorder = "1.5"
 bytemuck = "1.25"
 chrono = "0.4"
 clap = { version = "4.5.54", features = ["derive", "wrap_help"] }
+crossterm = "0.28"
 cudaforge = "=0.1.6"
 dirs = "6.0.0"
 futures = "0.3"
@@ -45,8 +46,10 @@ libc = "0.2"
 memmap2 = "0.9"
 mimalloc = "0.1"
 minijinja = "2.24"
+nvml-wrapper = "0.10"
 parking_lot = { version = "0.12", features = ["arc_lock"] }
 rand = "0.9"
+ratatui = "0.29"
 rayon = "1.12"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0.149"

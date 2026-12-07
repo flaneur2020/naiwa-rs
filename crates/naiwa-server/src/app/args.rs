@@ -47,6 +47,17 @@ pub enum Command {
         #[command(flatten)]
         server: ServerOptions,
     },
+
+    /// Attach a live TUI dashboard to a running `naiwa-rs serve` instance via `/v1/stats`
+    Top {
+        /// Base URL of the running `naiwa-rs` server (e.g. `http://127.0.0.1:19981`)
+        #[arg(long, short = 'u', default_value = "http://127.0.0.1:19981")]
+        url: String,
+
+        /// Dashboard refresh interval in milliseconds (100-5000)
+        #[arg(long, default_value_t = 250)]
+        interval_ms: u64,
+    },
 }
 
 #[derive(Args, Clone)]
@@ -394,6 +405,14 @@ pub struct ServerOptions {
     /// Disable the Prometheus `/metrics` endpoint
     #[arg(long)]
     pub disable_metrics: bool,
+
+    /// Launch the interactive live metrics TUI dashboard while serving
+    #[arg(long)]
+    pub tui: bool,
+
+    /// TUI refresh interval in milliseconds (100-5000)
+    #[arg(long, default_value_t = 250)]
+    pub tui_interval_ms: u64,
 }
 
 pub fn parse_positive_usize(value: &str) -> Result<usize, String> {
@@ -513,7 +532,9 @@ mod tests {
                 assert_eq!(model.expert_cache_gb, Some(ExpertCacheBudget::GiB(2.5)));
                 assert_eq!(runtime.mtp.config().unwrap().n_predict, 2);
                 assert_eq!(server.port, 19980);
+                assert!(!server.tui);
             }
+            _ => panic!("expected Serve"),
         }
 
         let cli_auto = Cli::try_parse_from([
@@ -527,10 +548,11 @@ mod tests {
             "--kv-offload",
             "--gpu-kv-mb",
             "384",
+            "--tui",
         ])
         .unwrap();
         match cli_auto.command {
-            Command::Serve { model, .. } => {
+            Command::Serve { model, server, .. } => {
                 assert_eq!(model.expert_cache_gb, Some(ExpertCacheBudget::Auto));
                 assert!(model.paged_attn.kv_offload);
                 assert_eq!(model.paged_attn.gpu_kv_mb, 384);
@@ -538,7 +560,26 @@ mod tests {
                     model.paged_attn.kv_offload_config().unwrap().gpu_kv_mb,
                     384
                 );
+                assert!(server.tui);
             }
+            _ => panic!("expected Serve"),
+        }
+
+        let cli_top = Cli::try_parse_from([
+            "naiwa-rs",
+            "top",
+            "--url",
+            "http://127.0.0.1:19981",
+            "--interval-ms",
+            "200",
+        ])
+        .unwrap();
+        match cli_top.command {
+            Command::Top { url, interval_ms } => {
+                assert_eq!(url, "http://127.0.0.1:19981");
+                assert_eq!(interval_ms, 200);
+            }
+            _ => panic!("expected Top"),
         }
     }
 }

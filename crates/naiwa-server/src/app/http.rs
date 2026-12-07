@@ -31,6 +31,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+use crate::app::stats::{collect_server_stats, GpuMonitor, LogRingBuffer};
 use crate::app::tool_call::{
     ChatOutputParser, ParsedChunk, ParsedToolCall, ThinkSplitter, ToolSchemas,
 };
@@ -39,12 +40,17 @@ use crate::app::tool_call::{
 pub struct AppState {
     pub engine: EngineHandle,
     pub enable_metrics: bool,
+    pub gpu: GpuMonitor,
+    pub logs: LogRingBuffer,
+    pub listen_addr: String,
 }
 
 pub fn build_router(state: AppState) -> Router {
     let mut router = Router::new()
         .route("/health", get(health))
         .route("/v1/models", get(list_models))
+        .route("/v1/stats", get(server_stats))
+        .route("/v1/stats/reset", post(reset_server_stats))
         .route("/v1/completions", post(completions))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/messages", post(anthropic_messages));
@@ -56,6 +62,22 @@ pub fn build_router(state: AppState) -> Router {
 
 async fn health() -> impl IntoResponse {
     (StatusCode::OK, Json(json!({ "status": "ok" })))
+}
+
+async fn server_stats(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let snap = collect_server_stats(
+        &state.engine,
+        &state.gpu,
+        &state.logs,
+        &state.listen_addr,
+        120,
+    );
+    (StatusCode::OK, Json(snap))
+}
+
+async fn reset_server_stats(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    state.engine.metrics().reset_session_stats();
+    (StatusCode::OK, Json(json!({ "status": "reset" })))
 }
 
 async fn metrics(State(state): State<Arc<AppState>>) -> impl IntoResponse {

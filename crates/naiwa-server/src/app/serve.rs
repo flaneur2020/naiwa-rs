@@ -1,7 +1,10 @@
 //! `serve`: loads the local GGUF model, warms up the expert cache, starts the `naiwa-runtime`
 //! engine worker, and serves the Axum HTTP API until graceful shutdown.
 
-use std::sync::{atomic::AtomicUsize, Arc};
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Arc,
+};
 
 use anyhow::Result;
 use naiwa_runtime::{
@@ -12,6 +15,8 @@ use tracing::info;
 use crate::app::args::{GlobalOptions, ModelOptions, RuntimeOptions, ServerOptions};
 use crate::app::http::{build_router, AppState};
 use crate::app::load::{load_model, query_free_vram_bytes};
+use crate::app::stats::{GpuMonitor, LogRingBuffer};
+use crate::app::tui::run_embedded_tui;
 
 pub async fn run_serve(
     model_opts: ModelOptions,
@@ -19,6 +24,7 @@ pub async fn run_serve(
     server: ServerOptions,
     global: GlobalOptions,
     prompt_ceiling: Arc<AtomicUsize>,
+    logs: LogRingBuffer,
 ) -> Result<()> {
     #[cfg(feature = "cuda")]
     {
@@ -128,22 +134,67 @@ pub async fn run_serve(
         provider.replan_prefill_after_kv();
     }
 
+    let listen_addr = format!("{}:{}", server.host, server.port);
+    let gpu = GpuMonitor::start(0);
     let engine_for_stats = engine.clone();
     let app = build_router(AppState {
-        engine,
+        engine: engine.clone(),
         enable_metrics: !server.disable_metrics,
+        gpu: gpu.clone(),
+        logs: logs.clone(),
+        listen_addr: listen_addr.clone(),
     });
 
-    let listener =
-        tokio::net::TcpListener::bind(format!("{}:{}", server.host, server.port)).await?;
+    let listener = tokio::net::TcpListener::bind(&listen_addr).await?;
     let listener = tcp_nodelay_listener(listener);
 
-    info!("Server listening on http://{}:{}", server.host, server.port);
+    info!("Server listening on http://{listen_addr}");
     log_api_surfaces(&server.host, server.port);
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    if server.tui {
+        let (tui_shutdown_tx, tui_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let stop_tui = Arc::new(AtomicBool::new(false));
+        let stop_tui_bg = Arc::clone(&stop_tui);
+        let tui_engine = engine.clone();
+        let tui_gpu = gpu.clone();
+        let tui_logs = logs.clone();
+        let tui_addr = listen_addr.clone();
+        let interval_ms = server.tui_interval_ms;
+
+        let tui_task = tokio::task::spawn_blocking(move || {
+            run_embedded_tui(
+                tui_engine,
+                tui_gpu,
+                tui_logs,
+                tui_addr,
+                interval_ms,
+                tui_shutdown_tx,
+                stop_tui_bg,
+            )
+        });
+
+        let serve_res = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                tokio::select! {
+                    _ = shutdown_signal() => {},
+                    _ = tui_shutdown_rx => {},
+                }
+            })
+            .await;
+
+        stop_tui.store(true, Ordering::Relaxed);
+        let tui_res = tui_task.await;
+        gpu.shutdown();
+        serve_res?;
+        if let Ok(Err(e)) = tui_res {
+            tracing::error!("TUI exited with error: {e:#}");
+        }
+    } else {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown_signal())
+            .await?;
+        gpu.shutdown();
+    }
 
     if let Some(kv) = engine_for_stats.kv_offload_stats() {
         info!(
@@ -224,5 +275,5 @@ fn log_api_surfaces(host: &str, port: u16) {
     let root = format!("http://{client_host}:{port}");
     info!("OpenAI-compatible API:    {root}/v1 (models, completions, chat/completions)");
     info!("Anthropic-compatible API: {root}/v1/messages");
-    info!("Health / Metrics:         {root}/health, {root}/metrics");
+    info!("Health / Metrics / Stats: {root}/health, {root}/metrics, {root}/v1/stats");
 }

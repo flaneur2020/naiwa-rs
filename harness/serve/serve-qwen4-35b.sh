@@ -58,6 +58,7 @@
 #   PREFILL_REFILL    1 = refill loaned expert slots synchronously after prefill (default: 1;
 #                     set 0 to shave ~0.8-1.5s off TTFT and re-warm lazily during decode)
 #   DECODE_GRAPH      1 = enable per-layer CUDA graphs (default: 1; set 0 to disable)
+#   TUI               1 = launch interactive live metrics TUI (`--tui`, default: 0)
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -122,6 +123,10 @@ if [ -n "${DFLASH_MODEL:-}" ]; then
   ARGS+=(--dflash-model "$DFLASH_MODEL" --dflash-block-size "${DFLASH_BLOCK_SIZE:-6}")
 elif [ "${MTP:-1}" != "0" ]; then
   ARGS+=(--mtp --mtp-n-predict "${MTP_N:-2}" --mtp-draft-sampling "${SAMPLING:-greedy}")
+fi
+
+if [ "${TUI:-0}" != "0" ]; then
+  ARGS+=(--tui)
 fi
 
 exec "$BIN" "${ARGS[@]}" "$@"

@@ -6,9 +6,9 @@
 use std::collections::VecDeque;
 use std::sync::{
     atomic::{AtomicU64, AtomicUsize, Ordering},
-    Arc,
+    Arc, Mutex,
 };
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use candle_core::Tensor;
@@ -17,6 +17,7 @@ use naiwa_models::{
     ForwardInput, ForwardKind, HybridCache, HybridPrefixSnapshot, KvOffloadConfig, KvOffloadStats,
     KvOffloadStatsSnapshot, Qwen4ExpModel,
 };
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use crate::block_manager::{BlockManager, DEFAULT_BLOCK_SIZE};
@@ -120,20 +121,318 @@ pub struct GenerationRequest {
     pub sampling: SamplingParams,
 }
 
-/// Lightweight Prometheus-compatible counters maintained by the engine.
-#[derive(Default)]
+/// Serializable KV-offload counter snapshot for `/v1/stats` and TUI.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct KvOffloadMetric {
+    pub hits: u64,
+    pub misses: u64,
+    pub staged_bytes: u64,
+    pub d2h_bytes: u64,
+    pub promotions: u64,
+    pub evictions: u64,
+    pub overflow_splits: u64,
+    pub hit_rate: f64,
+}
+
+/// Summary of one completed inference request for rolling history & percentile calculation.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RequestMetric {
+    pub id: u64,
+    pub prompt_tokens: usize,
+    pub cached_prompt_tokens: usize,
+    pub completion_tokens: usize,
+    pub ttft_ms: f64,
+    pub tpot_ms: f64,
+    pub decode_tps: f64,
+    pub prefill_tps: f64,
+    pub total_ms: f64,
+    pub spec_steps: u64,
+    pub spec_drafted: u64,
+    pub spec_accepted: u64,
+    pub finish_reason: String,
+    pub finished_at_unix_ms: u64,
+}
+
+/// Live status of an in-flight request (prefilling or decoding).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ActiveRequestMetric {
+    pub id: u64,
+    pub phase: String,
+    pub prompt_tokens: usize,
+    pub prompt_cursor: usize,
+    pub generated_tokens: usize,
+    pub max_tokens: usize,
+    pub elapsed_ms: f64,
+    pub live_tps: f64,
+}
+
+/// Point-in-time structured snapshot of engine metrics for `/v1/stats` and the TUI.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct EngineStatsSnapshot {
+    pub uptime_secs: f64,
+    pub spec_mode: String,
+    pub requests_total: u64,
+    pub requests_active: u64,
+    pub requests_queued: u64,
+    pub prompt_tokens_total: u64,
+    pub completion_tokens_total: u64,
+    pub live_generated_tokens: u64,
+    pub kv_blocks_used: u64,
+    pub kv_blocks_total: u64,
+    pub kv_block_size: usize,
+    pub prefix_cache_hits: u64,
+    pub prefix_cache_misses: u64,
+    pub prefix_cache_slots_used: u64,
+    pub prefix_cache_slots_total: u64,
+    pub spec_steps: u64,
+    pub spec_drafted: u64,
+    pub spec_accepted: u64,
+    pub spec_accept_rate: f64,
+    pub spec_mean_accept_len: f64,
+    pub spec_verify_ms_avg: f64,
+    pub spec_draft_ms_avg: f64,
+    pub last_ttft_ms: f64,
+    pub last_tpot_ms: f64,
+    pub last_decode_tps: f64,
+    pub last_prefill_tps: f64,
+    pub p50_ttft_ms: f64,
+    pub p95_ttft_ms: f64,
+    pub p50_tpot_ms: f64,
+    pub kv_offload: Option<KvOffloadMetric>,
+    pub active_requests: Vec<ActiveRequestMetric>,
+    pub recent_requests: Vec<RequestMetric>,
+}
+
+const RECENT_REQUEST_HISTORY_CAP: usize = 32;
+
+fn store_f64_atomic(cell: &AtomicU64, val: f64) {
+    cell.store(val.to_bits(), Ordering::Relaxed);
+}
+
+fn load_f64_atomic(cell: &AtomicU64) -> f64 {
+    f64::from_bits(cell.load(Ordering::Relaxed))
+}
+
+fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = ((sorted.len() - 1) as f64 * p).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+fn unix_ms_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Lightweight Prometheus-compatible counters and live telemetry maintained by the engine.
 pub struct EngineMetrics {
+    pub started_at: Instant,
+    pub spec_mode: String,
+    pub kv_block_size: usize,
     pub requests_total: AtomicU64,
     pub requests_active: AtomicU64,
+    pub requests_queued: AtomicU64,
     pub prompt_tokens_total: AtomicU64,
     pub completion_tokens_total: AtomicU64,
+    pub live_generated_tokens: AtomicU64,
     pub kv_blocks_used: AtomicU64,
     pub kv_blocks_total: AtomicU64,
+    pub prefix_cache_hits: AtomicU64,
+    pub prefix_cache_misses: AtomicU64,
+    pub prefix_cache_slots_used: AtomicU64,
+    pub prefix_cache_slots_total: AtomicU64,
     pub mtp: MtpStats,
+    pub spec_verify_us_total: AtomicU64,
+    pub spec_draft_us_total: AtomicU64,
+    pub last_ttft_ms_bits: AtomicU64,
+    pub last_tpot_ms_bits: AtomicU64,
+    pub last_decode_tps_bits: AtomicU64,
+    pub last_prefill_tps_bits: AtomicU64,
     pub kv_offload: Option<Arc<KvOffloadStats>>,
+    recent_requests: Mutex<VecDeque<RequestMetric>>,
+    active_requests: Mutex<Vec<ActiveRequestMetric>>,
+}
+
+impl Default for EngineMetrics {
+    fn default() -> Self {
+        Self {
+            started_at: Instant::now(),
+            spec_mode: "none".to_string(),
+            kv_block_size: DEFAULT_BLOCK_SIZE,
+            requests_total: AtomicU64::new(0),
+            requests_active: AtomicU64::new(0),
+            requests_queued: AtomicU64::new(0),
+            prompt_tokens_total: AtomicU64::new(0),
+            completion_tokens_total: AtomicU64::new(0),
+            live_generated_tokens: AtomicU64::new(0),
+            kv_blocks_used: AtomicU64::new(0),
+            kv_blocks_total: AtomicU64::new(0),
+            prefix_cache_hits: AtomicU64::new(0),
+            prefix_cache_misses: AtomicU64::new(0),
+            prefix_cache_slots_used: AtomicU64::new(0),
+            prefix_cache_slots_total: AtomicU64::new(0),
+            mtp: MtpStats::default(),
+            spec_verify_us_total: AtomicU64::new(0),
+            spec_draft_us_total: AtomicU64::new(0),
+            last_ttft_ms_bits: AtomicU64::new(0.0_f64.to_bits()),
+            last_tpot_ms_bits: AtomicU64::new(0.0_f64.to_bits()),
+            last_decode_tps_bits: AtomicU64::new(0.0_f64.to_bits()),
+            last_prefill_tps_bits: AtomicU64::new(0.0_f64.to_bits()),
+            kv_offload: None,
+            recent_requests: Mutex::new(VecDeque::with_capacity(RECENT_REQUEST_HISTORY_CAP)),
+            active_requests: Mutex::new(Vec::new()),
+        }
+    }
 }
 
 impl EngineMetrics {
+    pub fn record_request(&self, metric: RequestMetric) {
+        store_f64_atomic(&self.last_ttft_ms_bits, metric.ttft_ms);
+        if metric.tpot_ms > 0.0 {
+            store_f64_atomic(&self.last_tpot_ms_bits, metric.tpot_ms);
+            store_f64_atomic(&self.last_decode_tps_bits, metric.decode_tps);
+        }
+        if metric.prefill_tps > 0.0 {
+            store_f64_atomic(&self.last_prefill_tps_bits, metric.prefill_tps);
+        }
+        let mut hist = self
+            .recent_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if hist.len() >= RECENT_REQUEST_HISTORY_CAP {
+            hist.pop_front();
+        }
+        hist.push_back(metric);
+    }
+
+    /// Reset cumulative session counters and request history while preserving live gauges.
+    pub fn reset_session_stats(&self) {
+        self.requests_total.store(0, Ordering::Relaxed);
+        self.prompt_tokens_total.store(0, Ordering::Relaxed);
+        self.completion_tokens_total.store(0, Ordering::Relaxed);
+        self.live_generated_tokens.store(0, Ordering::Relaxed);
+        self.prefix_cache_hits.store(0, Ordering::Relaxed);
+        self.prefix_cache_misses.store(0, Ordering::Relaxed);
+        self.mtp.steps.store(0, Ordering::Relaxed);
+        self.mtp.drafted_tokens.store(0, Ordering::Relaxed);
+        self.mtp.accepted_tokens.store(0, Ordering::Relaxed);
+        self.spec_verify_us_total.store(0, Ordering::Relaxed);
+        self.spec_draft_us_total.store(0, Ordering::Relaxed);
+        store_f64_atomic(&self.last_ttft_ms_bits, 0.0);
+        store_f64_atomic(&self.last_tpot_ms_bits, 0.0);
+        store_f64_atomic(&self.last_decode_tps_bits, 0.0);
+        store_f64_atomic(&self.last_prefill_tps_bits, 0.0);
+        self.recent_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    /// Point-in-time structured metrics snapshot for `/v1/stats` and the TUI.
+    pub fn snapshot(&self) -> EngineStatsSnapshot {
+        let spec_steps = self.mtp.steps.load(Ordering::Relaxed);
+        let spec_drafted = self.mtp.drafted_tokens.load(Ordering::Relaxed);
+        let spec_accepted = self.mtp.accepted_tokens.load(Ordering::Relaxed);
+        let spec_accept_rate = if spec_drafted > 0 {
+            spec_accepted as f64 / spec_drafted as f64
+        } else {
+            0.0
+        };
+        let spec_mean_accept_len = if spec_steps > 0 {
+            1.0 + (spec_accepted as f64 / spec_steps as f64)
+        } else {
+            0.0
+        };
+        let spec_verify_ms_avg = if spec_steps > 0 {
+            (self.spec_verify_us_total.load(Ordering::Relaxed) as f64 / spec_steps as f64) / 1000.0
+        } else {
+            0.0
+        };
+        let spec_draft_ms_avg = if spec_steps > 0 {
+            (self.spec_draft_us_total.load(Ordering::Relaxed) as f64 / spec_steps as f64) / 1000.0
+        } else {
+            0.0
+        };
+
+        let recent_requests: Vec<RequestMetric> = self
+            .recent_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect();
+        let active_requests: Vec<ActiveRequestMetric> = self
+            .active_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+
+        let mut ttfts: Vec<f64> = recent_requests
+            .iter()
+            .map(|r| r.ttft_ms)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .collect();
+        ttfts.sort_by(|a, b| a.total_cmp(b));
+        let mut tpots: Vec<f64> = recent_requests
+            .iter()
+            .map(|r| r.tpot_ms)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .collect();
+        tpots.sort_by(|a, b| a.total_cmp(b));
+
+        let kv_offload = self.kv_offload.as_ref().map(|s| {
+            let snap = s.snapshot();
+            KvOffloadMetric {
+                hits: snap.hits,
+                misses: snap.misses,
+                staged_bytes: snap.staged_bytes,
+                d2h_bytes: snap.d2h_bytes,
+                promotions: snap.promotions,
+                evictions: snap.evictions,
+                overflow_splits: snap.overflow_splits,
+                hit_rate: snap.hit_rate(),
+            }
+        });
+
+        EngineStatsSnapshot {
+            uptime_secs: self.started_at.elapsed().as_secs_f64(),
+            spec_mode: self.spec_mode.clone(),
+            requests_total: self.requests_total.load(Ordering::Relaxed),
+            requests_active: self.requests_active.load(Ordering::Relaxed),
+            requests_queued: self.requests_queued.load(Ordering::Relaxed),
+            prompt_tokens_total: self.prompt_tokens_total.load(Ordering::Relaxed),
+            completion_tokens_total: self.completion_tokens_total.load(Ordering::Relaxed),
+            live_generated_tokens: self.live_generated_tokens.load(Ordering::Relaxed),
+            kv_blocks_used: self.kv_blocks_used.load(Ordering::Relaxed),
+            kv_blocks_total: self.kv_blocks_total.load(Ordering::Relaxed),
+            kv_block_size: self.kv_block_size,
+            prefix_cache_hits: self.prefix_cache_hits.load(Ordering::Relaxed),
+            prefix_cache_misses: self.prefix_cache_misses.load(Ordering::Relaxed),
+            prefix_cache_slots_used: self.prefix_cache_slots_used.load(Ordering::Relaxed),
+            prefix_cache_slots_total: self.prefix_cache_slots_total.load(Ordering::Relaxed),
+            spec_steps,
+            spec_drafted,
+            spec_accepted,
+            spec_accept_rate,
+            spec_mean_accept_len,
+            spec_verify_ms_avg,
+            spec_draft_ms_avg,
+            last_ttft_ms: load_f64_atomic(&self.last_ttft_ms_bits),
+            last_tpot_ms: load_f64_atomic(&self.last_tpot_ms_bits),
+            last_decode_tps: load_f64_atomic(&self.last_decode_tps_bits),
+            last_prefill_tps: load_f64_atomic(&self.last_prefill_tps_bits),
+            p50_ttft_ms: percentile_sorted(&ttfts, 0.50),
+            p95_ttft_ms: percentile_sorted(&ttfts, 0.95),
+            p50_tpot_ms: percentile_sorted(&tpots, 0.50),
+            kv_offload,
+            active_requests,
+            recent_requests,
+        }
+    }
+
     /// Render lightweight Prometheus text exposition for `GET /metrics`.
     pub fn render_prometheus(&self) -> String {
         let reqs = self.requests_total.load(Ordering::Relaxed);
@@ -197,6 +496,7 @@ impl EngineMetrics {
 }
 
 struct SubmittedRequest {
+    req_id: u64,
     prompt_tokens: Vec<u32>,
     sampling: SamplingParams,
     tx: mpsc::UnboundedSender<StreamEvent>,
@@ -265,14 +565,30 @@ impl EngineHandle {
             .context("failed to pre-allocate QSA aux caches")?;
         let block_manager = BlockManager::new(cfg.num_blocks, cfg.block_size);
 
+        let spec_mode = if let Some(df) = &dflash {
+            let blk = cfg
+                .dflash_block_size
+                .unwrap_or(df.config().block_size)
+                .clamp(2, 8);
+            format!("dflash2 (b={blk})")
+        } else if let Some(mtp) = &cfg.mtp {
+            format!("mtp-{}", mtp.n_predict)
+        } else {
+            "none".to_string()
+        };
         let kv_offload_stats = cache.kv_offload().map(|o| Arc::clone(o.stats()));
         let metrics = Arc::new(EngineMetrics {
+            spec_mode,
+            kv_block_size: cfg.block_size,
             kv_offload: kv_offload_stats,
             ..EngineMetrics::default()
         });
         metrics
             .kv_blocks_total
             .store(cfg.num_blocks as u64, Ordering::Relaxed);
+        metrics
+            .prefix_cache_slots_total
+            .store(cfg.prefix_cache_n as u64, Ordering::Relaxed);
 
         let (tx, rx) = mpsc::unbounded_channel();
         let tok_worker = Arc::clone(&tokenizer);
@@ -336,10 +652,11 @@ impl EngineHandle {
         req: GenerationRequest,
     ) -> Result<mpsc::UnboundedReceiver<StreamEvent>> {
         let (tx, rx) = mpsc::unbounded_channel();
-        self.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
+        let req_id = self.metrics.requests_total.fetch_add(1, Ordering::Relaxed) + 1;
         self.metrics.requests_active.fetch_add(1, Ordering::Relaxed);
         self.tx
             .send(SubmittedRequest {
+                req_id,
                 prompt_tokens: req.prompt_tokens,
                 sampling: req.sampling,
                 tx,
@@ -351,7 +668,9 @@ impl EngineHandle {
 }
 
 struct ActiveSequence {
+    req_id: u64,
     prompt_tokens: Vec<u32>,
+    cached_prompt_tokens: usize,
     prompt_cursor: usize,
     kv_len: usize,
     cache_slot: usize,
@@ -364,6 +683,9 @@ struct ActiveSequence {
     generated_tokens: Vec<u32>,
     emitted_text: String,
     last_token: u32,
+    spec_steps: u64,
+    spec_drafted: u64,
+    spec_accepted: u64,
     mtp: MtpSeqState,
     dflash: Option<DFlashSeqState>,
     /// Populated on exact prompt prefix-cache hit: `(last_final_hidden, last_spec_hidden)` on device.
@@ -443,6 +765,19 @@ impl ActiveSequence {
             .map_or(total_ms, |t| t.duration_since(self.created_at).as_secs_f64() * 1000.0);
         let prompt_tokens = self.prompt_tokens.len();
         let completion_tokens = self.generated_tokens.len();
+        let decode_ms = (total_ms - ttft_ms).max(0.0);
+        let (tpot_ms, decode_tps) = if completion_tokens > 1 && decode_ms > 0.0 {
+            let tpot = decode_ms / (completion_tokens - 1) as f64;
+            (tpot, 1000.0 / tpot)
+        } else {
+            (0.0, 0.0)
+        };
+        let prefill_toks = prompt_tokens.saturating_sub(self.cached_prompt_tokens);
+        let prefill_tps = if prefill_toks > 0 && ttft_ms > 0.0 {
+            prefill_toks as f64 / (ttft_ms / 1000.0)
+        } else {
+            0.0
+        };
         metrics
             .prompt_tokens_total
             .fetch_add(prompt_tokens as u64, Ordering::Relaxed);
@@ -450,6 +785,22 @@ impl ActiveSequence {
             .completion_tokens_total
             .fetch_add(completion_tokens as u64, Ordering::Relaxed);
         metrics.requests_active.fetch_sub(1, Ordering::Relaxed);
+        metrics.record_request(RequestMetric {
+            id: self.req_id,
+            prompt_tokens,
+            cached_prompt_tokens: self.cached_prompt_tokens,
+            completion_tokens,
+            ttft_ms,
+            tpot_ms,
+            decode_tps,
+            prefill_tps,
+            total_ms,
+            spec_steps: self.spec_steps,
+            spec_drafted: self.spec_drafted,
+            spec_accepted: self.spec_accepted,
+            finish_reason: reason.as_openai_str().to_string(),
+            finished_at_unix_ms: unix_ms_now(),
+        });
         let _ = self.tx.send(StreamEvent::Done {
             finish_reason: reason,
             prompt_tokens,
@@ -526,6 +877,55 @@ impl EngineWorker {
             self.metrics
                 .kv_blocks_used
                 .store(self.bm.used_count() as u64, Ordering::Relaxed);
+            self.metrics
+                .requests_queued
+                .store(self.waiting.len() as u64, Ordering::Relaxed);
+            self.metrics
+                .prefix_cache_slots_used
+                .store(self.prefix_cache.len() as u64, Ordering::Relaxed);
+            self.publish_active_requests();
+        }
+    }
+
+    fn publish_active_requests(&self) {
+        if let Ok(mut guard) = self.metrics.active_requests.try_lock() {
+            guard.clear();
+            for seq in &self.prefilling {
+                guard.push(ActiveRequestMetric {
+                    id: seq.req_id,
+                    phase: "prefill".to_string(),
+                    prompt_tokens: seq.prompt_tokens.len(),
+                    prompt_cursor: seq.prompt_cursor,
+                    generated_tokens: seq.generated_tokens.len(),
+                    max_tokens: seq.sampler.params().max_tokens,
+                    elapsed_ms: seq.created_at.elapsed().as_secs_f64() * 1000.0,
+                    live_tps: 0.0,
+                });
+            }
+            for seq in &self.decoding {
+                let gen = seq.generated_tokens.len();
+                let live_tps = seq
+                    .first_token_at
+                    .map(|t| {
+                        let secs = t.elapsed().as_secs_f64();
+                        if gen > 1 && secs > 1e-4 {
+                            (gen - 1) as f64 / secs
+                        } else {
+                            0.0
+                        }
+                    })
+                    .unwrap_or(0.0);
+                guard.push(ActiveRequestMetric {
+                    id: seq.req_id,
+                    phase: "decode".to_string(),
+                    prompt_tokens: seq.prompt_tokens.len(),
+                    prompt_cursor: seq.prompt_tokens.len(),
+                    generated_tokens: gen,
+                    max_tokens: seq.sampler.params().max_tokens,
+                    elapsed_ms: seq.created_at.elapsed().as_secs_f64() * 1000.0,
+                    live_tps,
+                });
+            }
         }
     }
 
@@ -696,6 +1096,9 @@ impl EngineWorker {
                     Ok(()) => {
                         prompt_cursor = snap_len;
                         kv_len = snap_len;
+                        self.metrics
+                            .prefix_cache_hits
+                            .fetch_add(1, Ordering::Relaxed);
                         tracing::debug!(
                             reused = snap_len,
                             total = req.prompt_tokens.len(),
@@ -704,6 +1107,9 @@ impl EngineWorker {
                         );
                     }
                     Err(e) => {
+                        self.metrics
+                            .prefix_cache_misses
+                            .fetch_add(1, Ordering::Relaxed);
                         tracing::warn!("Hybrid prefix cache restore failed, falling back to cold prefill: {e}");
                         let _ = self.cache.reset_slot(slot);
                         if let Some(df_st) = dflash_state.as_mut() {
@@ -712,10 +1118,16 @@ impl EngineWorker {
                         cached_exact = None;
                     }
                 }
+            } else if self.cfg.prefix_cache_n > 0 {
+                self.metrics
+                    .prefix_cache_misses
+                    .fetch_add(1, Ordering::Relaxed);
             }
 
             self.prefilling.push(ActiveSequence {
+                req_id: req.req_id,
                 prompt_tokens: req.prompt_tokens,
+                cached_prompt_tokens: prompt_cursor,
                 prompt_cursor,
                 kv_len,
                 cache_slot: slot,
@@ -728,6 +1140,9 @@ impl EngineWorker {
                 generated_tokens: Vec::new(),
                 emitted_text: String::new(),
                 last_token: 0,
+                spec_steps: 0,
+                spec_drafted: 0,
+                spec_accepted: 0,
                 mtp: MtpSeqState::default(),
                 dflash: dflash_state,
                 cached_exact,
@@ -785,7 +1200,12 @@ impl EngineWorker {
                 }
             };
             let finish = match seq.emit_token(&self.tokenizer, first_tok) {
-                Ok(f) => f,
+                Ok(f) => {
+                    self.metrics
+                        .live_generated_tokens
+                        .fetch_add(1, Ordering::Relaxed);
+                    f
+                }
                 Err(e) => {
                     self.free_seq_blocks(&mut seq.block_table);
                     self.cache.free_slot(seq.cache_slot);
@@ -1020,7 +1440,12 @@ impl EngineWorker {
         };
 
         let finish = match seq.emit_token(&self.tokenizer, first_tok) {
-            Ok(f) => f,
+            Ok(f) => {
+                self.metrics
+                    .live_generated_tokens
+                    .fetch_add(1, Ordering::Relaxed);
+                f
+            }
             Err(e) => {
                 self.free_seq_blocks(&mut seq.block_table);
                 self.cache.free_slot(seq.cache_slot);
@@ -1314,8 +1739,17 @@ impl EngineWorker {
             let seq = &mut self.decoding[i];
             seq.kv_len += 1;
             match seq.emit_token(&self.tokenizer, tok) {
-                Ok(Some(reason)) => finished.push((i, Ok(reason))),
-                Ok(None) => {}
+                Ok(Some(reason)) => {
+                    self.metrics
+                        .live_generated_tokens
+                        .fetch_add(1, Ordering::Relaxed);
+                    finished.push((i, Ok(reason)));
+                }
+                Ok(None) => {
+                    self.metrics
+                        .live_generated_tokens
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 Err(e) => finished.push((i, Err(e.to_string()))),
             }
         }
@@ -1369,6 +1803,7 @@ impl EngineWorker {
         }
 
         // 1. Target parallel verify over [last_token, d_0, ..., d_{k-1}]
+        let t_mtp_verify0 = Instant::now();
         let mut verify_tokens = Vec::with_capacity(verify_len);
         verify_tokens.push(seq.last_token);
         for d in &drafts {
@@ -1458,6 +1893,12 @@ impl EngineWorker {
         self.metrics
             .mtp
             .record(k, outcome.accepted_drafts.len());
+        self.metrics
+            .spec_verify_us_total
+            .fetch_add(t_mtp_verify0.elapsed().as_micros() as u64, Ordering::Relaxed);
+        seq.spec_steps += 1;
+        seq.spec_drafted += k as u64;
+        seq.spec_accepted += outcome.accepted_drafts.len() as u64;
 
         // 3. Commit accepted prefix or tree branch bit-exactly (MUST compact KV before truncating blocks!)
         let keep = outcome.keep_rows;
@@ -1569,12 +2010,19 @@ impl EngineWorker {
         for &tok in &emitted {
             match seq.emit_token(&self.tokenizer, tok) {
                 Ok(Some(reason)) => {
+                    self.metrics
+                        .live_generated_tokens
+                        .fetch_add(1, Ordering::Relaxed);
                     self.free_seq_blocks(&mut seq.block_table);
                     self.cache.free_slot(seq.cache_slot);
                     seq.finish(reason, &self.metrics);
                     return;
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    self.metrics
+                        .live_generated_tokens
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 Err(e) => {
                     self.free_seq_blocks(&mut seq.block_table);
                     self.cache.free_slot(seq.cache_slot);
@@ -1592,6 +2040,7 @@ impl EngineWorker {
             .saturating_sub(seq.generated_tokens.len());
         let next_k = mtp_cfg.n_predict.min(remaining_budget.saturating_sub(1));
         if next_k > 0 {
+            let t_mtp_draft0 = Instant::now();
             if let Some(spec_h) = &out.spec_hidden {
                 let full_vocab = self.model.config().vocab_size;
                 let draft_vocab = if pending_warmup.is_some() {
@@ -1674,6 +2123,9 @@ impl EngineWorker {
                     seq.fail(format!("MTP refresh/draft failed: {e}"), &self.metrics);
                     return;
                 }
+                self.metrics
+                    .spec_draft_us_total
+                    .fetch_add(t_mtp_draft0.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
         }
 
@@ -1716,7 +2168,8 @@ impl EngineWorker {
 
         // 1. Target parallel verify over [anchor, d_0, ..., d_{k-1}] (seq_len = k + 1 <= 8).
         let prof = std::env::var("NAIWA_DFLASH_PROFILE").as_deref() == Ok("1");
-        let t_step0 = prof.then(Instant::now);
+        let t_df_verify0 = Instant::now();
+        let t_step0 = prof.then_some(t_df_verify0);
         let mut verify_tokens = Vec::with_capacity(verify_len);
         verify_tokens.push(seq.last_token);
         verify_tokens.extend_from_slice(&drafts);
@@ -1797,6 +2250,12 @@ impl EngineWorker {
         let accepted_count = outcome.accepted_drafts.len();
         let keep = outcome.keep_rows;
         self.metrics.mtp.record(k, accepted_count);
+        self.metrics
+            .spec_verify_us_total
+            .fetch_add(t_df_verify0.elapsed().as_micros() as u64, Ordering::Relaxed);
+        seq.spec_steps += 1;
+        seq.spec_drafted += k as u64;
+        seq.spec_accepted += accepted_count as u64;
 
         // 3. Roll back rejected suffix across paged KV, QSA, GDN, and PLE states.
         let new_kv_len = prev_kv_len + keep;
@@ -1824,12 +2283,19 @@ impl EngineWorker {
         for &tok in &emitted {
             match seq.emit_token(&self.tokenizer, tok) {
                 Ok(Some(reason)) => {
+                    self.metrics
+                        .live_generated_tokens
+                        .fetch_add(1, Ordering::Relaxed);
                     self.free_seq_blocks(&mut seq.block_table);
                     self.cache.free_slot(seq.cache_slot);
                     seq.finish(reason, &self.metrics);
                     return;
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    self.metrics
+                        .live_generated_tokens
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 Err(e) => {
                     self.free_seq_blocks(&mut seq.block_table);
                     self.cache.free_slot(seq.cache_slot);
@@ -1852,6 +2318,7 @@ impl EngineWorker {
             .clamp(2, 8);
         let next_k = (eff_blk - 1).min(remaining_budget.saturating_sub(1));
         if let (Some(df_st), Some(aux_h)) = (seq.dflash.as_mut(), &out.aux_hidden) {
+            let t_df_draft0 = Instant::now();
             let full_vocab = self.model.config().vocab_size;
             df_st.observe_tokens(&emitted, full_vocab);
             let res = (|| -> candle_core::Result<()> {
@@ -1899,6 +2366,9 @@ impl EngineWorker {
                 seq.fail(format!("DFlash2 ingest/draft failed: {e}"), &self.metrics);
                 return;
             }
+            self.metrics
+                .spec_draft_us_total
+                .fetch_add(t_df_draft0.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
 
         self.decoding.push(seq);

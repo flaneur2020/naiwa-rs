@@ -12,7 +12,8 @@ pub use block_manager::{
     compute_num_blocks, compute_num_blocks_with_offload, BlockManager, DEFAULT_BLOCK_SIZE,
 };
 pub use engine::{
-    EngineConfig, EngineHandle, EngineMetrics, FinishReason, GenerationRequest, StreamEvent,
+    ActiveRequestMetric, EngineConfig, EngineHandle, EngineMetrics, EngineStatsSnapshot,
+    FinishReason, GenerationRequest, KvOffloadMetric, RequestMetric, StreamEvent,
     DEFAULT_MAX_DECODE_STEPS_BEFORE_PREFILL, DEFAULT_MAX_NUM_BATCHED_TOKENS,
     DEFAULT_MAX_PREFILL_CHUNK_TOKENS,
 };

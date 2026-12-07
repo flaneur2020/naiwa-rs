@@ -3,7 +3,7 @@
 use std::sync::Mutex;
 
 /// Expert-cache counters since the last dump.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct CacheStats {
     /// One expert cache was installed in this process.
     pub installed: bool,
@@ -101,6 +101,14 @@ pub(crate) fn record_cache_result_stall() {
 
 pub(crate) fn record_cache_lookahead_dropped() {
     CACHE_STATS.lock().unwrap().lookahead_dropped += 1;
+}
+
+/// Non-destructive snapshot of the current process counters (used by live `/v1/stats` and TUI).
+pub fn snapshot_cache_stats() -> CacheStats {
+    CACHE_STATS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 /// Take and reset the counters. `installed` is process-level and survives the reset, so a dump

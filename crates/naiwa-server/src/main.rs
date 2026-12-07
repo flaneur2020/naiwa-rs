@@ -10,9 +10,11 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use clap::Parser;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
 
-use app::{run_serve, Cli, Command};
+use app::{run_remote_top, run_serve, Cli, Command, LogRingBuffer, LogRingLayer};
 
 // Tensor ops allocate fresh output buffers constantly; mimalloc removes page-fault churn.
 #[global_allocator]
@@ -48,18 +50,26 @@ async fn main() -> Result<()> {
     }
 
     let cli = Cli::parse();
-    init_tracing(cli.global.verbose);
+    let suppress_stdout_logs = matches!(
+        &cli.command,
+        Command::Serve { server, .. } if server.tui
+    ) || matches!(&cli.command, Command::Top { .. });
+    let logs = init_tracing(cli.global.verbose, suppress_stdout_logs);
 
     match cli.command {
         Command::Serve {
             model,
             runtime,
             server,
-        } => run_serve(model, runtime, server, cli.global, prompt_ceiling).await,
+        } => run_serve(model, runtime, server, cli.global, prompt_ceiling, logs).await,
+        Command::Top { url, interval_ms } => run_remote_top(url, interval_ms).await,
     }
 }
 
-fn init_tracing(verbose: u8) {
+fn init_tracing(verbose: u8, tui_mode: bool) -> LogRingBuffer {
+    // In `--tui` mode, echo startup logs to stderr until the alternate screen starts,
+    // then mute stderr so logs only flow into the TUI's Engine Logs panel.
+    let logs = LogRingBuffer::new(500, tui_mode);
     let level = match verbose {
         0 => "info",
         1 => "debug",
@@ -70,8 +80,19 @@ fn init_tracing(verbose: u8) {
             "warn,naiwa_rs={level},naiwa_server={level},naiwa_offload={level},naiwa_models={level},naiwa_runtime={level}"
         ))
     });
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .try_init();
+    let ring_layer = LogRingLayer::new(logs.clone());
+    if tui_mode {
+        let _ = tracing_subscriber::registry()
+            .with(filter)
+            .with(ring_layer)
+            .try_init();
+    } else {
+        let fmt_layer = tracing_subscriber::fmt::layer().with_target(false);
+        let _ = tracing_subscriber::registry()
+            .with(filter)
+            .with(fmt_layer)
+            .with(ring_layer)
+            .try_init();
+    }
+    logs
 }
