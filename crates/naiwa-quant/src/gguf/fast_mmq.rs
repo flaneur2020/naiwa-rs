@@ -411,6 +411,7 @@ struct DenseMmqRun<'a> {
     batch_size: usize,
     qk: usize,
     type_x: i32,
+    nrows_limit: Option<usize>,
 }
 
 impl DenseMmqRun<'_> {
@@ -441,7 +442,8 @@ impl DenseMmqRun<'_> {
 
         let mut outputs = Vec::with_capacity(self.weights.len());
         for weight in self.weights {
-            let (nrows, _) = weight.shape().dims2()?;
+            let (full_nrows, _) = weight.shape().dims2()?;
+            let nrows = self.nrows_limit.map_or(full_nrows, |lim| lim.min(full_nrows));
             let (weight_ptr, _weight_guard) = weight.device_ptr_with_guard(self.stream)?;
             let mut out = unsafe { self.dev.alloc::<T>(nrows * self.batch_size)? };
             {
@@ -555,6 +557,14 @@ impl DenseGluDownRun<'_> {
 }
 
 fn shared_lhs(weights: &[&QTensor], xs: &Tensor) -> Result<Vec<Tensor>> {
+    shared_lhs_limit(weights, xs, None)
+}
+
+fn shared_lhs_limit(
+    weights: &[&QTensor],
+    xs: &Tensor,
+    nrows_limit: Option<usize>,
+) -> Result<Vec<Tensor>> {
     let Some(first) = weights.first() else {
         candle_core::bail!("fast_mmq shared_lhs: at least one weight is required");
     };
@@ -654,6 +664,7 @@ fn shared_lhs(weights: &[&QTensor], xs: &Tensor) -> Result<Vec<Tensor>> {
         batch_size,
         qk,
         type_x,
+        nrows_limit,
     };
     match input_ty {
         DType::BF16 => run.launch(xs_cuda.as_cuda_slice::<half::bf16>()?, xs_offset),
@@ -790,6 +801,12 @@ fn down_from_glu(
 /// Compute one GGUF-quantized projection while preserving the input dtype.
 pub fn plain(w: &QTensor, xs: &Tensor) -> Result<Tensor> {
     let mut outputs = shared_lhs(&[w], xs)?;
+    Ok(outputs.pop().expect("one weight produces one output"))
+}
+
+/// Compute the first `nrows_limit` output rows of a GGUF-quantized projection (`0`-copy slice).
+pub fn plain_rows(w: &QTensor, xs: &Tensor, nrows_limit: usize) -> Result<Tensor> {
+    let mut outputs = shared_lhs_limit(&[w], xs, Some(nrows_limit))?;
     Ok(outputs.pop().expect("one weight produces one output"))
 }
 

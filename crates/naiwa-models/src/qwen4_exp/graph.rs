@@ -208,6 +208,8 @@ pub(crate) struct SeqGraphSlot {
     pub(crate) shexp_gate: Tensor,
     pub(crate) shared_out: Tensor,
     pub(crate) logits: Tensor,
+    /// Optional DFlash2 target hidden-tap buffers (`[1, seq_len, hidden]` each).
+    pub(crate) aux_taps: Vec<Tensor>,
 
     // Per-step dynamic metadata copied once before Layer 0
     pub(crate) active_lane_u32: Tensor,
@@ -236,6 +238,7 @@ impl SeqGraphSlot {
         half_rot: usize,
         top_k: usize,
         vocab_size: usize,
+        num_aux_taps: usize,
         max_blocks: usize,
         dtype: DType,
         logits_raw: bool,
@@ -243,6 +246,10 @@ impl SeqGraphSlot {
     ) -> Result<Self> {
         let hc_hidden = hc * hidden;
         let logits_dtype = if logits_raw { dtype } else { DType::F32 };
+        let mut aux_taps = Vec::with_capacity(num_aux_taps);
+        for _ in 0..num_aux_taps {
+            aux_taps.push(Tensor::zeros((1, seq_len, hidden), dtype, device)?);
+        }
         let (row_block_tables, row_context_lens) = if seq_len > 1 {
             (
                 Some(Tensor::zeros((seq_len, max_blocks), DType::U32, device)?),
@@ -265,6 +272,7 @@ impl SeqGraphSlot {
             shexp_gate: Tensor::zeros((seq_len, 1), dtype, device)?,
             shared_out: Tensor::zeros((1, seq_len, hidden), dtype, device)?,
             logits: Tensor::zeros((seq_len, vocab_size), logits_dtype, device)?,
+            aux_taps,
             active_lane_u32: Tensor::zeros((1,), DType::U32, device)?,
             cos: Tensor::zeros((1, seq_len, half_rot), dtype, device)?,
             sin: Tensor::zeros((1, seq_len, half_rot), dtype, device)?,

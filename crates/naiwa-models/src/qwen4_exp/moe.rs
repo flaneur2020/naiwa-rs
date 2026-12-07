@@ -24,7 +24,7 @@ impl SharedMlp {
             ) {
                 let k = xs.dim(xs.rank() - 1)?;
                 let rows = xs.elem_count() / k.max(1);
-                if rows <= 4 {
+                if rows <= 8 {
                     let dev = xs.device().as_cuda_device()?;
                     if let Some(out) = unsafe {
                         naiwa_quant::shared_mlp_fused_decode_small(

@@ -12,6 +12,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use candle_core::Tensor;
+use naiwa_dflash2::{DFlash2DraftModel, DFlash2PrefixSnapshot};
 use naiwa_models::{
     ForwardInput, ForwardKind, HybridCache, HybridPrefixSnapshot, KvOffloadConfig, KvOffloadStats,
     KvOffloadStatsSnapshot, Qwen4ExpModel,
@@ -19,6 +20,7 @@ use naiwa_models::{
 use tokio::sync::mpsc;
 
 use crate::block_manager::{BlockManager, DEFAULT_BLOCK_SIZE};
+use crate::dflash::{dflash_draft_block, dflash_verify_block, DFlashSeqState};
 use crate::mtp::{
     mtp_chain_drafts, mtp_warmup_chunk, verify_drafts, MtpConfig, MtpSeqState, MtpStats,
 };
@@ -40,6 +42,8 @@ pub struct EngineConfig {
     pub block_size: usize,
     pub default_seed: u64,
     pub mtp: Option<MtpConfig>,
+    /// Optional DFlash2 draft block size override (defaults to draft checkpoint `block_size`).
+    pub dflash_block_size: Option<usize>,
     /// Maximum number of host-RAM hybrid prompt prefix snapshots (`0` disables prefix caching).
     pub prefix_cache_n: usize,
     /// Optional live prompt-chunk ceiling updated by `naiwa-offload::PrefillStreams`.
@@ -61,6 +65,7 @@ impl Default for EngineConfig {
             block_size: DEFAULT_BLOCK_SIZE,
             default_seed: 0,
             mtp: None,
+            dflash_block_size: None,
             prefix_cache_n: 0,
             prompt_step_ceiling: None,
             kv_offload: None,
@@ -216,8 +221,19 @@ impl EngineHandle {
         tokenizer: Arc<GgufTokenizer>,
         cfg: EngineConfig,
     ) -> Result<Self> {
-        let has_mtp = cfg.mtp.is_some() && model.has_mtp();
-        if cfg.mtp.is_some() && !model.has_mtp() {
+        Self::spawn_with_dflash(model_id, model, None, tokenizer, cfg)
+    }
+
+    /// Spawn the synchronous GPU worker thread with an optional [`DFlash2DraftModel`].
+    pub fn spawn_with_dflash(
+        model_id: String,
+        model: Qwen4ExpModel,
+        dflash: Option<Arc<DFlash2DraftModel>>,
+        tokenizer: Arc<GgufTokenizer>,
+        cfg: EngineConfig,
+    ) -> Result<Self> {
+        let has_mtp = dflash.is_none() && cfg.mtp.is_some() && model.has_mtp();
+        if dflash.is_none() && cfg.mtp.is_some() && !model.has_mtp() {
             anyhow::bail!("MTP enabled in EngineConfig, but model has no loaded MTP head");
         }
         let max_model_len = cfg
@@ -225,7 +241,13 @@ impl EngineHandle {
             .map_or(model.config().max_position_embeddings, |cap| {
                 cap.min(model.config().max_position_embeddings)
             });
-        let mtp_lanes = cfg.mtp.as_ref().map_or(1, |m| (m.n_predict + 1).max(2));
+        let mtp_lanes = if let Some(df) = &dflash {
+            cfg.dflash_block_size
+                .unwrap_or(df.config().block_size)
+                .clamp(2, 8)
+        } else {
+            cfg.mtp.as_ref().map_or(1, |m| (m.n_predict + 1).max(2))
+        };
         let cache = HybridCache::new_with_options(
             model.config(),
             has_mtp,
@@ -262,6 +284,7 @@ impl EngineHandle {
             .spawn(move || {
                 let mut worker = EngineWorker {
                     model,
+                    dflash,
                     cache,
                     bm: block_manager,
                     tokenizer: tok_worker,
@@ -272,6 +295,7 @@ impl EngineHandle {
                     decoding: Vec::new(),
                     decode_steps_since_prefill: 0,
                     prefix_cache: VecDeque::new(),
+                    dflash_prefix_cache: VecDeque::new(),
                 };
                 worker.run(rx);
             })
@@ -341,6 +365,7 @@ struct ActiveSequence {
     emitted_text: String,
     last_token: u32,
     mtp: MtpSeqState,
+    dflash: Option<DFlashSeqState>,
     /// Populated on exact prompt prefix-cache hit: `(last_final_hidden, last_spec_hidden)` on device.
     cached_exact: Option<(Tensor, Option<Tensor>)>,
 }
@@ -442,6 +467,7 @@ impl ActiveSequence {
 
 struct EngineWorker {
     model: Qwen4ExpModel,
+    dflash: Option<Arc<DFlash2DraftModel>>,
     cache: HybridCache,
     bm: BlockManager,
     tokenizer: Arc<GgufTokenizer>,
@@ -452,6 +478,7 @@ struct EngineWorker {
     decoding: Vec<ActiveSequence>,
     decode_steps_since_prefill: usize,
     prefix_cache: VecDeque<HybridPrefixSnapshot>,
+    dflash_prefix_cache: VecDeque<Option<DFlash2PrefixSnapshot>>,
 }
 
 impl EngineWorker {
@@ -487,7 +514,9 @@ impl EngineWorker {
                 self.step_prefill();
             } else if has_decode {
                 self.decode_steps_since_prefill += 1;
-                if self.cfg.mtp.is_some() {
+                if self.dflash.is_some() {
+                    self.step_decode_dflash();
+                } else if self.cfg.mtp.is_some() {
                     self.step_decode_mtp();
                 } else {
                     self.step_decode_standard();
@@ -597,14 +626,37 @@ impl EngineWorker {
             let mut prompt_cursor = 0usize;
             let mut kv_len = 0usize;
             let mut cached_exact = None;
+            let mut dflash_state = match &self.dflash {
+                Some(df) => match DFlashSeqState::new(df) {
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        self.free_seq_blocks(&mut block_table);
+                        self.cache.free_slot(slot);
+                        self.metrics.requests_active.fetch_sub(1, Ordering::Relaxed);
+                        let _ = req
+                            .tx
+                            .send(StreamEvent::Error(format!("DFlash2 KV alloc failed: {e}")));
+                        continue;
+                    }
+                },
+                None => None,
+            };
 
             if let Some(idx) = matched_idx {
                 let dev = self.model.device().clone();
                 let snap = &self.prefix_cache[idx];
+                let df_snap = self.dflash_prefix_cache.get(idx).and_then(|s| s.as_ref());
                 let snap_len = snap.tokens.len();
                 let restore_res = (|| -> candle_core::Result<()> {
                     self.model
                         .restore_prefix(&mut self.cache, slot, &block_table, snap)?;
+                    if let Some(df_st) = dflash_state.as_mut() {
+                        if let Some(s) = df_snap {
+                            df_st.kv_cache.restore_from_cpu(s)?;
+                        } else {
+                            candle_core::bail!("missing DFlash2 prefix snapshot");
+                        }
+                    }
                     if req.prompt_tokens.len() == snap_len {
                         let fh = snap.last_final_hidden.to_device(&dev)?;
                         let sh = snap
@@ -613,28 +665,30 @@ impl EngineWorker {
                             .map(|t| t.to_device(&dev))
                             .transpose()?;
                         cached_exact = Some((fh, sh));
-                    } else if let (Some(mtp_cfg), Some(spec_cpu)) =
-                        (&self.cfg.mtp, &snap.last_spec_hidden)
-                    {
-                        // Extension match (`P' > P`): overwrite MTP KV slot `P - 1` with the true
-                        // shifted next prompt token `prompt[P]` before prefilling `P..P'`.
-                        let spec_dev = spec_cpu.to_device(&dev)?;
-                        let next_tok = [req.prompt_tokens[snap_len]];
-                        let _ = mtp_warmup_chunk(
-                            &self.model,
-                            &self.cache,
-                            &self.bm,
-                            slot,
-                            &block_table,
-                            &spec_dev,
-                            &next_tok,
-                            snap_len - 1,
-                            false,
-                            self.model.config().vocab_size,
-                            &mut sampler,
-                            mtp_cfg,
-                            &dev,
-                        )?;
+                    } else if self.dflash.is_none() {
+                        if let (Some(mtp_cfg), Some(spec_cpu)) =
+                            (&self.cfg.mtp, &snap.last_spec_hidden)
+                        {
+                            // Extension match (`P' > P`): overwrite MTP KV slot `P - 1` with the true
+                            // shifted next prompt token `prompt[P]` before prefilling `P..P'`.
+                            let spec_dev = spec_cpu.to_device(&dev)?;
+                            let next_tok = [req.prompt_tokens[snap_len]];
+                            let _ = mtp_warmup_chunk(
+                                &self.model,
+                                &self.cache,
+                                &self.bm,
+                                slot,
+                                &block_table,
+                                &spec_dev,
+                                &next_tok,
+                                snap_len - 1,
+                                false,
+                                self.model.config().vocab_size,
+                                &mut sampler,
+                                mtp_cfg,
+                                &dev,
+                            )?;
+                        }
                     }
                     Ok(())
                 })();
@@ -652,6 +706,9 @@ impl EngineWorker {
                     Err(e) => {
                         tracing::warn!("Hybrid prefix cache restore failed, falling back to cold prefill: {e}");
                         let _ = self.cache.reset_slot(slot);
+                        if let Some(df_st) = dflash_state.as_mut() {
+                            df_st.kv_cache.reset();
+                        }
                         cached_exact = None;
                     }
                 }
@@ -672,6 +729,7 @@ impl EngineWorker {
                 emitted_text: String::new(),
                 last_token: 0,
                 mtp: MtpSeqState::default(),
+                dflash: dflash_state,
                 cached_exact,
             });
         }
@@ -741,7 +799,32 @@ impl EngineWorker {
                 seq.finish(reason, &self.metrics);
                 return;
             }
-            if let (Some(mtp_cfg), Some(spec_h)) = (self.cfg.mtp.clone(), spec_h) {
+            if let (Some(dflash), Some(df_st)) = (&self.dflash, seq.dflash.as_mut()) {
+                let full_vocab = self.model.config().vocab_size;
+                df_st.observe_tokens(&seq.prompt_tokens, full_vocab);
+                df_st.observe_tokens(&[first_tok], full_vocab);
+                let eff_blk = self
+                    .cfg
+                    .dflash_block_size
+                    .unwrap_or(dflash.config().block_size)
+                    .clamp(2, 8);
+                let remaining_budget = seq
+                    .sampler
+                    .params()
+                    .max_tokens
+                    .saturating_sub(seq.generated_tokens.len());
+                let n_draft = (eff_blk - 1).min(remaining_budget.saturating_sub(1));
+                match dflash_draft_block(&self.model, dflash, df_st, first_tok, seq.kv_len, eff_blk, n_draft)
+                {
+                    Ok(drafts) => df_st.pending_drafts = drafts,
+                    Err(e) => {
+                        self.free_seq_blocks(&mut seq.block_table);
+                        self.cache.free_slot(seq.cache_slot);
+                        seq.fail(format!("DFlash2 prefix-cache draft failed: {e}"), &self.metrics);
+                        return;
+                    }
+                }
+            } else if let (Some(mtp_cfg), Some(spec_h)) = (self.cfg.mtp.clone(), spec_h) {
                 let full_vocab = self.model.config().vocab_size;
                 seq.mtp.observe_tokens(&seq.prompt_tokens, full_vocab);
                 let draft_vocab = seq.mtp.observe_tokens(&[first_tok], full_vocab);
@@ -825,7 +908,9 @@ impl EngineWorker {
             // Put back and let decode finish to free blocks
             self.prefilling.insert(0, seq);
             if !self.decoding.is_empty() {
-                if self.cfg.mtp.is_some() {
+                if self.dflash.is_some() {
+                    self.step_decode_dflash();
+                } else if self.cfg.mtp.is_some() {
                     self.step_decode_mtp();
                 } else {
                     self.step_decode_standard();
@@ -837,7 +922,7 @@ impl EngineWorker {
         let dev = self.model.device().clone();
         let chunk_ids = &seq.prompt_tokens[start..end];
         let pos_vec: Vec<u32> = (start as u32..end as u32).collect();
-        let mtp_enabled = self.cfg.mtp.is_some();
+        let mtp_enabled = self.dflash.is_none() && self.cfg.mtp.is_some();
 
         let step_res = (|| -> candle_core::Result<_> {
             let input_ids = Tensor::from_slice(chunk_ids, (1, chunk_len), &dev)?;
@@ -881,6 +966,18 @@ impl EngineWorker {
 
         seq.prompt_cursor = end;
         seq.kv_len = end;
+
+        // Ingest target hidden taps for this prefill chunk into DFlash2's sliding-window KV cache.
+        if let (Some(dflash), Some(df_st), Some(aux_h)) =
+            (&self.dflash, seq.dflash.as_mut(), &out.aux_hidden)
+        {
+            if let Err(e) = dflash.ingest_target_hidden(aux_h, start, &mut df_st.kv_cache) {
+                self.free_seq_blocks(&mut seq.block_table);
+                self.cache.free_slot(seq.cache_slot);
+                seq.fail(format!("DFlash2 prefill ingest failed: {e}"), &self.metrics);
+                return;
+            }
+        }
 
         if !is_final_chunk {
             // Warm up MTP KV cache for this intermediate chunk using known next tokens prompt[start+1..end+1]
@@ -998,10 +1095,16 @@ impl EngineWorker {
                     last_spec_h.as_ref(),
                 ) {
                     Ok(snap) => {
+                        let df_snap = seq
+                            .dflash
+                            .as_ref()
+                            .and_then(|st| st.kv_cache.snapshot_to_cpu().ok());
                         while self.prefix_cache.len() >= self.cfg.prefix_cache_n {
                             self.prefix_cache.pop_front();
+                            self.dflash_prefix_cache.pop_front();
                         }
                         self.prefix_cache.push_back(snap);
+                        self.dflash_prefix_cache.push_back(df_snap);
                     }
                     Err(e) => {
                         tracing::warn!("Hybrid prefix cache snapshot failed: {e}");
@@ -1048,6 +1151,32 @@ impl EngineWorker {
                         seq.fail(format!("MTP draft chain failed: {e}"), &self.metrics);
                         return;
                     }
+                }
+            }
+        }
+
+        if let (Some(dflash), Some(df_st)) = (&self.dflash, seq.dflash.as_mut()) {
+            let full_vocab = self.model.config().vocab_size;
+            df_st.observe_tokens(&seq.prompt_tokens, full_vocab);
+            df_st.observe_tokens(&[first_tok], full_vocab);
+            let eff_blk = self
+                .cfg
+                .dflash_block_size
+                .unwrap_or(dflash.config().block_size)
+                .clamp(2, 8);
+            let remaining_budget = seq
+                .sampler
+                .params()
+                .max_tokens
+                .saturating_sub(seq.generated_tokens.len());
+            let n_draft = (eff_blk - 1).min(remaining_budget.saturating_sub(1));
+            match dflash_draft_block(&self.model, dflash, df_st, first_tok, seq.kv_len, eff_blk, n_draft) {
+                Ok(drafts) => df_st.pending_drafts = drafts,
+                Err(e) => {
+                    self.free_seq_blocks(&mut seq.block_table);
+                    self.cache.free_slot(seq.cache_slot);
+                    seq.fail(format!("DFlash2 initial draft failed: {e}"), &self.metrics);
+                    return;
                 }
             }
         }
@@ -1545,6 +1674,230 @@ impl EngineWorker {
                     seq.fail(format!("MTP refresh/draft failed: {e}"), &self.metrics);
                     return;
                 }
+            }
+        }
+
+        self.decoding.push(seq);
+    }
+
+    /// DFlash2 block-diffusion speculative verify + target-tap ingest + parallel draft step.
+    fn step_decode_dflash(&mut self) {
+        if self.decoding.is_empty() {
+            return;
+        }
+        let dflash = Arc::clone(self.dflash.as_ref().expect("DFlash2 model"));
+        let dev = self.model.device().clone();
+        let mut seq = self.decoding.remove(0);
+
+        let drafts = seq
+            .dflash
+            .as_mut()
+            .map(|st| std::mem::take(&mut st.pending_drafts))
+            .unwrap_or_default();
+        if drafts.is_empty() {
+            self.decoding.insert(0, seq);
+            self.step_decode_standard();
+            return;
+        }
+
+        let k = drafts.len();
+        let verify_len = k + 1;
+        let prev_kv_len = seq.kv_len;
+        let verify_end_kv = prev_kv_len + verify_len;
+
+        if verify_end_kv > self.model.config().max_position_embeddings
+            || !self.bm.ensure_capacity(&mut seq.block_table, verify_end_kv)
+        {
+            self.free_seq_blocks(&mut seq.block_table);
+            self.cache.free_slot(seq.cache_slot);
+            seq.finish(FinishReason::Length, &self.metrics);
+            return;
+        }
+
+        // 1. Target parallel verify over [anchor, d_0, ..., d_{k-1}] (seq_len = k + 1 <= 8).
+        let prof = std::env::var("NAIWA_DFLASH_PROFILE").as_deref() == Ok("1");
+        let t_step0 = prof.then(Instant::now);
+        let mut verify_tokens = Vec::with_capacity(verify_len);
+        verify_tokens.push(seq.last_token);
+        verify_tokens.extend_from_slice(&drafts);
+
+        let mut used_graph = false;
+        let fwd = (|| -> candle_core::Result<_> {
+            let logits_raw = seq.sampler.is_greedy();
+            if seq.cache_slot == 0 {
+                if let Some(out) = self.model.forward_decode_graphed_host(
+                    &verify_tokens,
+                    prev_kv_len,
+                    seq.block_table.as_slice(),
+                    &mut self.cache,
+                    false,
+                    true,
+                    logits_raw,
+                    None,
+                )? {
+                    used_graph = true;
+                    return Ok(out);
+                }
+            }
+            let pos_vec: Vec<u32> = (prev_kv_len as u32..verify_end_kv as u32).collect();
+            let input_ids = Tensor::from_slice(&verify_tokens, (1, verify_len), &dev)?;
+            let position_ids = Tensor::from_slice(&pos_vec, (1, verify_len), &dev)?;
+            let meta = self.bm.build_meta(
+                &[seq.block_table.as_slice()],
+                &[verify_end_kv],
+                &[verify_len],
+                false,
+                &dev,
+            )?;
+            self.model.forward(
+                &ForwardInput {
+                    tokens_host: &verify_tokens,
+                    input_ids: &input_ids,
+                    position_ids: &position_ids,
+                    cache_slots: &[seq.cache_slot],
+                    seq_spans: &[(0, verify_len)],
+                    kv_lens: &[verify_end_kv],
+                    paged_meta: &meta,
+                    kind: ForwardKind::Verify,
+                    logit_indices: None,
+                    capture_spec_hidden: false,
+                    capture_verify_stash: true,
+                    logits_raw,
+                },
+                &mut self.cache,
+            )
+        })();
+
+        let out = match fwd {
+            Ok(o) => o,
+            Err(e) => {
+                self.free_seq_blocks(&mut seq.block_table);
+                self.cache.free_slot(seq.cache_slot);
+                seq.fail(format!("DFlash2 verify forward failed: {e}"), &self.metrics);
+                return;
+            }
+        };
+
+        // 2. Verify proposed linear block against target logits.
+        let outcome = match dflash_verify_block(&out.logits, &drafts, &mut seq.sampler) {
+            Ok(o) => o,
+            Err(e) => {
+                self.free_seq_blocks(&mut seq.block_table);
+                self.cache.free_slot(seq.cache_slot);
+                seq.fail(format!("DFlash2 verify sampling failed: {e}"), &self.metrics);
+                return;
+            }
+        };
+
+        let t_after_verify = prof.then(|| {
+            let _ = dev.synchronize();
+            Instant::now()
+        });
+
+        let accepted_count = outcome.accepted_drafts.len();
+        let keep = outcome.keep_rows;
+        self.metrics.mtp.record(k, accepted_count);
+
+        // 3. Roll back rejected suffix across paged KV, QSA, GDN, and PLE states.
+        let new_kv_len = prev_kv_len + keep;
+        if keep < verify_len {
+            self.truncate_seq_blocks(&mut seq.block_table, new_kv_len);
+            if let Some(stash) = out.verify_stash.as_ref() {
+                if let Err(e) =
+                    self.model
+                        .rollback_recurrent_prefixes(&mut self.cache, stash, &[(0, keep)])
+                {
+                    self.free_seq_blocks(&mut seq.block_table);
+                    self.cache.free_slot(seq.cache_slot);
+                    seq.fail(format!("DFlash2 verify rollback failed: {e}"), &self.metrics);
+                    return;
+                }
+            }
+        }
+        seq.kv_len = new_kv_len;
+
+        // 4. Emit accepted drafts + bonus token.
+        let mut emitted = Vec::with_capacity(keep);
+        emitted.extend_from_slice(&outcome.accepted_drafts);
+        emitted.push(outcome.bonus_token);
+
+        for &tok in &emitted {
+            match seq.emit_token(&self.tokenizer, tok) {
+                Ok(Some(reason)) => {
+                    self.free_seq_blocks(&mut seq.block_table);
+                    self.cache.free_slot(seq.cache_slot);
+                    seq.finish(reason, &self.metrics);
+                    return;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    self.free_seq_blocks(&mut seq.block_table);
+                    self.cache.free_slot(seq.cache_slot);
+                    seq.fail(format!("DFlash2 emit token failed: {e}"), &self.metrics);
+                    return;
+                }
+            }
+        }
+
+        // 5. Ingest accepted target hidden taps [0..keep] and propose next parallel block!
+        let remaining_budget = seq
+            .sampler
+            .params()
+            .max_tokens
+            .saturating_sub(seq.generated_tokens.len());
+        let eff_blk = self
+            .cfg
+            .dflash_block_size
+            .unwrap_or(dflash.config().block_size)
+            .clamp(2, 8);
+        let next_k = (eff_blk - 1).min(remaining_budget.saturating_sub(1));
+        if let (Some(df_st), Some(aux_h)) = (seq.dflash.as_mut(), &out.aux_hidden) {
+            let full_vocab = self.model.config().vocab_size;
+            df_st.observe_tokens(&emitted, full_vocab);
+            let res = (|| -> candle_core::Result<()> {
+                let keep_aux = if keep == verify_len {
+                    aux_h.clone()
+                } else {
+                    aux_h.narrow(0, 0, keep)?.contiguous()?
+                };
+                let t_ing0 = prof.then(Instant::now);
+                dflash.ingest_target_hidden(&keep_aux, prev_kv_len, &mut df_st.kv_cache)?;
+                let t_dr0 = prof.then(|| {
+                    let _ = dev.synchronize();
+                    Instant::now()
+                });
+                if next_k > 0 {
+                    df_st.pending_drafts = dflash_draft_block(
+                        &self.model,
+                        &dflash,
+                        df_st,
+                        outcome.bonus_token,
+                        seq.kv_len,
+                        eff_blk,
+                        next_k,
+                    )?;
+                }
+                if let (Some(t0), Some(tv), Some(ti), Some(td)) = (t_step0, t_after_verify, t_ing0, t_dr0) {
+                    let _ = dev.synchronize();
+                    let tend = Instant::now();
+                    eprintln!(
+                        "DFLASH_PROF graph={} vlen={} keep={} | verify={:.2}ms ingest={:.2}ms draft={:.2}ms tot={:.2}ms",
+                        used_graph,
+                        verify_len,
+                        keep,
+                        tv.duration_since(t0).as_secs_f64() * 1000.0,
+                        td.duration_since(ti).as_secs_f64() * 1000.0,
+                        tend.duration_since(td).as_secs_f64() * 1000.0,
+                        tend.duration_since(t0).as_secs_f64() * 1000.0,
+                    );
+                }
+                Ok(())
+            })();
+            if let Err(e) = res {
+                self.free_seq_blocks(&mut seq.block_table);
+                self.cache.free_slot(seq.cache_slot);
+                seq.fail(format!("DFlash2 ingest/draft failed: {e}"), &self.metrics);
+                return;
             }
         }
 

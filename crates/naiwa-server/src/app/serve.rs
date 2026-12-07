@@ -34,7 +34,12 @@ pub async fn run_serve(
         naiwa_offload::pipeline::prefill::set_prompt_step_ceiling(init_ceiling);
     }
 
-    let mtp_cfg = runtime.mtp.config();
+    let has_dflash = runtime.mtp.dflash_model.is_some();
+    let mtp_cfg = if has_dflash {
+        None
+    } else {
+        runtime.mtp.config()
+    };
     let chat_tmpl = runtime
         .jinja_explicit
         .as_deref()
@@ -103,15 +108,17 @@ pub async fn run_serve(
         block_size,
         default_seed: global.seed.unwrap_or(0),
         mtp: mtp_cfg,
+        dflash_block_size: runtime.mtp.dflash_block_size,
         prefix_cache_n: runtime.prefix_cache_n,
         prompt_step_ceiling: Some(prompt_ceiling),
         kv_offload: kv_offload_cfg,
         max_model_len: model_opts.source.max_model_len,
     };
 
-    let engine = EngineHandle::spawn(
+    let engine = EngineHandle::spawn_with_dflash(
         loaded.display_id.clone(),
         loaded.model,
+        loaded.dflash,
         loaded.tokenizer,
         engine_cfg,
     )?;

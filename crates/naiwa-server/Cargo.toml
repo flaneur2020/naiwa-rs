@@ -20,6 +20,7 @@ dirs.workspace = true
 futures.workspace = true
 mimalloc.workspace = true
 naiwa-attn.workspace = true
+naiwa-dflash2.workspace = true
 naiwa-models.workspace = true
 naiwa-offload = { workspace = true, optional = true }
 naiwa-quant.workspace = true
@@ -40,5 +41,6 @@ cuda = [
     "dep:naiwa-offload",
     "naiwa-offload/cuda",
     "naiwa-models/cuda",
+    "naiwa-dflash2/cuda",
     "naiwa-runtime/cuda",
 ]

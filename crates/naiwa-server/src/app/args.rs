@@ -289,6 +289,15 @@ pub struct MtpOptions {
     /// MTP draft sampling policy (`auto`, `greedy`, `probabilistic`)
     #[arg(long, value_enum, default_value_t)]
     pub mtp_draft_sampling: MtpDraftSamplingArg,
+
+    /// Path to a local HuggingFace DFlash2 draft model directory (e.g. `RadixArk/Qwen4-35B-A3B-Dflash2`).
+    /// Replaces built-in `blk.40` MTP with parallel block-diffusion drafting.
+    #[arg(long = "dflash-model", value_name = "DIR")]
+    pub dflash_model: Option<PathBuf>,
+
+    /// DFlash2 verification block size (default: draft checkpoint's `block_size`, clamped to 2..=8)
+    #[arg(long = "dflash-block-size", value_parser = parse_positive_usize, requires = "dflash_model")]
+    pub dflash_block_size: Option<usize>,
 }
 
 impl MtpOptions {

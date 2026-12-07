@@ -1,0 +1,24 @@
+[package]
+name = "naiwa-dflash2"
+description = "Standalone DFlash2 block-diffusion speculative drafter with grouped dynamic conv and host-resident bilinear candidate selector"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+candle-core.workspace = true
+candle-nn.workspace = true
+half.workspace = true
+memmap2.workspace = true
+naiwa-attn.workspace = true
+naiwa-quant.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[features]
+default = []
+cuda = ["candle-core/cuda", "candle-nn/cuda", "naiwa-quant/cuda", "naiwa-attn/cuda"]

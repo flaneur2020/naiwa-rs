@@ -2102,12 +2102,12 @@ pub unsafe fn indexed_moe_fused_decode_small_with_down_wait(
         ids: [0; 64],
         weights: [0.0; 64],
         unique_ids: [0; 64],
-        unique_tasks: [[-1; 4]; 64],
+        unique_tasks: [[-1; 8]; 64],
         n_unique: 0,
     };
     args.ids[..tasks].copy_from_slice(ids);
     args.weights[..tasks].copy_from_slice(weights);
-    if (2..=4).contains(&batch) {
+    if (2..=8).contains(&batch) {
         let mut n_unique = 0usize;
         for t in 0..batch {
             for e in 0..topk {
@@ -2211,7 +2211,7 @@ pub unsafe fn indexed_moe_fused_decode_small_with_down_wait(
     Ok(Some(final_out_tensor))
 }
 
-/// Fused small-batch (`batch <= 4`) shared-MLP decode: quantizes `xs` ONCE into
+/// Fused small-batch (`batch <= 8`) shared-MLP decode: quantizes `xs` ONCE into
 /// `MOE_DECODE_Q8_WORKSPACE` (so the following routed `indexed_moe_fused_decode_small`
 /// automatically reuses it!), runs `gate+up+act -> Q8_1` directly into `MOE_DECODE_MID_Q8_WORKSPACE`
 /// (eliminating the BF16 intermediate alloc and second quantize), and runs warp-per-row `down_proj`
@@ -2242,7 +2242,7 @@ pub unsafe fn shared_mlp_fused_decode_small(
         return Ok(None);
     }
     let batch = xs_contig.elem_count() / k.max(1);
-    if batch == 0 || batch > 4 {
+    if batch == 0 || batch > 8 {
         return Ok(None);
     }
     let xs_2d = xs_contig.reshape((batch, k))?;
@@ -2314,7 +2314,7 @@ pub unsafe fn shared_mlp_fused_decode_small(
             ids: [0; 64],
             weights: [0.0; 64],
             unique_ids: [0; 64],
-            unique_tasks: [[-1; 4]; 64],
+            unique_tasks: [[-1; 8]; 64],
             n_unique: 0,
         };
         for t in 0..batch {

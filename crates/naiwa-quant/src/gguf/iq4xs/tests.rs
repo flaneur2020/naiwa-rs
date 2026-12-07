@@ -1284,3 +1284,112 @@ fn vec_dot_q8_k_x2_matches_scalar_pair() {
     );
 }
 
+/// Verify `indexed_moe_fused_decode_small` at `batch = 8` (covering both single-token
+/// `n_active == 1` experts and multi-token shared experts in DFlash2 verify blocks).
+#[cfg(feature = "cuda")]
+#[test]
+fn cuda_indexed_moe_fused_decode_small_batch8_matches_cpu() {
+    use candle_core::{DType, Device, Tensor};
+
+    const HIDDEN: usize = 256;
+    const INTER: usize = 256;
+    const E: usize = 8;
+    const BATCH: usize = 8;
+    const TOPK: usize = 2;
+
+    fn pack(f: impl Fn(usize) -> f32, rows: usize) -> Vec<u8> {
+        let mut out = vec![0u8; rows * BLOCK_BYTES];
+        for r in 0..rows {
+            let row: Vec<f32> = (0..QK_K).map(|i| f(r * QK_K + i)).collect();
+            quantize_iq4_xs(&row, &mut out[r * BLOCK_BYTES..(r + 1) * BLOCK_BYTES]).unwrap();
+        }
+        out
+    }
+
+    let gate = pack(|i| ((i as f32) * 0.13).sin().abs() * 0.4 + 0.1, E * INTER);
+    let up = pack(|i| ((i as f32) * 0.17).cos().abs() * 0.4 + 0.1, E * INTER);
+    let down = pack(|i| ((i as f32) * 0.19).sin().abs() * 0.4 + 0.1, E * HIDDEN);
+    let x: Vec<f32> = (0..BATCH * HIDDEN)
+        .map(|i| ((i as f32) * 0.11).cos().abs() + 0.5)
+        .collect();
+    // Mix of shared experts (0, 1) and unique single-token experts (3, 4, 5, 6, 7).
+    let ids_data: [[u32; TOPK]; BATCH] = [
+        [0, 3],
+        [0, 4],
+        [1, 5],
+        [0, 1],
+        [1, 6],
+        [2, 7],
+        [0, 2],
+        [1, 0],
+    ];
+    let weights_data: [[f32; TOPK]; BATCH] = [
+        [0.6, 0.4],
+        [0.7, 0.3],
+        [0.5, 0.5],
+        [0.4, 0.6],
+        [0.8, 0.2],
+        [0.3, 0.7],
+        [0.55, 0.45],
+        [0.65, 0.35],
+    ];
+
+    let mut want = vec![0f32; BATCH * HIDDEN];
+    for t in 0..BATCH {
+        let xt = &x[t * HIDDEN..(t + 1) * HIDDEN];
+        for j in 0..TOPK {
+            let ex = ids_data[t][j] as usize;
+            let mut g = vec![0f32; INTER];
+            gemv(&gate[ex * INTER * BLOCK_BYTES..(ex + 1) * INTER * BLOCK_BYTES], xt, &mut g).unwrap();
+            let mut u = vec![0f32; INTER];
+            gemv(&up[ex * INTER * BLOCK_BYTES..(ex + 1) * INTER * BLOCK_BYTES], xt, &mut u).unwrap();
+            let act: Vec<f32> = g.iter().zip(&u).map(|(g, u)| (g / (1.0 + (-g).exp())) * u).collect();
+            let mut d = vec![0f32; HIDDEN];
+            gemv(&down[ex * HIDDEN * BLOCK_BYTES..(ex + 1) * HIDDEN * BLOCK_BYTES], &act, &mut d).unwrap();
+            let w = weights_data[t][j];
+            for o in 0..HIDDEN {
+                want[t * HIDDEN + o] += w * d[o];
+            }
+        }
+    }
+
+    let dev = Device::new_cuda(0).unwrap();
+    let cuda = dev.as_cuda_device().unwrap();
+    let gate_qt = crate::gguf::archive::qtensor_from_gguf_data(GgmlDType::IQ4XS, &gate, vec![E, INTER, HIDDEN], &dev).unwrap();
+    let up_qt = crate::gguf::archive::qtensor_from_gguf_data(GgmlDType::IQ4XS, &up, vec![E, INTER, HIDDEN], &dev).unwrap();
+    let down_qt = crate::gguf::archive::qtensor_from_gguf_data(GgmlDType::IQ4XS, &down, vec![E, HIDDEN, INTER], &dev).unwrap();
+    let xs = Tensor::from_vec(x, (BATCH, HIDDEN), &dev).unwrap().to_dtype(DType::BF16).unwrap();
+    let ids_flat: Vec<u32> = ids_data.iter().flatten().copied().collect();
+    let ws_flat: Vec<f32> = weights_data.iter().flatten().copied().collect();
+
+    let got = unsafe {
+        crate::gguf::cuda::indexed_moe_fused_decode_small_with_down_wait(
+            &gate_qt,
+            &up_qt,
+            &down_qt,
+            &xs,
+            &ids_flat,
+            &ws_flat,
+            BATCH,
+            TOPK,
+            crate::gguf::cuda::ACT_SILU,
+            false,
+            None,
+            cuda,
+        )
+    }
+    .unwrap()
+    .expect("small-batch b=8 path must run")
+    .to_dtype(DType::F32)
+    .unwrap()
+    .flatten_all()
+    .unwrap()
+    .to_vec1::<f32>()
+    .unwrap();
+    assert_eq!(got.len(), BATCH * HIDDEN);
+    for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+        let rel = (g - w).abs() / w.abs().max(1.0);
+        assert!(rel <= 0.05, "b=8 small fused decode element {i}: {g} vs {w}");
+    }
+}
+

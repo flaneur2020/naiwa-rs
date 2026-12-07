@@ -11,6 +11,7 @@ anyhow.workspace = true
 candle-core.workspace = true
 minijinja.workspace = true
 naiwa-attn.workspace = true
+naiwa-dflash2.workspace = true
 naiwa-models.workspace = true
 naiwa-quant.workspace = true
 rand.workspace = true
@@ -25,4 +26,4 @@ naiwa-offload = { workspace = true, features = ["cuda"] }
 
 [features]
 default = []
-cuda = ["candle-core/cuda", "naiwa-quant/cuda", "naiwa-attn/cuda", "naiwa-models/cuda"]
+cuda = ["candle-core/cuda", "naiwa-quant/cuda", "naiwa-attn/cuda", "naiwa-models/cuda", "naiwa-dflash2/cuda"]

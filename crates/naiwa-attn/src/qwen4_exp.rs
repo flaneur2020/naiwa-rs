@@ -224,6 +224,99 @@ mod ffi {
             dtype: i32,
             stream: i64,
         );
+        #[link_name = "naiwa_qwen4_topk_rows"]
+        pub(super) fn qwen4_topk_rows(
+            logits: *const c_void,
+            scratch: *mut c_void,
+            out_ids: *mut u32,
+            out_vals: *mut f32,
+            rows: i32,
+            vocab: i32,
+            k: i32,
+            dtype: i32,
+            stream: i64,
+        );
+        #[link_name = "naiwa_qwen4_dflash_grouped_conv"]
+        pub(super) fn qwen4_dflash_grouped_conv(
+            x: *const c_void,
+            coeffs: *const c_void,
+            base: *const f32,
+            out: *mut c_void,
+            m: i32,
+            hidden: i32,
+            taps: i32,
+            num_groups: i32,
+            group_size: i32,
+            side: i32,
+            dtype: i32,
+            stream: i64,
+        );
+        #[link_name = "naiwa_qwen4_dflash_qk_norm_rope"]
+        pub(super) fn qwen4_dflash_qk_norm_rope(
+            q: *mut c_void,
+            k: *mut c_void,
+            q_norm_w: *const c_void,
+            k_norm_w: *const c_void,
+            cos: *const c_void,
+            sin: *const c_void,
+            m: i32,
+            n_q_heads: i32,
+            n_kv_heads: i32,
+            head_dim: i32,
+            half_rot: i32,
+            eps: f32,
+            dtype: i32,
+            stream: i64,
+        );
+        #[link_name = "naiwa_qwen4_dflash_causal_gqa"]
+        pub(super) fn qwen4_dflash_causal_gqa(
+            q: *const c_void,
+            k_ctx: *const c_void,
+            v_ctx: *const c_void,
+            k_blk: *const c_void,
+            v_blk: *const c_void,
+            prefix_len_dev: *const u32,
+            out: *mut c_void,
+            m: i32,
+            prefix_len_val: i32,
+            ring_cap: i32,
+            sliding_window: i32,
+            n_q_heads: i32,
+            n_kv_heads: i32,
+            is_causal: i32,
+            scale: f32,
+            v_scale: f32,
+            dtype: i32,
+            stream: i64,
+        );
+        #[link_name = "naiwa_qwen4_dflash_write_ctx_kv"]
+        pub(super) fn qwen4_dflash_write_ctx_kv(
+            k_in: *const c_void,
+            v_in: *const c_void,
+            k_ctx: *mut c_void,
+            v_ctx: *mut c_void,
+            n: i32,
+            n_kv_heads: i32,
+            head_dim: i32,
+            ring_cap: i32,
+            start_pos: i32,
+            v_scale: f32,
+            dtype: i32,
+            stream: i64,
+        );
+        #[link_name = "naiwa_qwen4_dflash_add_rmsnorm"]
+        pub(super) fn qwen4_dflash_add_rmsnorm(
+            res: *const c_void,
+            delta: *const c_void,
+            weight: *const c_void,
+            res_out: *mut c_void,
+            norm_out: *mut c_void,
+            m: i32,
+            hidden: i32,
+            eps: f32,
+            dtype: i32,
+            stream: i64,
+        );
         #[link_name = "naiwa_qwen4_argmax_rows_with_prob"]
         pub(super) fn qwen4_argmax_rows_with_prob(
             logits: *const c_void,
@@ -1227,6 +1320,57 @@ pub fn argmax_rows(logits: &Tensor) -> Result<Tensor> {
         );
     }
     Ok(out)
+}
+
+/// Fast 2-stage multi-block CUDA top-K (`1 <= k <= 32`, `vocab <= 262_144`) over `[rows, vocab]`,
+/// returning `(ids [rows, k] U32, vals [rows, k] F32)` in descending order (lowest-id tie-break).
+pub fn topk_rows(logits: &Tensor, k: usize) -> Result<(Tensor, Tensor)> {
+    let logits = logits.contiguous()?;
+    let (rows, vocab) = if logits.rank() == 1 {
+        (1, logits.dim(0)?)
+    } else {
+        logits.dims2()?
+    };
+    if k == 0 || k > 32 || vocab > 262_144 {
+        candle_core::bail!("topk_rows supports 1 <= k <= 32 and vocab <= 262144, got k={k} vocab={vocab}");
+    }
+    let out_ids = empty(&[rows, k], DType::U32, logits.device())?;
+    let out_vals = empty(&[rows, k], DType::F32, logits.device())?;
+    let dev = logits.device().as_cuda_device()?;
+    let cu_stream = dev.cuda_stream();
+    let n_chunks = vocab.div_ceil(1024);
+    let scratch_bytes = rows * n_chunks * k * 8;
+    let mut map = ARGMAX_SCRATCH
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap();
+    let key = cu_stream.cu_stream() as usize;
+    let buf = match map.entry(key) {
+        std::collections::hash_map::Entry::Occupied(mut e) => {
+            if e.get().len() < scratch_bytes {
+                *e.get_mut() = unsafe { dev.alloc::<u8>(scratch_bytes)? };
+            }
+            e.into_mut()
+        }
+        std::collections::hash_map::Entry::Vacant(v) => {
+            v.insert(unsafe { dev.alloc::<u8>(scratch_bytes.max(32 * 1024))? })
+        }
+    };
+    let (scratch_ptr, _sg) = buf.device_ptr_mut(&cu_stream);
+    unsafe {
+        ffi::qwen4_topk_rows(
+            dev_ptr(&logits)? as *const _,
+            scratch_ptr as *mut _,
+            dev_ptr(&out_ids)? as *mut u32,
+            dev_ptr(&out_vals)? as *mut f32,
+            rows as i32,
+            vocab as i32,
+            k as i32,
+            dtype_code(logits.dtype())?,
+            cu_stream.cu_stream() as i64,
+        );
+    }
+    Ok((out_ids, out_vals))
 }
 
 /// Fast 2-stage multi-block CUDA top-3 + exact softmax probabilities over `[rows, vocab]`,
@@ -2484,6 +2628,211 @@ pub fn empty_cuda(shape: &[usize], dtype: DType, device: &Device) -> Result<Tens
     empty(shape, dtype, device)
 }
 
+/// Fused DFlash2 grouped dynamic K-tap depthwise convolution on CUDA.
+///
+/// `x`: `[M, hidden]`, `coeffs`: `[M, 2 * taps * num_groups]` (same dtype as `x`),
+/// `base`: `[taps, num_groups, group_size]` F32, `side`: `0` (input) or `1` (output).
+pub fn dflash_grouped_conv(
+    x: &Tensor,
+    coeffs: &Tensor,
+    base: &Tensor,
+    taps: usize,
+    num_groups: usize,
+    group_size: usize,
+    side: usize,
+) -> Result<Tensor> {
+    let x = x.contiguous()?;
+    let coeffs = coeffs.contiguous()?;
+    let (m, hidden) = x.dims2()?;
+    let out = empty(&[m, hidden], x.dtype(), x.device())?;
+    unsafe {
+        ffi::qwen4_dflash_grouped_conv(
+            dev_ptr(&x)? as *const _,
+            dev_ptr(&coeffs)? as *const _,
+            dev_ptr(base)? as *const f32,
+            dev_ptr(&out)? as *mut _,
+            m as i32,
+            hidden as i32,
+            taps as i32,
+            num_groups as i32,
+            group_size as i32,
+            side as i32,
+            dtype_code(x.dtype())?,
+            stream(x.device())?,
+        );
+    }
+    Ok(out)
+}
+
+/// In-place per-head RMSNorm + NeoX RoPE for DFlash2 Q (`[M, n_q_heads * head_dim]`, optional)
+/// and K (`[M, n_kv_heads * head_dim]`).
+#[allow(clippy::too_many_arguments)]
+pub fn dflash_qk_norm_rope_inplace(
+    q: Option<&Tensor>,
+    k: &Tensor,
+    q_norm_w: Option<&Tensor>,
+    k_norm_w: &Tensor,
+    cos: &Tensor,
+    sin: &Tensor,
+    m: usize,
+    n_q_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    half_rot: usize,
+    eps: f32,
+) -> Result<()> {
+    let (q_ptr, q_nw_ptr, eff_q_heads) = match (q, q_norm_w) {
+        (Some(qt), Some(qw)) if n_q_heads > 0 => (
+            dev_ptr(qt)? as *mut _,
+            dev_ptr(qw)? as *const _,
+            n_q_heads as i32,
+        ),
+        _ => (std::ptr::null_mut(), std::ptr::null(), 0),
+    };
+    unsafe {
+        ffi::qwen4_dflash_qk_norm_rope(
+            q_ptr,
+            dev_ptr(k)? as *mut _,
+            q_nw_ptr,
+            dev_ptr(k_norm_w)? as *const _,
+            dev_ptr(cos)? as *const _,
+            dev_ptr(sin)? as *const _,
+            m as i32,
+            eff_q_heads,
+            n_kv_heads as i32,
+            head_dim as i32,
+            half_rot as i32,
+            eps,
+            dtype_code(k.dtype())?,
+            stream(k.device())?,
+        );
+    }
+    Ok(())
+}
+
+/// Fused DFlash2 sliding-window ring + block causal GQA (`head_dim == 128`).
+///
+/// Reads `k_ctx`/`v_ctx` `[1, n_kv_heads, ring_cap, 128]` and `k_blk`/`v_blk`
+/// `[M, n_kv_heads * 128]` directly; returns `[M, n_q_heads * 128]`.
+/// When `prefix_len_dev` is `Some(t)` (`[1]` U32 on device), reads `prefix_len` dynamically
+/// on GPU (100% CUDA-graph capture-safe).
+#[allow(clippy::too_many_arguments)]
+pub fn dflash_causal_gqa(
+    q: &Tensor,
+    k_ctx: &Tensor,
+    v_ctx: &Tensor,
+    k_blk: &Tensor,
+    v_blk: &Tensor,
+    prefix_len_dev: Option<&Tensor>,
+    prefix_len_val: usize,
+    ring_cap: usize,
+    sliding_window: usize,
+    n_q_heads: usize,
+    n_kv_heads: usize,
+    is_causal: bool,
+    scale: f32,
+    v_scale: f32,
+) -> Result<Tensor> {
+    let m = q.dim(0)?;
+    let out = empty(&[m, n_q_heads * 128], q.dtype(), q.device())?;
+    let pl_ptr = match prefix_len_dev {
+        Some(t) => dev_ptr(t)? as *const u32,
+        None => std::ptr::null(),
+    };
+    unsafe {
+        ffi::qwen4_dflash_causal_gqa(
+            dev_ptr(q)? as *const _,
+            dev_ptr(k_ctx)? as *const _,
+            dev_ptr(v_ctx)? as *const _,
+            dev_ptr(k_blk)? as *const _,
+            dev_ptr(v_blk)? as *const _,
+            pl_ptr,
+            dev_ptr(&out)? as *mut _,
+            m as i32,
+            prefix_len_val as i32,
+            ring_cap as i32,
+            sliding_window as i32,
+            n_q_heads as i32,
+            n_kv_heads as i32,
+            i32::from(is_causal),
+            scale,
+            v_scale,
+            dtype_code(q.dtype())?,
+            stream(q.device())?,
+        );
+    }
+    Ok(out)
+}
+
+/// Write `[N, n_kv_heads * head_dim]` K/V directly into `[1, n_kv_heads, ring_cap, head_dim]`
+/// ring cache slots `(start_pos + t) % ring_cap`, applying `v_scale` on the fly.
+#[allow(clippy::too_many_arguments)]
+pub fn dflash_write_ctx_kv(
+    k_in: &Tensor,
+    v_in: &Tensor,
+    k_ctx: &Tensor,
+    v_ctx: &Tensor,
+    n: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    ring_cap: usize,
+    start_pos: usize,
+    v_scale: f32,
+) -> Result<()> {
+    unsafe {
+        ffi::qwen4_dflash_write_ctx_kv(
+            dev_ptr(k_in)? as *const _,
+            dev_ptr(v_in)? as *const _,
+            dev_ptr(k_ctx)? as *mut _,
+            dev_ptr(v_ctx)? as *mut _,
+            n as i32,
+            n_kv_heads as i32,
+            head_dim as i32,
+            ring_cap as i32,
+            start_pos as i32,
+            v_scale,
+            dtype_code(k_in.dtype())?,
+            stream(k_in.device())?,
+        );
+    }
+    Ok(())
+}
+
+/// Fused residual add + RMSNorm (`delta == Some(d)` updates `res_out = res + d` and computes
+/// `norm_out = rms_norm(res_out, weight, eps)`; `delta == None` computes standalone RMSNorm).
+pub fn dflash_add_rmsnorm(
+    res: &Tensor,
+    delta: Option<&Tensor>,
+    weight: &Tensor,
+    eps: f32,
+) -> Result<(Tensor, Tensor)> {
+    let (m, hidden) = res.dims2()?;
+    let norm_out = empty(&[m, hidden], res.dtype(), res.device())?;
+    let (delta_ptr, res_out_t, res_out_ptr) = match delta {
+        Some(d) => {
+            let ro = empty(&[m, hidden], res.dtype(), res.device())?;
+            let rp = dev_ptr(&ro)? as *mut _;
+            (dev_ptr(d)? as *const _, ro, rp)
+        }
+        None => (std::ptr::null(), res.clone(), std::ptr::null_mut()),
+    };
+    unsafe {
+        ffi::qwen4_dflash_add_rmsnorm(
+            dev_ptr(res)? as *const _,
+            delta_ptr,
+            dev_ptr(weight)? as *const _,
+            res_out_ptr,
+            dev_ptr(&norm_out)? as *mut _,
+            m as i32,
+            hidden as i32,
+            eps,
+            dtype_code(res.dtype())?,
+            stream(res.device())?,
+        );
+    }
+    Ok((res_out_t, norm_out))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3163,6 +3512,263 @@ mod tests {
         let v_src = v_cache.i((1, .., .., 1))?.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
         let v_dst = v_cache.i((0, .., .., 2))?.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
         assert_eq!(v_src, v_dst);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn cuda_topk_rows_matches_cpu_reference() -> Result<()> {
+        let device = Device::new_cuda(0)?;
+        let (rows, vocab, k) = (6usize, 4099usize, 16usize);
+        let data: Vec<f32> = (0..rows * vocab)
+            .map(|i| ((i as f32) * 0.0173).sin() * 12.0 + ((i % 97) as f32) * 0.05)
+            .collect();
+        let logits = Tensor::from_vec(data.clone(), (rows, vocab), &device)?;
+        let (ids_t, vals_t) = topk_rows(&logits, k)?;
+        let got_ids = ids_t.flatten_all()?.to_vec1::<u32>()?;
+        let got_vals = vals_t.flatten_all()?.to_vec1::<f32>()?;
+        for r in 0..rows {
+            let mut pairs: Vec<(u32, f32)> = data[r * vocab..(r + 1) * vocab]
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| (i as u32, v))
+                .collect();
+            pairs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            for j in 0..k {
+                let idx = r * k + j;
+                assert_eq!(got_ids[idx], pairs[j].0, "row {r} rank {j} id mismatch");
+                assert!(
+                    (got_vals[idx] - pairs[j].1).abs() < 1e-5,
+                    "row {r} rank {j} val mismatch: {} vs {}",
+                    got_vals[idx],
+                    pairs[j].1
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn cuda_dflash_grouped_conv_matches_cpu_reference() -> Result<()> {
+        let device = Device::new_cuda(0)?;
+        let (m, taps, g, gs) = (6usize, 2usize, 16usize, 8usize);
+        let hidden = g * gs;
+        let x_vec: Vec<f32> = (0..m * hidden).map(|i| ((i as f32) * 0.07).sin()).collect();
+        let c_vec: Vec<f32> = (0..m * 2 * taps * g)
+            .map(|i| ((i as f32) * 0.11).cos() * 0.25)
+            .collect();
+        let b_vec: Vec<f32> = (0..taps * hidden)
+            .map(|i| ((i as f32) * 0.13).sin() * 0.5)
+            .collect();
+        let x = Tensor::from_vec(x_vec, (m, hidden), &device)?.to_dtype(DType::BF16)?;
+        let coeffs = Tensor::from_vec(c_vec, (m, 2 * taps * g), &device)?.to_dtype(DType::BF16)?;
+        let base = Tensor::from_vec(b_vec.clone(), (taps, g, gs), &device)?;
+        let x_f = x.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+        let c_f = coeffs.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+        for side in 0..2 {
+            let out = dflash_grouped_conv(&x, &coeffs, &base, taps, g, gs, side)?;
+            let got = out.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+            for t in 0..m {
+                for ch in 0..hidden {
+                    let grp = ch / gs;
+                    let mut want = 0.0f32;
+                    for tap in 0..taps {
+                        if tap <= t {
+                            let w = b_vec[tap * hidden + ch]
+                                + c_f[((t * 2 + side) * taps + tap) * g + grp];
+                            want += w * x_f[(t - tap) * hidden + ch];
+                        }
+                    }
+                    let diff = (got[t * hidden + ch] - want).abs();
+                    assert!(diff <= 2e-2, "side {side} t={t} c={ch}: got {} want {want}", got[t * hidden + ch]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn cuda_dflash_qk_norm_rope_and_causal_gqa_match_cpu() -> Result<()> {
+        let device = Device::new_cuda(0)?;
+        let (m, ctx_n, ring_cap, sw) = (4usize, 10usize, 8usize, 16usize);
+        let (n_qh, n_kvh, hd, half_rot) = (4usize, 2usize, 128usize, 64usize);
+        let scale = (hd as f32).recip().sqrt();
+        let v_scale = 0.75f32;
+
+        let q = Tensor::from_vec(
+            (0..m * n_qh * hd).map(|i| ((i as f32) * 0.03).sin()).collect::<Vec<f32>>(),
+            (m, n_qh * hd),
+            &device,
+        )?
+        .to_dtype(DType::BF16)?;
+        let k_blk = Tensor::from_vec(
+            (0..m * n_kvh * hd).map(|i| ((i as f32) * 0.05).cos()).collect::<Vec<f32>>(),
+            (m, n_kvh * hd),
+            &device,
+        )?
+        .to_dtype(DType::BF16)?;
+        let v_blk = Tensor::from_vec(
+            (0..m * n_kvh * hd).map(|i| ((i as f32) * 0.07).sin()).collect::<Vec<f32>>(),
+            (m, n_kvh * hd),
+            &device,
+        )?
+        .to_dtype(DType::BF16)?;
+        let q_nw = Tensor::ones((hd,), DType::BF16, &device)?;
+        let k_nw = Tensor::ones((hd,), DType::BF16, &device)?;
+        let cos = Tensor::ones((1, m, half_rot), DType::BF16, &device)?;
+        let sin = Tensor::zeros((1, m, half_rot), DType::BF16, &device)?;
+
+        // Write `ctx_n > ring_cap` context tokens to exercise ring wrap-around.
+        let k_ctx = Tensor::zeros((1, n_kvh, ring_cap, hd), DType::BF16, &device)?;
+        let v_ctx = Tensor::zeros((1, n_kvh, ring_cap, hd), DType::BF16, &device)?;
+        let k_in = Tensor::from_vec(
+            (0..ctx_n * n_kvh * hd).map(|i| ((i as f32) * 0.02).sin()).collect::<Vec<f32>>(),
+            (ctx_n, n_kvh * hd),
+            &device,
+        )?
+        .to_dtype(DType::BF16)?;
+        let v_in = Tensor::from_vec(
+            (0..ctx_n * n_kvh * hd).map(|i| ((i as f32) * 0.04).cos()).collect::<Vec<f32>>(),
+            (ctx_n, n_kvh * hd),
+            &device,
+        )?
+        .to_dtype(DType::BF16)?;
+        dflash_write_ctx_kv(&k_in, &v_in, &k_ctx, &v_ctx, ctx_n, n_kvh, hd, ring_cap, 0, v_scale)?;
+
+        dflash_qk_norm_rope_inplace(
+            Some(&q),
+            &k_blk,
+            Some(&q_nw),
+            &k_nw,
+            &cos,
+            &sin,
+            m,
+            n_qh,
+            n_kvh,
+            hd,
+            half_rot,
+            1e-6,
+        )?;
+        let pl_dev = Tensor::from_slice(&[ctx_n as u32], (1,), &device)?;
+        let out_dev = dflash_causal_gqa(
+            &q,
+            &k_ctx,
+            &v_ctx,
+            &k_blk,
+            &v_blk,
+            Some(&pl_dev),
+            0,
+            ring_cap,
+            sw,
+            n_qh,
+            n_kvh,
+            true,
+            scale,
+            v_scale,
+        )?;
+        let out_host = dflash_causal_gqa(
+            &q,
+            &k_ctx,
+            &v_ctx,
+            &k_blk,
+            &v_blk,
+            None,
+            ctx_n,
+            ring_cap,
+            sw,
+            n_qh,
+            n_kvh,
+            true,
+            scale,
+            v_scale,
+        )?;
+        let diff_pl: f32 = (&out_dev.to_dtype(DType::F32)? - &out_host.to_dtype(DType::F32)?)?
+            .abs()?
+            .max_all()?
+            .to_scalar()?;
+        assert_eq!(diff_pl, 0.0, "device vs host prefix_len mismatch");
+
+        // Compare against exact CPU online-softmax reference over wrapped ring + causal block.
+        let qf = q.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+        let kbf = k_blk.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+        let vbf = v_blk.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+        let kcf = k_ctx.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+        let vcf = v_ctx.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+        let got = out_dev.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+        let ctx_count = ctx_n.min(sw - m).min(ring_cap);
+        let ctx_lo = ctx_n - ctx_count;
+        for t in 0..m {
+            for qh in 0..n_qh {
+                let kvh = qh / (n_qh / n_kvh);
+                let q_sl = &qf[(t * n_qh + qh) * hd..(t * n_qh + qh + 1) * hd];
+                let mut scores = Vec::new();
+                let mut vals: Vec<Vec<f32>> = Vec::new();
+                for idx in 0..ctx_count {
+                    let rp = (ctx_lo + idx) % ring_cap;
+                    let k_sl = &kcf[(kvh * ring_cap + rp) * hd..(kvh * ring_cap + rp + 1) * hd];
+                    let v_sl = &vcf[(kvh * ring_cap + rp) * hd..(kvh * ring_cap + rp + 1) * hd];
+                    let s: f32 = q_sl.iter().zip(k_sl).map(|(a, b)| a * b).sum::<f32>() * scale;
+                    scores.push(s);
+                    vals.push(v_sl.to_vec());
+                }
+                for j in 0..=t {
+                    let k_sl = &kbf[(j * n_kvh + kvh) * hd..(j * n_kvh + kvh + 1) * hd];
+                    let v_sl = &vbf[(j * n_kvh + kvh) * hd..(j * n_kvh + kvh + 1) * hd];
+                    let s: f32 = q_sl.iter().zip(k_sl).map(|(a, b)| a * b).sum::<f32>() * scale;
+                    scores.push(s);
+                    vals.push(v_sl.iter().map(|v| v * v_scale).collect());
+                }
+                let mx = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let exps: Vec<f32> = scores.iter().map(|s| (s - mx).exp()).collect();
+                let denom: f32 = exps.iter().sum();
+                for d in 0..hd {
+                    let want: f32 = exps.iter().zip(&vals).map(|(e, v)| e * v[d]).sum::<f32>() / denom;
+                    let g = got[(t * n_qh + qh) * hd + d];
+                    assert!((g - want).abs() <= 2e-2, "t={t} qh={qh} d={d}: got {g} want {want}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn cuda_dflash_add_rmsnorm_matches_cpu() -> Result<()> {
+        let device = Device::new_cuda(0)?;
+        let (m, hidden) = (6usize, 2048usize);
+        let res = Tensor::from_vec(
+            (0..m * hidden).map(|i| ((i as f32) * 0.013).sin()).collect::<Vec<f32>>(),
+            (m, hidden),
+            &device,
+        )?
+        .to_dtype(DType::BF16)?;
+        let delta = Tensor::from_vec(
+            (0..m * hidden).map(|i| ((i as f32) * 0.019).cos()).collect::<Vec<f32>>(),
+            (m, hidden),
+            &device,
+        )?
+        .to_dtype(DType::BF16)?;
+        let w = Tensor::from_vec(
+            (0..hidden).map(|i| 0.5 + ((i as f32) * 0.05).sin() * 0.2).collect::<Vec<f32>>(),
+            (hidden,),
+            &device,
+        )?
+        .to_dtype(DType::BF16)?;
+        let (res_out, norm_out) = dflash_add_rmsnorm(&res, Some(&delta), &w, 1e-6)?;
+        let ref_res = (&res + &delta)?;
+        let ref_norm = candle_nn::ops::rms_norm(&ref_res, &w, 1e-6)?;
+        let d_res: f32 = (&res_out.to_dtype(DType::F32)? - &ref_res.to_dtype(DType::F32)?)?
+            .abs()?
+            .max_all()?
+            .to_scalar()?;
+        let d_norm: f32 = (&norm_out.to_dtype(DType::F32)? - &ref_norm.to_dtype(DType::F32)?)?
+            .abs()?
+            .max_all()?
+            .to_scalar()?;
+        assert!(d_res <= 1e-2, "dflash_add_rmsnorm res diff {d_res}");
+        assert!(d_norm <= 2e-2, "dflash_add_rmsnorm norm diff {d_norm}");
         Ok(())
     }
 }

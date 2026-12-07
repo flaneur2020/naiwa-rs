@@ -72,6 +72,19 @@ pub fn qtensor_matmul(weight: &Arc<QTensor>, xs: &Tensor) -> Result<Tensor> {
         if rank >= 2 {
             let k = xs.dim(rank - 1)?;
             let batch_rows = xs.elem_count() / k.max(1);
+            let mmq_min = {
+                static MMQ_MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+                *MMQ_MIN.get_or_init(|| {
+                    std::env::var("NAIWA_MMQ_MIN_BATCH")
+                        .ok()
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(5)
+                })
+            };
+            let nrows = weight.shape().dims2().map_or(0, |(n, _)| n);
+            if batch_rows >= mmq_min && nrows >= 2048 && fast_mmq::supports(dtype) {
+                return fast_mmq::plain(weight, xs);
+            }
             if batch_rows <= fast_mmvq::MMVQ_MAX_BATCH && fast_mmvq::supports(dtype) {
                 return fast_mmvq::plain(weight, xs);
             }

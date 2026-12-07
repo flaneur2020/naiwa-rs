@@ -1361,6 +1361,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "naiwa-dflash2"
+version = "0.9.4"
+dependencies = [
+ "anyhow",
+ "candle-core",
+ "candle-nn",
+ "half",
+ "memmap2",
+ "naiwa-attn",
+ "naiwa-quant",
+ "rayon",
+ "serde",
+ "serde_json",
+ "tracing",
+]
+
+[[package]]
 name = "naiwa-models"
 version = "0.9.4"
 dependencies = [
@@ -1420,6 +1437,7 @@ dependencies = [
  "candle-core",
  "minijinja",
  "naiwa-attn",
+ "naiwa-dflash2",
  "naiwa-models",
  "naiwa-offload",
  "naiwa-quant",
@@ -1444,6 +1462,7 @@ dependencies = [
  "futures",
  "mimalloc",
  "naiwa-attn",
+ "naiwa-dflash2",
  "naiwa-models",
  "naiwa-offload",
  "naiwa-quant",

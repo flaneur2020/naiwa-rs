@@ -2,6 +2,7 @@
 //! Built-in MTP speculative decoding driver, and continuous-batching async inference engine.
 
 pub mod block_manager;
+pub mod dflash;
 pub mod engine;
 pub mod mtp;
 pub mod sampler;

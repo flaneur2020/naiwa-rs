@@ -178,7 +178,7 @@ impl HybridCache {
         let total_kv_layers = cfg.num_hidden_layers + usize::from(has_mtp);
         let mut kv_caches = Vec::with_capacity(total_kv_layers);
         let mut gdn_states = Vec::with_capacity(cfg.num_hidden_layers);
-        let slot0_lanes = if has_mtp && device.is_cuda() {
+        let slot0_lanes = if device.is_cuda() {
             mtp_checkpoint_lanes.max(1)
         } else {
             1
@@ -332,12 +332,8 @@ impl HybridCache {
             full_layers * (kv_per_layer + qsa_bk_per_layer + qsa_ring_per_layer)
         };
 
-        // GDN states: slot 0 gets `mtp_checkpoint_lanes` when MTP is on; other slots get 1.
-        let slot0_lanes = if has_mtp {
-            mtp_checkpoint_lanes.max(1)
-        } else {
-            1
-        };
+        // GDN states: slot 0 gets `mtp_checkpoint_lanes` when speculative verify is active; others get 1.
+        let slot0_lanes = mtp_checkpoint_lanes.max(1);
         let total_lanes = if max_seqs == 0 {
             0
         } else {

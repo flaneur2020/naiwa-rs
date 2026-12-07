@@ -85,6 +85,8 @@ pub struct ForwardOutput {
     pub spec_hidden: Option<Tensor>,
     /// Final collapsed hidden state `[1, hidden]` for the last logit row on `Prefill` (for prefix cache).
     pub last_final_hidden: Option<Tensor>,
+    /// Concatenated target hidden-layer taps `[n_tokens, num_taps * hidden]` for DFlash2 when enabled.
+    pub aux_hidden: Option<Tensor>,
     /// Recurrent rollback stash when `capture_verify_stash == true`.
     pub verify_stash: Option<RecurrentVerifyStash>,
 }
@@ -98,6 +100,8 @@ pub struct Qwen4ExpModel {
     lm_head: QLinear,
     rotary_emb: Arc<RotaryEmbedding>,
     mtp: Option<Qwen4ExpMtpHead>,
+    /// Optional 0-based layer indices whose `attn_hc.mix` inputs are captured for DFlash2.
+    dflash_capture_layers: Vec<usize>,
     device: Device,
     dtype: DType,
     #[cfg(feature = "cuda")]
@@ -145,6 +149,7 @@ impl Qwen4ExpModel {
             lm_head,
             rotary_emb,
             mtp,
+            dflash_capture_layers: Vec::new(),
             device,
             dtype,
             #[cfg(feature = "cuda")]
@@ -196,6 +201,27 @@ impl Qwen4ExpModel {
 
     pub fn has_mtp(&self) -> bool {
         self.mtp.is_some()
+    }
+
+    /// Configure target layer indices whose `attn_hc.mix` inputs (`[n_tokens, hidden]`) are
+    /// captured and concatenated into `ForwardOutput::aux_hidden` for DFlash2 drafting.
+    pub fn set_dflash_capture_layers(&mut self, layers: Vec<usize>) {
+        self.dflash_capture_layers = layers;
+        #[cfg(feature = "cuda")]
+        if let Ok(mut g) = self.decode_graphs.lock() {
+            g.slots.clear();
+        }
+    }
+
+    pub fn dflash_capture_layers(&self) -> &[usize] {
+        &self.dflash_capture_layers
+    }
+
+    #[inline]
+    fn dflash_tap_index(&self, layer_idx: usize) -> Option<usize> {
+        self.dflash_capture_layers
+            .iter()
+            .position(|&l| l == layer_idx)
     }
 
     pub fn mtp_kv_layer_idx(&self) -> Option<usize> {
@@ -282,6 +308,10 @@ impl Qwen4ExpModel {
             if let Some(qt) = self.lm_head.qtensor() {
                 let k = hidden.dim(hidden.rank() - 1)?;
                 let b = hidden.elem_count() / k.max(1);
+                if b >= 5 && nrows_limit >= 2048 && naiwa_quant::gguf::fast_mmq::supports(qt.dtype())
+                {
+                    return naiwa_quant::gguf::fast_mmq::plain_rows(qt, hidden, nrows_limit);
+                }
                 if b <= naiwa_quant::gguf::fast_mmvq::MMVQ_MAX_BATCH
                     && naiwa_quant::gguf::fast_mmvq::supports(qt.dtype())
                 {
@@ -325,7 +355,7 @@ impl Qwen4ExpModel {
             && !probe::enabled()
             && matches!(input.kind, ForwardKind::Decode | ForwardKind::Verify)
             && batch == 1
-            && (1..=4).contains(&seq_len)
+            && (1..=8).contains(&seq_len)
             && input.cache_slots == [0]
             && input.seq_spans == [(0, seq_len)]
             && mode == QsaMode::Dense
@@ -400,6 +430,8 @@ impl Qwen4ExpModel {
             ple_layer.begin_prefetch(input.tokens_host, input.seq_spans, input.cache_slots, ple_states)
         });
 
+        let mut aux_taps: Vec<Option<Tensor>> = vec![None; self.dflash_capture_layers.len()];
+
         for (i, layer) in self.layers.iter().enumerate() {
             if i == 0 {
                 probe::boundary(&res, i, "next_model");
@@ -432,6 +464,9 @@ impl Qwen4ExpModel {
             };
             probe::boundary(&xn, i, "attn_norm_end");
             let (h, inject) = layer.attn_hc.mix_and_inject(&xn)?;
+            if let Some(tap_idx) = self.dflash_tap_index(i) {
+                aux_taps[tap_idx] = Some(h.reshape((n_tokens, self.cfg.hidden_size))?.contiguous()?);
+            }
             probe::boundary(&h, i, "attn_mix_end");
             probe::boundary(&h, i, "mixer_start");
 
@@ -538,10 +573,25 @@ impl Qwen4ExpModel {
             (logits, last_final_hidden)
         };
 
+        let aux_hidden = if aux_taps.is_empty() {
+            None
+        } else {
+            let parts: Vec<Tensor> = aux_taps
+                .into_iter()
+                .map(|t| {
+                    t.ok_or_else(|| {
+                        candle_core::Error::msg("missing DFlash2 target hidden tap during forward")
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Some(Tensor::cat(&parts, 1)?)
+        };
+
         Ok(ForwardOutput {
             logits,
             spec_hidden,
             last_final_hidden,
+            aux_hidden,
             verify_stash,
         })
     }
@@ -588,7 +638,7 @@ impl Qwen4ExpModel {
                 || !graph::graphs_enabled()
                 || self.device.as_cuda_device()?.cuda_stream().context().is_event_tracking()
                 || probe::enabled()
-                || !(1..=4).contains(&seq_len)
+                || !(1..=8).contains(&seq_len)
                 || mode != QsaMode::Dense
                 || cache.kv_offload().is_some()
                 || self.cfg.gdn.head_k_dim != 128
@@ -646,6 +696,7 @@ impl Qwen4ExpModel {
                     self.cfg.half_rot(),
                     self.cfg.num_experts_per_tok,
                     self.cfg.vocab_size,
+                    self.dflash_capture_layers.len(),
                     max_blocks,
                     self.dtype,
                     logits_raw,
@@ -684,9 +735,9 @@ impl Qwen4ExpModel {
                     res_bf16.extend_from_slice(row);
                 }
             }
-            let mut pos_host = [0u32; 4];
+            let mut pos_host = [0u32; 8];
             if let Some(parents) = tree_parents.filter(|p| p.len() == seq_len) {
-                let mut depth = [0u32; 4];
+                let mut depth = [0u32; 8];
                 for q in 0..seq_len {
                     let par = parents[q];
                     depth[q] = if par < 0 { 0 } else { depth[par as usize] + 1 };
@@ -818,6 +869,9 @@ impl Qwen4ExpModel {
                                 layer.attn_hc.norm(&slot.res)?
                             };
                             let (h, attn_inject) = layer.attn_hc.mix_and_inject(&xn)?;
+                            if let Some(tap_idx) = self.dflash_tap_index(i) {
+                                graph::copy_tensor_into(&h, &slot.aux_taps[tap_idx], stream)?;
+                            }
                             let mixer_out = gdn.forward_seq_with_lane_tensor(
                                 &h,
                                 gdn_state,
@@ -907,6 +961,9 @@ impl Qwen4ExpModel {
                                 layer.attn_hc.norm(&slot.res)?
                             };
                             let (h, attn_inject) = layer.attn_hc.mix_and_inject(&xn)?;
+                            if let Some(tap_idx) = self.dflash_tap_index(i) {
+                                graph::copy_tensor_into(&h, &slot.aux_taps[tap_idx], stream)?;
+                            }
                             let mixer_out = attn.forward(
                                 &h,
                                 &qsa_cos_sin,
@@ -1018,10 +1075,22 @@ impl Qwen4ExpModel {
         }
         graph::launch_graph(slot.tail_graph.as_ref().unwrap())?;
 
+        let aux_hidden = if slot.aux_taps.is_empty() {
+            None
+        } else {
+            let parts: Vec<Tensor> = slot
+                .aux_taps
+                .iter()
+                .map(|t| t.reshape((seq_len, self.cfg.hidden_size)))
+                .collect::<Result<Vec<_>>>()?;
+            Some(Tensor::cat(&parts, 1)?)
+        };
+
         Ok(ForwardOutput {
             logits: slot.logits.clone(),
             spec_hidden,
             last_final_hidden: None,
+            aux_hidden,
             verify_stash,
         })
     }
@@ -1085,6 +1154,7 @@ impl Qwen4ExpModel {
                 self.cfg.half_rot(),
                 self.cfg.num_experts_per_tok,
                 self.cfg.vocab_size,
+                self.dflash_capture_layers.len(),
                 max_blocks,
                 self.dtype,
                 input.logits_raw,

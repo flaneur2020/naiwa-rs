@@ -7,6 +7,7 @@ use anyhow::{bail, Result};
 #[cfg(feature = "cuda")]
 use anyhow::Context;
 use candle_core::{DType, Device};
+use naiwa_dflash2::{DFlash2DraftModel, DFlash2Quant};
 #[cfg(feature = "cuda")]
 use naiwa_models::{estimate_model_vram, HybridCache, Qwen4ExpConfig};
 use naiwa_models::{open_gguf_archive, Qwen4ExpModel};
@@ -36,6 +37,7 @@ const PROFILE_EXPERTS: usize = 1024;
 pub struct LoadedServerModel {
     pub display_id: String,
     pub model: Qwen4ExpModel,
+    pub dflash: Option<Arc<DFlash2DraftModel>>,
     pub tokenizer: Arc<GgufTokenizer>,
     #[cfg(feature = "cuda")]
     pub provider: Option<Arc<GpuCacheMoeProvider>>,
@@ -134,6 +136,17 @@ pub fn load_model(
     };
     let dtype = model_opts.source.dtype.resolve(device.is_cuda());
 
+    // Load optional DFlash2 draft model BEFORE querying free VRAM for `--expert-cache-gb auto`
+    // so the expert cache budget automatically accounts for DFlash2's exact GPU weight footprint.
+    let dflash: Option<Arc<DFlash2DraftModel>> = match &runtime.mtp.dflash_model {
+        Some(dir) => {
+            ensure_local_dir(dir, "DFlash2 draft model directory (--dflash-model)")?;
+            let quant = DFlash2Quant::from_env(&device);
+            Some(Arc::new(DFlash2DraftModel::load(dir, quant, &device)?))
+        }
+        None => None,
+    };
+
     // Open GGUF headers up front so we know exact per-layer expert slot sizes and dense weight
     // VRAM before deciding `--expert-cache-gb auto` and global profile-weighted per-layer slots.
     let archive = open_gguf_archive(&paths)?;
@@ -150,10 +163,28 @@ pub fn load_model(
             .expert_cache_gb
             .context("`--cpu-moe` requires `--expert-cache-gb`")?;
         let block_size = model_opts.paged_attn.block_size.unwrap_or(DEFAULT_BLOCK_SIZE);
-        let mtp_lanes = runtime
-            .mtp
-            .config()
-            .map_or(1, |m| (m.n_predict + 1).max(2));
+        let mtp_lanes = if let Some(df) = &dflash {
+            runtime
+                .mtp
+                .dflash_block_size
+                .unwrap_or(df.config().block_size)
+                .clamp(2, 8)
+        } else {
+            runtime
+                .mtp
+                .config()
+                .map_or(1, |m| (m.n_predict + 1).max(2))
+        };
+        let dflash_kv_bytes = dflash.as_ref().map_or(0u64, |df| {
+            let cap = df.config().sliding_window + df.config().block_size.max(64);
+            (runtime.max_seqs.max(1)
+                * df.config().num_hidden_layers
+                * 2
+                * df.config().num_key_value_heads
+                * cap
+                * df.config().head_dim
+                * 2) as u64
+        });
         let pre_free = query_free_vram_bytes(&device);
         let kv_offload_cfg = model_opts.paged_attn.kv_offload_config();
         let est_blocks = compute_num_blocks_with_offload(
@@ -194,11 +225,11 @@ pub fn load_model(
                     // Scale reserve with MTP lanes (each extra verify seq_len captures 40 CUDA graphs
                     // + scratch pools; keeping ~500 MiB free avoids NVIDIA sysmem paging fallback).
                     (true, false) if est_blocks * block_size <= 4096 => {
-                        560 + 48 * mtp_lanes as u64
+                        560 + 48 * mtp_lanes.min(4) as u64
                     }
                     (true, false) => 720,
                     (false, true) => 672,
-                    (false, false) => 560 + 48 * mtp_lanes as u64,
+                    (false, false) => 560 + 48 * mtp_lanes.min(4) as u64,
                 };
                 let reserve_mib: u64 = std::env::var("NAIWA_AUTO_CACHE_RESERVE_MIB")
                     .ok()
@@ -208,6 +239,7 @@ pub fn load_model(
                 let non_cache = vram_plan.base_dense_bytes
                     + vram_plan.mtp_bytes
                     + hybrid_cache_bytes
+                    + dflash_kv_bytes
                     + staging_bytes
                     + reserve_bytes;
                 let avail = free.saturating_sub(non_cache);
@@ -296,13 +328,20 @@ pub fn load_model(
         "Loading `{display_id}` ({} GGUF file(s), device={device:?}, dtype={dtype:?}, mtp={load_mtp})",
         paths.len()
     );
-    let model = Qwen4ExpModel::load_from_archive(
+    let mut model = Qwen4ExpModel::load_from_archive(
         Arc::clone(&archive),
         &device,
         dtype,
         moe_trait,
         load_mtp,
     )?;
+    if let Some(df) = &dflash {
+        let capture_layers = df
+            .config()
+            .capture_layer_ids(model.config().num_hidden_layers);
+        info!("DFlash2 target hidden-tap layers: {capture_layers:?}");
+        model.set_dflash_capture_layers(capture_layers);
+    }
 
     let tokenizer = Arc::new(GgufTokenizer::from_gguf(
         &archive,
@@ -313,6 +352,7 @@ pub fn load_model(
     Ok(LoadedServerModel {
         display_id,
         model,
+        dflash,
         tokenizer,
         #[cfg(feature = "cuda")]
         provider,

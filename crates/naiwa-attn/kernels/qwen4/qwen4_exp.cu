@@ -3546,6 +3546,10 @@ static void launch_hc_down_inject_act_quant(
         case 2: q4_hc_down_inject_act_q8_0_prequant_kernel<T, 2><<<blocks, threads, 0, s>>>(xn_q8, w_down, w_inject, lo_out, inject_out, 2, rank, hc, width); break;
         case 3: q4_hc_down_inject_act_q8_0_prequant_kernel<T, 3><<<blocks, threads, 0, s>>>(xn_q8, w_down, w_inject, lo_out, inject_out, 3, rank, hc, width); break;
         case 4: q4_hc_down_inject_act_q8_0_prequant_kernel<T, 4><<<blocks, threads, 0, s>>>(xn_q8, w_down, w_inject, lo_out, inject_out, 4, rank, hc, width); break;
+        case 5: q4_hc_down_inject_act_q8_0_prequant_kernel<T, 5><<<blocks, threads, 0, s>>>(xn_q8, w_down, w_inject, lo_out, inject_out, 5, rank, hc, width); break;
+        case 6: q4_hc_down_inject_act_q8_0_prequant_kernel<T, 6><<<blocks, threads, 0, s>>>(xn_q8, w_down, w_inject, lo_out, inject_out, 6, rank, hc, width); break;
+        case 7: q4_hc_down_inject_act_q8_0_prequant_kernel<T, 7><<<blocks, threads, 0, s>>>(xn_q8, w_down, w_inject, lo_out, inject_out, 7, rank, hc, width); break;
+        case 8: q4_hc_down_inject_act_q8_0_prequant_kernel<T, 8><<<blocks, threads, 0, s>>>(xn_q8, w_down, w_inject, lo_out, inject_out, 8, rank, hc, width); break;
         default: q4_hc_down_inject_act_q8_0_prequant_kernel<T, 0><<<blocks, threads, 0, s>>>(xn_q8, w_down, w_inject, lo_out, inject_out, tokens, rank, hc, width); break;
       }
       return;
@@ -3555,6 +3559,10 @@ static void launch_hc_down_inject_act_quant(
       case 2: q4_hc_down_inject_act_q8_0_kernel<T, 2><<<blocks, threads, 0, s>>>(xn, w_down, w_inject, lo_out, inject_out, 2, rank, hc, width); break;
       case 3: q4_hc_down_inject_act_q8_0_kernel<T, 3><<<blocks, threads, 0, s>>>(xn, w_down, w_inject, lo_out, inject_out, 3, rank, hc, width); break;
       case 4: q4_hc_down_inject_act_q8_0_kernel<T, 4><<<blocks, threads, 0, s>>>(xn, w_down, w_inject, lo_out, inject_out, 4, rank, hc, width); break;
+      case 5: q4_hc_down_inject_act_q8_0_kernel<T, 5><<<blocks, threads, 0, s>>>(xn, w_down, w_inject, lo_out, inject_out, 5, rank, hc, width); break;
+      case 6: q4_hc_down_inject_act_q8_0_kernel<T, 6><<<blocks, threads, 0, s>>>(xn, w_down, w_inject, lo_out, inject_out, 6, rank, hc, width); break;
+      case 7: q4_hc_down_inject_act_q8_0_kernel<T, 7><<<blocks, threads, 0, s>>>(xn, w_down, w_inject, lo_out, inject_out, 7, rank, hc, width); break;
+      case 8: q4_hc_down_inject_act_q8_0_kernel<T, 8><<<blocks, threads, 0, s>>>(xn, w_down, w_inject, lo_out, inject_out, 8, rank, hc, width); break;
       default: q4_hc_down_inject_act_q8_0_kernel<T, 0><<<blocks, threads, 0, s>>>(xn, w_down, w_inject, lo_out, inject_out, tokens, rank, hc, width); break;
     }
   } else if (quant_type == 13) {
@@ -3563,6 +3571,10 @@ static void launch_hc_down_inject_act_quant(
       case 2: q4_hc_down_inject_act_q5_k_kernel<T, 2><<<blocks, threads, 0, s>>>(xn, w_down, w_inject, lo_out, inject_out, 2, rank, hc, width); break;
       case 3: q4_hc_down_inject_act_q5_k_kernel<T, 3><<<blocks, threads, 0, s>>>(xn, w_down, w_inject, lo_out, inject_out, 3, rank, hc, width); break;
       case 4: q4_hc_down_inject_act_q5_k_kernel<T, 4><<<blocks, threads, 0, s>>>(xn, w_down, w_inject, lo_out, inject_out, 4, rank, hc, width); break;
+      case 5: q4_hc_down_inject_act_q5_k_kernel<T, 5><<<blocks, threads, 0, s>>>(xn, w_down, w_inject, lo_out, inject_out, 5, rank, hc, width); break;
+      case 6: q4_hc_down_inject_act_q5_k_kernel<T, 6><<<blocks, threads, 0, s>>>(xn, w_down, w_inject, lo_out, inject_out, 6, rank, hc, width); break;
+      case 7: q4_hc_down_inject_act_q5_k_kernel<T, 7><<<blocks, threads, 0, s>>>(xn, w_down, w_inject, lo_out, inject_out, 7, rank, hc, width); break;
+      case 8: q4_hc_down_inject_act_q5_k_kernel<T, 8><<<blocks, threads, 0, s>>>(xn, w_down, w_inject, lo_out, inject_out, 8, rank, hc, width); break;
       default: q4_hc_down_inject_act_q5_k_kernel<T, 0><<<blocks, threads, 0, s>>>(xn, w_down, w_inject, lo_out, inject_out, tokens, rank, hc, width); break;
     }
   }
@@ -3583,6 +3595,10 @@ static void launch_hc_up_mix_quant(
       case 2: q4_hc_up_mix_q6_k_kernel<T, 2><<<blocks, threads, smem, s>>>(xn, lo, w_up, out, 2, rank, hc, hidden); break;
       case 3: q4_hc_up_mix_q6_k_kernel<T, 3><<<blocks, threads, smem, s>>>(xn, lo, w_up, out, 3, rank, hc, hidden); break;
       case 4: q4_hc_up_mix_q6_k_kernel<T, 4><<<blocks, threads, smem, s>>>(xn, lo, w_up, out, 4, rank, hc, hidden); break;
+      case 5: q4_hc_up_mix_q6_k_kernel<T, 5><<<blocks, threads, smem, s>>>(xn, lo, w_up, out, 5, rank, hc, hidden); break;
+      case 6: q4_hc_up_mix_q6_k_kernel<T, 6><<<blocks, threads, smem, s>>>(xn, lo, w_up, out, 6, rank, hc, hidden); break;
+      case 7: q4_hc_up_mix_q6_k_kernel<T, 7><<<blocks, threads, smem, s>>>(xn, lo, w_up, out, 7, rank, hc, hidden); break;
+      case 8: q4_hc_up_mix_q6_k_kernel<T, 8><<<blocks, threads, smem, s>>>(xn, lo, w_up, out, 8, rank, hc, hidden); break;
       default: q4_hc_up_mix_q6_k_kernel<T, 0><<<blocks, threads, smem, s>>>(xn, lo, w_up, out, tokens, rank, hc, hidden); break;
     }
   } else if (quant_type == 8) {
@@ -3591,6 +3607,10 @@ static void launch_hc_up_mix_quant(
       case 2: q4_hc_up_mix_q8_0_kernel<T, 2><<<blocks, threads, smem, s>>>(xn, lo, w_up, out, 2, rank, hc, hidden); break;
       case 3: q4_hc_up_mix_q8_0_kernel<T, 3><<<blocks, threads, smem, s>>>(xn, lo, w_up, out, 3, rank, hc, hidden); break;
       case 4: q4_hc_up_mix_q8_0_kernel<T, 4><<<blocks, threads, smem, s>>>(xn, lo, w_up, out, 4, rank, hc, hidden); break;
+      case 5: q4_hc_up_mix_q8_0_kernel<T, 5><<<blocks, threads, smem, s>>>(xn, lo, w_up, out, 5, rank, hc, hidden); break;
+      case 6: q4_hc_up_mix_q8_0_kernel<T, 6><<<blocks, threads, smem, s>>>(xn, lo, w_up, out, 6, rank, hc, hidden); break;
+      case 7: q4_hc_up_mix_q8_0_kernel<T, 7><<<blocks, threads, smem, s>>>(xn, lo, w_up, out, 7, rank, hc, hidden); break;
+      case 8: q4_hc_up_mix_q8_0_kernel<T, 8><<<blocks, threads, smem, s>>>(xn, lo, w_up, out, 8, rank, hc, hidden); break;
       default: q4_hc_up_mix_q8_0_kernel<T, 0><<<blocks, threads, smem, s>>>(xn, lo, w_up, out, tokens, rank, hc, hidden); break;
     }
   } else if (quant_type == 13) {
@@ -3599,6 +3619,10 @@ static void launch_hc_up_mix_quant(
       case 2: q4_hc_up_mix_q5_k_kernel<T, 2><<<blocks, threads, smem, s>>>(xn, lo, w_up, out, 2, rank, hc, hidden); break;
       case 3: q4_hc_up_mix_q5_k_kernel<T, 3><<<blocks, threads, smem, s>>>(xn, lo, w_up, out, 3, rank, hc, hidden); break;
       case 4: q4_hc_up_mix_q5_k_kernel<T, 4><<<blocks, threads, smem, s>>>(xn, lo, w_up, out, 4, rank, hc, hidden); break;
+      case 5: q4_hc_up_mix_q5_k_kernel<T, 5><<<blocks, threads, smem, s>>>(xn, lo, w_up, out, 5, rank, hc, hidden); break;
+      case 6: q4_hc_up_mix_q5_k_kernel<T, 6><<<blocks, threads, smem, s>>>(xn, lo, w_up, out, 6, rank, hc, hidden); break;
+      case 7: q4_hc_up_mix_q5_k_kernel<T, 7><<<blocks, threads, smem, s>>>(xn, lo, w_up, out, 7, rank, hc, hidden); break;
+      case 8: q4_hc_up_mix_q5_k_kernel<T, 8><<<blocks, threads, smem, s>>>(xn, lo, w_up, out, 8, rank, hc, hidden); break;
       default: q4_hc_up_mix_q5_k_kernel<T, 0><<<blocks, threads, smem, s>>>(xn, lo, w_up, out, tokens, rank, hc, hidden); break;
     }
   }
@@ -4304,6 +4328,185 @@ extern "C" void naiwa_qwen4_topk3_rows_with_prob(
   q4_topk3_prob_stage2_kernel<<<rows, 256, 0, s>>>(parts, out_packed6);
 }
 
+// Fast 2-stage multi-block top-K (k <= 32) over [rows, vocab] returning sorted descending
+// (ids [rows, k] u32, vals [rows, k] f32) with lowest-id tie breaking.
+static constexpr int Q4_TOPK_MAX_CHUNKS = 256;
+
+static __device__ __forceinline__ bool q4_kv_better(
+    float av, unsigned int ai, float bv, unsigned int bi) {
+  return (av > bv) || (av == bv && ai < bi);
+}
+
+static __device__ __forceinline__ void q4_block_argmax_256(
+    float val, unsigned int idx, float *sv, unsigned int *si,
+    float &out_val, unsigned int &out_idx) {
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    float ov = __shfl_xor_sync(0xffffffffu, val, o);
+    unsigned int oi = __shfl_xor_sync(0xffffffffu, idx, o);
+    if (q4_kv_better(ov, oi, val, idx)) {
+      val = ov;
+      idx = oi;
+    }
+  }
+  if (lane == 0) {
+    sv[warp] = val;
+    si[warp] = idx;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    float wv = (lane < 8) ? sv[lane] : -FLT_MAX;
+    unsigned int wi = (lane < 8) ? si[lane] : 0xffffffffu;
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) {
+      float ov = __shfl_xor_sync(0xffffffffu, wv, o);
+      unsigned int oi = __shfl_xor_sync(0xffffffffu, wi, o);
+      if (q4_kv_better(ov, oi, wv, wi)) {
+        wv = ov;
+        wi = oi;
+      }
+    }
+    if (lane == 0) {
+      sv[0] = wv;
+      si[0] = wi;
+    }
+  }
+  __syncthreads();
+  out_val = sv[0];
+  out_idx = si[0];
+}
+
+template <typename T>
+static __global__ void q4_topk_stage1_reg4_kernel(
+    const T *__restrict__ logits,
+    float *__restrict__ part_vals,
+    unsigned int *__restrict__ part_ids,
+    int vocab,
+    int k,
+    int n_chunks) {
+  __shared__ float sv[8];
+  __shared__ unsigned int si[8];
+  const int chunk = blockIdx.x;
+  const int row = blockIdx.y;
+  const int tid = threadIdx.x;
+  const T *in = logits + (size_t)row * vocab;
+  const int base = chunk * 1024;
+  float rv[4];
+  unsigned int ri[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int pos = base + j * 256 + tid;
+    if (pos < vocab) {
+      rv[j] = q4_f(in[pos]);
+      ri[j] = (unsigned int)pos;
+    } else {
+      rv[j] = -FLT_MAX;
+      ri[j] = 0xffffffffu;
+    }
+  }
+  const size_t out_off = ((size_t)row * n_chunks + chunk) * k;
+  for (int t = 0; t < k; ++t) {
+    float bv = rv[0];
+    unsigned int bi = ri[0];
+#pragma unroll
+    for (int j = 1; j < 4; ++j) {
+      if (q4_kv_better(rv[j], ri[j], bv, bi)) {
+        bv = rv[j];
+        bi = ri[j];
+      }
+    }
+    float gv;
+    unsigned int gi;
+    q4_block_argmax_256(bv, bi, sv, si, gv, gi);
+    if (tid == 0) {
+      part_vals[out_off + t] = gv;
+      part_ids[out_off + t] = gi;
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      if (ri[j] == gi) {
+        rv[j] = -FLT_MAX;
+        ri[j] = 0xffffffffu;
+      }
+    }
+  }
+}
+
+static __global__ void q4_topk_stage2_kernel(
+    const float *__restrict__ part_vals,
+    const unsigned int *__restrict__ part_ids,
+    unsigned int *__restrict__ out_ids,
+    float *__restrict__ out_vals,
+    int total_cands,
+    int k) {
+  __shared__ float sv[8];
+  __shared__ unsigned int si[8];
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  const float *pv = part_vals + (size_t)row * total_cands;
+  const unsigned int *pi = part_ids + (size_t)row * total_cands;
+  // Each thread holds up to 32 candidates in registers (256 * 32 = 8192 >= 256 * 32).
+  float rv[32];
+  unsigned int ri[32];
+  int cnt = 0;
+  for (int pos = tid; pos < total_cands && cnt < 32; pos += 256) {
+    rv[cnt] = pv[pos];
+    ri[cnt] = pi[pos];
+    cnt++;
+  }
+  const size_t out_off = (size_t)row * k;
+  for (int t = 0; t < k; ++t) {
+    float bv = -FLT_MAX;
+    unsigned int bi = 0xffffffffu;
+    for (int j = 0; j < cnt; ++j) {
+      if (q4_kv_better(rv[j], ri[j], bv, bi)) {
+        bv = rv[j];
+        bi = ri[j];
+      }
+    }
+    float gv;
+    unsigned int gi;
+    q4_block_argmax_256(bv, bi, sv, si, gv, gi);
+    if (tid == 0) {
+      out_ids[out_off + t] = gi;
+      out_vals[out_off + t] = gv;
+    }
+    for (int j = 0; j < cnt; ++j) {
+      if (ri[j] == gi) {
+        rv[j] = -FLT_MAX;
+        ri[j] = 0xffffffffu;
+      }
+    }
+  }
+}
+
+extern "C" void naiwa_qwen4_topk_rows(
+    const void *logits, void *scratch, unsigned int *out_ids, float *out_vals,
+    int rows, int vocab, int k, int dtype, int64_t stream) {
+  if (rows <= 0 || vocab <= 0 || k <= 0) return;
+  cudaStream_t s = (cudaStream_t)stream;
+  const int n_chunks = (vocab + 1023) / 1024;
+  const int total_cands = n_chunks * k;
+  float *part_vals = (float *)scratch;
+  unsigned int *part_ids = (unsigned int *)(part_vals + (size_t)rows * total_cands);
+  dim3 g1(n_chunks, rows, 1);
+  if (dtype == 0) {
+    q4_topk_stage1_reg4_kernel<__half><<<g1, 256, 0, s>>>(
+        (const __half *)logits, part_vals, part_ids, vocab, k, n_chunks);
+  } else if (dtype == 1) {
+    q4_topk_stage1_reg4_kernel<__nv_bfloat16><<<g1, 256, 0, s>>>(
+        (const __nv_bfloat16 *)logits, part_vals, part_ids, vocab, k, n_chunks);
+  } else {
+    q4_topk_stage1_reg4_kernel<float><<<g1, 256, 0, s>>>(
+        (const float *)logits, part_vals, part_ids, vocab, k, n_chunks);
+  }
+  q4_topk_stage2_kernel<<<rows, 256, 0, s>>>(
+      part_vals, part_ids, out_ids, out_vals, total_cands, k);
+}
+
 // Capture-safe `out[r, c, d] = hidden[r, c, d] + embeds[r, d]` (replaces Candle `broadcast_add`
 // which records stack-allocated `dims_and_strides` H2D copies unsafe for CUDA graph replay).
 template <typename T>
@@ -4977,5 +5180,356 @@ extern "C" void naiwa_qwen4_qsa_merge_lse(
     q4_qsa_merge_lse_kernel<scalar_t><<<num_rows, Q4_ATTN_HEAD_DIM, 0, s>>>(
         hit_acc, hit_ml, hit_splits, miss_acc, miss_ml, miss_splits,
         (scalar_t *)out, out_row_offset);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Fused DFlash2 block-diffusion drafter kernels (capture-safe for CUDA graphs)
+// ---------------------------------------------------------------------------
+
+// Grouped dynamic K-tap depthwise conv:
+// out[t, c] = sum_{tap=0..min(taps, t+1)} (base[tap, c] + coeffs[t, side, tap, c/gs]) * x[t - tap, c]
+template <typename T>
+static __global__ void q4_dflash_grouped_conv_kernel(
+    const T *__restrict__ x, const T *__restrict__ coeffs,
+    const float *__restrict__ base, T *__restrict__ out, int m, int hidden,
+    int taps, int num_groups, int group_size, int side) {
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= m * hidden) return;
+  const int t = idx / hidden;
+  const int c = idx - t * hidden;
+  const int g = c / group_size;
+  float acc = 0.0f;
+  const int coeff_base = (t * 2 + side) * taps * num_groups + g;
+  for (int tap = 0; tap < taps; ++tap) {
+    if (tap > t) break;
+    const float w =
+        base[tap * hidden + c] + q4_f(coeffs[coeff_base + tap * num_groups]);
+    acc = fmaf(w, q4_f(x[(t - tap) * hidden + c]), acc);
+  }
+  out[idx] = q4_t<T>(acc);
+}
+
+// In-place per-head RMSNorm + NeoX RoPE on contiguous [M, n_q_heads, head_dim] Q
+// and [M, n_kv_heads, head_dim] K (q may be nullptr when n_q_heads == 0).
+template <typename T>
+static __global__ void q4_dflash_qk_norm_rope_kernel(
+    T *__restrict__ q, T *__restrict__ k, const T *__restrict__ q_norm_w,
+    const T *__restrict__ k_norm_w, const T *__restrict__ cos,
+    const T *__restrict__ sin, int m, int n_q_heads, int n_kv_heads,
+    int head_dim, int half_rot, float eps) {
+  const int h_global = blockIdx.x;
+  const int t = blockIdx.y;
+  const int lane = threadIdx.x; // 0..31
+  if (t >= m || h_global >= n_q_heads + n_kv_heads) return;
+
+  const bool is_q = h_global < n_q_heads;
+  const int h = is_q ? h_global : (h_global - n_q_heads);
+  const int stride_t = (is_q ? n_q_heads : n_kv_heads) * head_dim;
+  T *row = (is_q ? q : k) + (size_t)t * stride_t + (size_t)h * head_dim;
+  const T *nw = is_q ? q_norm_w : k_norm_w;
+
+  __shared__ float sh[256];
+  float ss = 0.0f;
+  for (int d = lane; d < head_dim; d += 32) {
+    const float v = q4_f(row[d]);
+    sh[d] = v;
+    ss = fmaf(v, v, ss);
+  }
+  ss = q4_warp_sum(ss);
+  const float inv = rsqrtf(ss / (float)head_dim + eps);
+  for (int d = lane; d < head_dim; d += 32) {
+    // Round through T to match standalone BF16 rms_norm -> RoPE bit-for-bit.
+    sh[d] = q4_f(q4_t<T>(sh[d] * inv * q4_f(nw[d])));
+  }
+  __syncwarp();
+
+  const T *c_row = cos + (size_t)t * half_rot;
+  const T *s_row = sin + (size_t)t * half_rot;
+  for (int d = lane; d < half_rot; d += 32) {
+    const float x1 = sh[d];
+    const float x2 = sh[d + half_rot];
+    const float cv = q4_f(c_row[d]);
+    const float sv = q4_f(s_row[d]);
+    row[d] = q4_t<T>(x1 * cv - x2 * sv);
+    row[d + half_rot] = q4_t<T>(x1 * sv + x2 * cv);
+  }
+  for (int d = 2 * half_rot + lane; d < head_dim; d += 32) {
+    row[d] = q4_t<T>(sh[d]);
+  }
+}
+
+// Fused DFlash2 sliding-window ring + block causal GQA (head_dim == 128).
+// Reads k_ctx/v_ctx [n_kv_heads, ring_cap, 128] + k_blk/v_blk [M, n_kv_heads, 128]
+// directly without cat/repeat/transpose; prefix_len_dev enables CUDA-graph capture.
+template <typename T>
+static __global__ void q4_dflash_causal_gqa_kernel(
+    const T *__restrict__ q, const T *__restrict__ k_ctx,
+    const T *__restrict__ v_ctx, const T *__restrict__ k_blk,
+    const T *__restrict__ v_blk, const unsigned int *__restrict__ prefix_len_dev,
+    T *__restrict__ out, int m, int prefix_len_val, int ring_cap,
+    int sliding_window, int n_q_heads, int n_kv_heads, int is_causal,
+    float scale, float v_scale) {
+  constexpr int D = 128;
+  constexpr int NWARPS = 4;
+  const int t = blockIdx.x;
+  const int qh = blockIdx.y;
+  if (t >= m || qh >= n_q_heads) return;
+
+  const int warp = threadIdx.y; // 0..3
+  const int lane = threadIdx.x; // 0..31
+  const int gqa_ratio = n_q_heads / n_kv_heads;
+  const int kvh = qh / gqa_ratio;
+
+  const int prefix_len =
+      prefix_len_dev != nullptr ? (int)(*prefix_len_dev) : prefix_len_val;
+  const int max_ctx = sliding_window > m ? (sliding_window - m) : 0;
+  int ctx_count = prefix_len < max_ctx ? prefix_len : max_ctx;
+  if (ctx_count > ring_cap) ctx_count = ring_cap;
+  const int ctx_lo = prefix_len - ctx_count;
+  const int blk_end = is_causal ? (t + 1) : m;
+  const int total_kv = ctx_count + blk_end;
+
+  const T *q_ptr = q + ((size_t)t * n_q_heads + qh) * D + lane * 4;
+  float qr[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) qr[i] = q4_f(q_ptr[i]);
+
+  float mw = -FLT_MAX;
+  float sw = 0.0f;
+  float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+  const T *k_ctx_h = k_ctx + (size_t)kvh * ring_cap * D;
+  const T *v_ctx_h = v_ctx + (size_t)kvh * ring_cap * D;
+
+  for (int idx = warp; idx < total_kv; idx += NWARPS) {
+    const T *kp;
+    const T *vp;
+    float vs;
+    if (idx < ctx_count) {
+      const int rp = (ctx_lo + idx) % ring_cap;
+      kp = k_ctx_h + (size_t)rp * D + lane * 4;
+      vp = v_ctx_h + (size_t)rp * D + lane * 4;
+      vs = 1.0f;
+    } else {
+      const int j = idx - ctx_count;
+      const size_t off = ((size_t)j * n_kv_heads + kvh) * D + lane * 4;
+      kp = k_blk + off;
+      vp = v_blk + off;
+      vs = v_scale;
+    }
+    float kv[4];
+    float vv[4];
+    if constexpr (sizeof(T) == 2) {
+      const uint2 kraw = *reinterpret_cast<const uint2 *>(kp);
+      const uint2 vraw = *reinterpret_cast<const uint2 *>(vp);
+      const T *ks = reinterpret_cast<const T *>(&kraw);
+      const T *vs_p = reinterpret_cast<const T *>(&vraw);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        kv[i] = q4_f(ks[i]);
+        vv[i] = q4_f(vs_p[i]);
+      }
+    } else {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        kv[i] = q4_f(kp[i]);
+        vv[i] = q4_f(vp[i]);
+      }
+    }
+    float dot = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) dot = fmaf(qr[i], kv[i], dot);
+    dot = q4_warp_sum(dot) * scale;
+    const float m_new = fmaxf(mw, dot);
+    const float corr = (sw > 0.0f) ? __expf(mw - m_new) : 0.0f;
+    const float p = __expf(dot - m_new);
+    sw = sw * corr + p;
+    const float pv = p * vs;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) acc[i] = fmaf(pv, vv[i], acc[i] * corr);
+    mw = m_new;
+  }
+
+  __shared__ float sm_m[NWARPS];
+  __shared__ float sm_s[NWARPS];
+  __shared__ float sm_acc[NWARPS][D];
+
+  if (lane == 0) {
+    sm_m[warp] = mw;
+    sm_s[warp] = sw;
+  }
+#pragma unroll
+  for (int i = 0; i < 4; ++i) sm_acc[warp][lane * 4 + i] = acc[i];
+  __syncthreads();
+
+  if (warp == 0) {
+    float gm = -FLT_MAX;
+#pragma unroll
+    for (int w = 0; w < NWARPS; ++w) {
+      if (sm_s[w] > 0.0f) gm = fmaxf(gm, sm_m[w]);
+    }
+    float gs = 0.0f;
+    float w_corr[NWARPS];
+#pragma unroll
+    for (int w = 0; w < NWARPS; ++w) {
+      if (sm_s[w] > 0.0f) {
+        w_corr[w] = __expf(sm_m[w] - gm);
+        gs = fmaf(sm_s[w], w_corr[w], gs);
+      } else {
+        w_corr[w] = 0.0f;
+      }
+    }
+    const float inv_s = gs > 0.0f ? (1.0f / gs) : 0.0f;
+    T *o_ptr = out + ((size_t)t * n_q_heads + qh) * D + lane * 4;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      float sum = 0.0f;
+#pragma unroll
+      for (int w = 0; w < NWARPS; ++w) {
+        sum = fmaf(sm_acc[w][lane * 4 + i], w_corr[w], sum);
+      }
+      o_ptr[i] = q4_t<T>(sum * inv_s);
+    }
+  }
+}
+
+// Write [N, n_kv_heads, head_dim] K/V directly into [n_kv_heads, ring_cap, head_dim] ring
+// at logical positions `start_pos .. start_pos + N`, fusing `v_scale`.
+template <typename T>
+static __global__ void q4_dflash_write_ctx_kv_kernel(
+    const T *__restrict__ k_in, const T *__restrict__ v_in,
+    T *__restrict__ k_ctx, T *__restrict__ v_ctx, int n, int n_kv_heads,
+    int head_dim, int ring_cap, int start_pos, float v_scale) {
+  const int t = blockIdx.x;
+  const int h = blockIdx.y;
+  const int d = threadIdx.x;
+  if (t >= n || h >= n_kv_heads || d >= head_dim) return;
+  const size_t src = ((size_t)t * n_kv_heads + h) * head_dim + d;
+  const int rp = (start_pos + t) % ring_cap;
+  const size_t dst = ((size_t)h * ring_cap + rp) * head_dim + d;
+  k_ctx[dst] = k_in[src];
+  v_ctx[dst] =
+      (v_scale == 1.0f) ? v_in[src] : q4_t<T>(q4_f(v_in[src]) * v_scale);
+}
+
+// Fused residual add + RMSNorm (or standalone RMSNorm when delta == nullptr).
+template <typename T>
+static __global__ void q4_dflash_add_rmsnorm_kernel(
+    const T *__restrict__ res, const T *__restrict__ delta,
+    const T *__restrict__ weight, T *__restrict__ res_out,
+    T *__restrict__ norm_out, int m, int hidden, float eps) {
+  const int t = blockIdx.x;
+  if (t >= m) return;
+  const int tid = threadIdx.x;
+  const size_t row_off = (size_t)t * hidden;
+  float ss = 0.0f;
+  for (int c = tid; c < hidden; c += blockDim.x) {
+    float v = q4_f(res[row_off + c]);
+    if (delta != nullptr) {
+      v = q4_f(q4_t<T>(v + q4_f(delta[row_off + c])));
+      if (res_out != nullptr) res_out[row_off + c] = q4_t<T>(v);
+    }
+    ss = fmaf(v, v, ss);
+  }
+  __shared__ float sm[8];
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  ss = q4_warp_sum(ss);
+  if (lane == 0) sm[warp] = ss;
+  __syncthreads();
+  if (warp == 0) {
+    float total = (lane < (blockDim.x >> 5)) ? sm[lane] : 0.0f;
+    total = q4_warp_sum(total);
+    if (lane == 0) sm[0] = rsqrtf(total / (float)hidden + eps);
+  }
+  __syncthreads();
+  const float inv = sm[0];
+  for (int c = tid; c < hidden; c += blockDim.x) {
+    float v = (delta != nullptr && res_out != nullptr)
+                  ? q4_f(res_out[row_off + c])
+                  : (delta != nullptr
+                         ? q4_f(q4_t<T>(q4_f(res[row_off + c]) +
+                                        q4_f(delta[row_off + c])))
+                         : q4_f(res[row_off + c]));
+    norm_out[row_off + c] = q4_t<T>(v * inv * q4_f(weight[c]));
+  }
+}
+
+extern "C" void naiwa_qwen4_dflash_grouped_conv(
+    const void *x, const void *coeffs, const float *base, void *out, int m,
+    int hidden, int taps, int num_groups, int group_size, int side, int dtype,
+    int64_t stream) {
+  if (m <= 0 || hidden <= 0) return;
+  const cudaStream_t s = (cudaStream_t)stream;
+  const int total = m * hidden;
+  const int grid = (total + 255) / 256;
+  Q4_DISPATCH(dtype, {
+    q4_dflash_grouped_conv_kernel<scalar_t><<<grid, 256, 0, s>>>(
+        (const scalar_t *)x, (const scalar_t *)coeffs, base, (scalar_t *)out, m,
+        hidden, taps, num_groups, group_size, side);
+  });
+}
+
+extern "C" void naiwa_qwen4_dflash_qk_norm_rope(
+    void *q, void *k, const void *q_norm_w, const void *k_norm_w,
+    const void *cos, const void *sin, int m, int n_q_heads, int n_kv_heads,
+    int head_dim, int half_rot, float eps, int dtype, int64_t stream) {
+  if (m <= 0 || (n_q_heads + n_kv_heads) <= 0) return;
+  const cudaStream_t s = (cudaStream_t)stream;
+  const dim3 grid(n_q_heads + n_kv_heads, m, 1);
+  Q4_DISPATCH(dtype, {
+    q4_dflash_qk_norm_rope_kernel<scalar_t><<<grid, 32, 0, s>>>(
+        (scalar_t *)q, (scalar_t *)k, (const scalar_t *)q_norm_w,
+        (const scalar_t *)k_norm_w, (const scalar_t *)cos,
+        (const scalar_t *)sin, m, n_q_heads, n_kv_heads, head_dim, half_rot,
+        eps);
+  });
+}
+
+extern "C" void naiwa_qwen4_dflash_causal_gqa(
+    const void *q, const void *k_ctx, const void *v_ctx, const void *k_blk,
+    const void *v_blk, const unsigned int *prefix_len_dev, void *out, int m,
+    int prefix_len_val, int ring_cap, int sliding_window, int n_q_heads,
+    int n_kv_heads, int is_causal, float scale, float v_scale, int dtype,
+    int64_t stream) {
+  if (m <= 0 || n_q_heads <= 0) return;
+  const cudaStream_t s = (cudaStream_t)stream;
+  const dim3 grid(m, n_q_heads, 1);
+  const dim3 block(32, 4, 1);
+  Q4_DISPATCH(dtype, {
+    q4_dflash_causal_gqa_kernel<scalar_t><<<grid, block, 0, s>>>(
+        (const scalar_t *)q, (const scalar_t *)k_ctx, (const scalar_t *)v_ctx,
+        (const scalar_t *)k_blk, (const scalar_t *)v_blk, prefix_len_dev,
+        (scalar_t *)out, m, prefix_len_val, ring_cap, sliding_window, n_q_heads,
+        n_kv_heads, is_causal, scale, v_scale);
+  });
+}
+
+extern "C" void naiwa_qwen4_dflash_write_ctx_kv(
+    const void *k_in, const void *v_in, void *k_ctx, void *v_ctx, int n,
+    int n_kv_heads, int head_dim, int ring_cap, int start_pos, float v_scale,
+    int dtype, int64_t stream) {
+  if (n <= 0 || n_kv_heads <= 0) return;
+  const cudaStream_t s = (cudaStream_t)stream;
+  const dim3 grid(n, n_kv_heads, 1);
+  Q4_DISPATCH(dtype, {
+    q4_dflash_write_ctx_kv_kernel<scalar_t><<<grid, head_dim, 0, s>>>(
+        (const scalar_t *)k_in, (const scalar_t *)v_in, (scalar_t *)k_ctx,
+        (scalar_t *)v_ctx, n, n_kv_heads, head_dim, ring_cap, start_pos,
+        v_scale);
+  });
+}
+
+extern "C" void naiwa_qwen4_dflash_add_rmsnorm(
+    const void *res, const void *delta, const void *weight, void *res_out,
+    void *norm_out, int m, int hidden, float eps, int dtype, int64_t stream) {
+  if (m <= 0 || hidden <= 0) return;
+  const cudaStream_t s = (cudaStream_t)stream;
+  Q4_DISPATCH(dtype, {
+    q4_dflash_add_rmsnorm_kernel<scalar_t><<<m, 256, 0, s>>>(
+        (const scalar_t *)res, (const scalar_t *)delta,
+        (const scalar_t *)weight, (scalar_t *)res_out, (scalar_t *)norm_out, m,
+        hidden, eps);
   });
 }

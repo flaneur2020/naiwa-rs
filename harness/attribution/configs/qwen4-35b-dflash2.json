@@ -1,0 +1,139 @@
+{
+  "mode": "clean",
+  "rounds": 3,
+  "requests": 3,
+  "drafting": "off",
+  "body": {
+    "messages": [
+      {
+        "role": "user",
+        "content": "Refactor the following Rust function to support generic keys and values, add TTL expiration per entry using std::time::Instant, and add unit tests. Output code only.\n\n```rust\nuse std::collections::HashMap;\n\npub struct SimpleCache {\n    cap: usize,\n    map: HashMap<String, String>,\n}\n\nimpl SimpleCache {\n    pub fn new(cap: usize) -> Self {\n        Self { cap, map: HashMap::with_capacity(cap) }\n    }\n    pub fn get(&self, k: &str) -> Option<&String> {\n        self.map.get(k)\n    }\n    pub fn insert(&mut self, k: String, v: String) {\n        if self.map.len() >= self.cap && !self.map.contains_key(&k) {\n            if let Some(first) = self.map.keys().next().cloned() {\n                self.map.remove(&first);\n            }\n        }\n        self.map.insert(k, v);\n    }\n}\n```"
+      }
+    ],
+    "max_tokens": 128,
+    "temperature": 0,
+    "top_p": 1,
+    "seed": 0,
+    "enable_thinking": false,
+    "reasoning_effort": "off"
+  },
+  "arms": [
+    {
+      "name": "naiwa_nospec",
+      "drafting": "off",
+      "cwd": "/home/yazhou/code/naiwa-rs",
+      "url": "http://127.0.0.1:15951",
+      "env": {
+        "MISTRALRS_MOE_DET_COMBINE": "1",
+        "NAIWA_CPU_BEFORE_DMA": "1",
+        "NAIWA_SINGLE_GPU_SAMPLE": "1",
+        "NAIWA_CPU_SPIN_US": "20000",
+        "NAIWA_CPU_MOE_THREADS": "5",
+        "NAIWA_CPU_PHYSICAL_LAYOUT": "1",
+        "NAIWA_PROMOTE_MAX": "1",
+        "NAIWA_PROMOTE_MIN_HITS": "4",
+        "NAIWA_AUTO_CACHE_RESERVE_MIB": "512",
+        "NAIWA_CHUNK_PER_ROW_KIB": "200"
+      },
+      "argv": [
+        "target/release/naiwa-rs",
+        "serve",
+        "-m", "/home/yazhou/Models/qwen4-35b-a3b",
+        "--cpu-moe",
+        "--expert-cache-gb", "auto",
+        "--pcie-frac", "0.35",
+        "--prefill-stream",
+        "--prefill-stream-min-tokens", "64",
+        "--max-num-batched-tokens", "8192",
+        "--max-prefill-chunk-tokens", "8192",
+        "--max-seqs", "1",
+        "--no-lookahead",
+        "--pa-context-len", "4096",
+        "--prefix-cache-n", "2",
+        "--host", "127.0.0.1",
+        "--port", "15951",
+        "--disable-access-log"
+      ]
+    },
+    {
+      "name": "naiwa_mtp2",
+      "drafting": "on",
+      "cwd": "/home/yazhou/code/naiwa-rs",
+      "url": "http://127.0.0.1:15951",
+      "env": {
+        "MISTRALRS_MOE_DET_COMBINE": "1",
+        "NAIWA_CPU_BEFORE_DMA": "1",
+        "NAIWA_SINGLE_GPU_SAMPLE": "1",
+        "NAIWA_CPU_SPIN_US": "20000",
+        "NAIWA_CPU_MOE_THREADS": "5",
+        "NAIWA_CPU_PHYSICAL_LAYOUT": "1",
+        "NAIWA_PROMOTE_MAX": "1",
+        "NAIWA_PROMOTE_MIN_HITS": "4",
+        "NAIWA_AUTO_CACHE_RESERVE_MIB": "512",
+        "NAIWA_CHUNK_PER_ROW_KIB": "200"
+      },
+      "argv": [
+        "target/release/naiwa-rs",
+        "serve",
+        "-m", "/home/yazhou/Models/qwen4-35b-a3b",
+        "--cpu-moe",
+        "--expert-cache-gb", "auto",
+        "--pcie-frac", "0.35",
+        "--prefill-stream",
+        "--prefill-stream-min-tokens", "64",
+        "--max-num-batched-tokens", "8192",
+        "--max-prefill-chunk-tokens", "8192",
+        "--max-seqs", "1",
+        "--no-lookahead",
+        "--pa-context-len", "4096",
+        "--prefix-cache-n", "2",
+        "--mtp",
+        "--mtp-n-predict", "2",
+        "--mtp-draft-sampling", "greedy",
+        "--host", "127.0.0.1",
+        "--port", "15951",
+        "--disable-access-log"
+      ]
+    },
+    {
+      "name": "naiwa_dflash2",
+      "drafting": "on",
+      "cwd": "/home/yazhou/code/naiwa-rs",
+      "url": "http://127.0.0.1:15951",
+      "env": {
+        "MISTRALRS_MOE_DET_COMBINE": "1",
+        "NAIWA_CPU_BEFORE_DMA": "1",
+        "NAIWA_SINGLE_GPU_SAMPLE": "1",
+        "NAIWA_CPU_SPIN_US": "20000",
+        "NAIWA_CPU_MOE_THREADS": "5",
+        "NAIWA_CPU_PHYSICAL_LAYOUT": "1",
+        "NAIWA_PROMOTE_MAX": "1",
+        "NAIWA_PROMOTE_MIN_HITS": "4",
+        "NAIWA_AUTO_CACHE_RESERVE_MIB": "512",
+        "NAIWA_CHUNK_PER_ROW_KIB": "200",
+        "NAIWA_DFLASH_QUANT": "q4_k"
+      },
+      "argv": [
+        "target/release/naiwa-rs",
+        "serve",
+        "-m", "/home/yazhou/Models/qwen4-35b-a3b",
+        "--cpu-moe",
+        "--expert-cache-gb", "auto",
+        "--pcie-frac", "0.25",
+        "--prefill-stream",
+        "--prefill-stream-min-tokens", "64",
+        "--max-num-batched-tokens", "8192",
+        "--max-prefill-chunk-tokens", "8192",
+        "--max-seqs", "1",
+        "--no-lookahead",
+        "--pa-context-len", "4096",
+        "--prefix-cache-n", "2",
+        "--dflash-model", "/home/yazhou/Models/qwen4-35b-a3b-dflash2",
+        "--dflash-block-size", "6",
+        "--host", "127.0.0.1",
+        "--port", "15951",
+        "--disable-access-log"
+      ]
+    }
+  ]
+}

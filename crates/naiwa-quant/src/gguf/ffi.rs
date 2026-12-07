@@ -14,7 +14,7 @@ pub struct MoeSmallArgs {
     pub ids: [u32; 64],
     pub weights: [f32; 64],
     pub unique_ids: [u32; 64],
-    pub unique_tasks: [[i8; 4]; 64],
+    pub unique_tasks: [[i8; 8]; 64],
     pub n_unique: i32,
 }
 

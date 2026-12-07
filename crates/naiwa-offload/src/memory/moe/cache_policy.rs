@@ -69,18 +69,53 @@ pub(crate) fn streamed_misses_ranked(
     if frac <= 0.0 || cap == 0 {
         return Vec::new();
     }
-    let mut weight: HashMap<u32, f32> = HashMap::new();
+    let mut stats: HashMap<u32, (usize, f32)> = HashMap::new();
     for (id, w) in misses.iter().flatten() {
-        *weight.entry(*id).or_insert(0.0) += *w;
+        let entry = stats.entry(*id).or_insert((0, 0.0));
+        entry.0 += 1;
+        entry.1 += *w;
     }
-    let take = ((frac * weight.len() as f32).ceil() as usize).min(cap);
-    let mut ranked: Vec<(u32, u64, f32)> = weight
+    let multi_row_verify = misses.len() >= 4;
+    if multi_row_verify && stats.len() <= 2 {
+        // For speculative verify (batch >= 4), CPU absorbs 1-2 cold single-row misses (~118-195 us)
+        // behind resident GPU MoE compute (~180 us) with zero PCIe traffic or extra staged GPU launches.
+        let max_rc = stats.values().map(|&(rc, _)| rc).max().unwrap_or(0);
+        let max_hits = stats
+            .keys()
+            .map(|&id| hit_counts.get(id as usize).copied().unwrap_or(0))
+            .max()
+            .unwrap_or(0);
+        if max_rc == 1 && max_hits < 3 {
+            return Vec::new();
+        }
+    }
+    let base_take = (frac * stats.len() as f32).ceil() as usize;
+    let take = if multi_row_verify && stats.len() >= 4 {
+        // Balance heavy-miss layers (~42% PCIe / 58% CPU) to minimize max(T_pcie, T_cpu).
+        base_take.max((stats.len() * 42) / 100).min(cap)
+    } else {
+        base_take.min(cap)
+    };
+    let mut ranked: Vec<(u32, usize, u64, f32)> = stats
         .into_iter()
-        .map(|(id, w)| (id, hit_counts.get(id as usize).copied().unwrap_or(0), w))
+        .map(|(id, (rc, w))| (id, rc, hit_counts.get(id as usize).copied().unwrap_or(0), w))
         .collect();
-    ranked.sort_by(|(a, ha, wa), (b, hb, wb)| hb.cmp(ha).then_with(|| wb.total_cmp(wa)).then(a.cmp(b)));
+    if multi_row_verify {
+        // Prioritize multi-row misses first (PCIe H2D is O(1) in row count vs O(rows) on CPU),
+        // then historical hit count (hot expert promotion), then router weight.
+        ranked.sort_by(|(a, ra, ha, wa), (b, rb, hb, wb)| {
+            rb.cmp(ra)
+                .then_with(|| hb.cmp(ha))
+                .then_with(|| wb.total_cmp(wa))
+                .then(a.cmp(b))
+        });
+    } else {
+        ranked.sort_by(|(a, _, ha, wa), (b, _, hb, wb)| {
+            hb.cmp(ha).then_with(|| wb.total_cmp(wa)).then(a.cmp(b))
+        });
+    }
     ranked.truncate(take);
-    ranked.into_iter().map(|(id, _, _)| id).collect()
+    ranked.into_iter().map(|(id, _, _, _)| id).collect()
 }
 
 /// The least-recently-used published resident that is not in `protect`, as `(expert, slot)`.

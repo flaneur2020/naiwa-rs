@@ -40,9 +40,9 @@ def validate(config):
         drafting = arm.get('drafting', config['drafting'])
         assert drafting in ('off','on')
         if drafting == 'on':
-            assert '--mtp-n-predict' in arm['argv'], 'explicit MTP depth required'
+            assert '--mtp-n-predict' in arm['argv'] or '--dflash-model' in arm['argv'], 'explicit MTP depth or DFlash2 model required'
         else:
-            assert '--mtp' not in arm['argv'], 'drafting=off conflicts with --mtp'
+            assert '--mtp' not in arm['argv'] and '--dflash-model' not in arm['argv'], 'drafting=off conflicts with speculative drafting'
 
 
 def main():

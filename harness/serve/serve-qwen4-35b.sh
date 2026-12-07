@@ -4,8 +4,13 @@
 #   harness/serve/serve-qwen4-35b.sh [PORT] [CACHE_GB|auto] [extra serve flags...]
 #
 # Examples:
-#   # Recommended (built-in blk.40 MTP-2 + adaptive speculative tree + CUDA graphs:
-#   # ~5.9-6.1 ms warm / 163-168 tok/s on 4K context):
+#   # DFlash2 block-diffusion speculative drafter (best for code generation / editing:
+#   # ~4.16 ms warm / 241 tok/s on Rust refactoring [2.16x Strata],
+#   # ~4.91 ms warm / 204 tok/s on from-scratch Python codegen [1.86x Strata]):
+#   DFLASH_MODEL=$HOME/Models/qwen4-35b-a3b-dflash2 harness/serve/serve-qwen4-35b.sh
+#
+#   # Recommended without external drafter (built-in blk.40 MTP-2 + adaptive speculative tree + CUDA graphs:
+#   # ~5.75-6.1 ms warm / 163-174 tok/s on 4K context):
 #   harness/serve/serve-qwen4-35b.sh
 #
 #   # Non-speculative baseline (~9.1-9.4 ms warm / 106-110 tok/s):
@@ -28,10 +33,14 @@
 #   BIN               Path to naiwa-rs binary (default: ./target/release/naiwa-rs)
 #   MODEL             Model dir or GGUF path (default: $HOME/Models/qwen4-35b-a3b)
 #   FILES             Optional explicit GGUF shard list (-f)
-#   MTP               1 = enable in-file blk.40 MTP (default: 1; set 0 for nospec)
+#   MTP               1 = enable in-file blk.40 MTP (default: 1 unless DFLASH_MODEL is set; set 0 for nospec)
 #   MTP_N             Draft tokens per verify step (default: 2 with adaptive top-2 tree)
 #   SAMPLING          MTP draft sampling mode (default: greedy)
-#   FRAC              PCIe staging fraction of MoE misses (default: 0.35)
+#   DFLASH_MODEL      Optional DFlash2 drafter dir (e.g. $HOME/Models/qwen4-35b-a3b-dflash2;
+#                     mutually exclusive with MTP — automatically disables --mtp and skips blk.40)
+#   DFLASH_BLOCK_SIZE DFlash2 draft block size including anchor token (default: 6)
+#   DFLASH_QUANT      DFlash2 weight quant on CUDA: q4_k (default, ~160 MiB VRAM), q8_0, or bf16
+#   FRAC              PCIe staging fraction of MoE misses (default: 0.25 with DFLASH_MODEL, 0.35 otherwise)
 #   CONTEXT           PagedAttention KV context length (default: 32768 for coding agents like pi;
 #                     set 4096 for max expert-cache size on short benchmarks)
 #   MAX_SEQS          Max concurrent sequences (default: 1)
@@ -76,11 +85,19 @@ fi
 if [ "${DECODE_GRAPH:-1}" = "0" ]; then
   export NAIWA_NO_DECODE_GRAPH=1
 fi
+if [ -n "${DFLASH_MODEL:-}" ] && [ -n "${DFLASH_QUANT:-}" ]; then
+  export NAIWA_DFLASH_QUANT="$DFLASH_QUANT"
+fi
+
+DEFAULT_FRAC=0.35
+if [ -n "${DFLASH_MODEL:-}" ]; then
+  DEFAULT_FRAC=0.25
+fi
 
 ARGS=(
   serve -m "$MODEL"
   --cpu-moe --expert-cache-gb "$CACHE_GB"
-  --pcie-frac "${FRAC:-0.35}"
+  --pcie-frac "${FRAC:-$DEFAULT_FRAC}"
   --prefill-stream --prefill-stream-min-tokens "${MIN_TOK:-64}"
   --max-num-batched-tokens 8192 --max-prefill-chunk-tokens 8192
   --max-seqs "${MAX_SEQS:-1}"
@@ -101,7 +118,9 @@ if [ -n "$PROFILE_PATH" ]; then
   ARGS+=(--expert-profile "$PROFILE_PATH")
 fi
 
-if [ "${MTP:-1}" != "0" ]; then
+if [ -n "${DFLASH_MODEL:-}" ]; then
+  ARGS+=(--dflash-model "$DFLASH_MODEL" --dflash-block-size "${DFLASH_BLOCK_SIZE:-6}")
+elif [ "${MTP:-1}" != "0" ]; then
   ARGS+=(--mtp --mtp-n-predict "${MTP_N:-2}" --mtp-draft-sampling "${SAMPLING:-greedy}")
 fi
 
