@@ -83,6 +83,43 @@ pub(crate) fn tensor_dev_ptr_and_bytes(t: &Tensor) -> Result<(u64, usize)> {
     Ok((ptr, elems * elem_bytes))
 }
 
+/// Upload raw host bytes into a static CUDA tensor at `byte_offset` via async HtoD copy
+/// (small copies <= 64 KB are buffered inline by the CUDA driver without host-blocking).
+pub(crate) fn upload_host_bytes(
+    host: &[u8],
+    dst: &Tensor,
+    byte_offset: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    if host.is_empty() {
+        return Ok(());
+    }
+    let (dst_ptr, dst_bytes) = tensor_dev_ptr_and_bytes(dst)?;
+    if byte_offset + host.len() > dst_bytes {
+        candle_core::bail!(
+            "decode graph host upload overflow: off={byte_offset} len={} dst={dst_bytes}",
+            host.len()
+        );
+    }
+    // SAFETY: `dst_ptr + byte_offset` is within `dst`'s valid device allocation; `host` has `host.len()` bytes.
+    unsafe { cu_result::memcpy_htod_async(dst_ptr + byte_offset as u64, host, stream.cu_stream()) }
+        .map_err(|e| candle_core::Error::Msg(format!("decode graph htod: {e:?}")))?;
+    Ok(())
+}
+
+/// Upload a typed host slice (`Copy`) into a static CUDA tensor at `byte_offset`.
+pub(crate) fn upload_host_slice<T: Copy>(
+    host: &[T],
+    dst: &Tensor,
+    byte_offset: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let bytes = unsafe {
+        std::slice::from_raw_parts(host.as_ptr().cast::<u8>(), std::mem::size_of_val(host))
+    };
+    upload_host_bytes(bytes, dst, byte_offset, stream)
+}
+
 /// Stream-ordered D2D copy from contiguous `src` into same-size `dst` (capture-safe).
 pub(crate) fn copy_tensor_into(src: &Tensor, dst: &Tensor, stream: &CudaStream) -> Result<()> {
     let src = src.contiguous()?;
@@ -169,6 +206,7 @@ pub(crate) struct SeqGraphSlot {
     pub(crate) topk_ids: Tensor,
     pub(crate) topk_weights: Tensor,
     pub(crate) shexp_gate: Tensor,
+    pub(crate) shared_out: Tensor,
     pub(crate) logits: Tensor,
 
     // Per-step dynamic metadata copied once before Layer 0
@@ -182,9 +220,9 @@ pub(crate) struct SeqGraphSlot {
     pub(crate) row_block_tables: Option<Tensor>,
     pub(crate) row_context_lens: Option<Tensor>,
 
-    // Captured graphs
-    pub(crate) gdn_graphs: Vec<Option<CudaGraph>>,
-    pub(crate) qsa_graphs: Vec<Option<(usize, CudaGraph)>>,
+    // Captured graphs: `(graph, has_doorbell)` / `(kv_bucket, graph, has_doorbell)`
+    pub(crate) gdn_graphs: Vec<Option<(CudaGraph, bool)>>,
+    pub(crate) qsa_graphs: Vec<Option<(usize, CudaGraph, bool)>>,
     pub(crate) tail_graph: Option<CudaGraph>,
 }
 
@@ -225,6 +263,7 @@ impl SeqGraphSlot {
             topk_ids: Tensor::zeros((seq_len, top_k), DType::U32, device)?,
             topk_weights: Tensor::zeros((seq_len, top_k), DType::F32, device)?,
             shexp_gate: Tensor::zeros((seq_len, 1), dtype, device)?,
+            shared_out: Tensor::zeros((1, seq_len, hidden), dtype, device)?,
             logits: Tensor::zeros((seq_len, vocab_size), logits_dtype, device)?,
             active_lane_u32: Tensor::zeros((1,), DType::U32, device)?,
             cos: Tensor::zeros((1, seq_len, half_rot), dtype, device)?,
@@ -260,6 +299,97 @@ impl SeqGraphSlot {
         }
     }
 
+    /// Build a `PagedAttnMeta` referencing this slot's static device buffers from host metadata alone.
+    pub(crate) fn paged_meta_host(
+        &self,
+        kv_len: usize,
+        seq_len: usize,
+        block_table: &[u32],
+        kv_bucket: usize,
+        block_size: usize,
+    ) -> PagedAttnMeta {
+        let bucket_max_ctx = ((kv_bucket + 1) * 512).min(self.max_blocks * block_size);
+        PagedAttnMeta {
+            slot_mapping: self.slot_mapping.clone(),
+            block_tables: self.block_tables.clone(),
+            context_lens: self.context_lens.clone(),
+            cu_context_lens: self.cu_context_lens.clone(),
+            host_context_lens: vec![kv_len],
+            host_query_lens: vec![seq_len],
+            host_block_tables: vec![block_table.to_vec()],
+            max_context_len: bucket_max_ctx,
+            is_decode: seq_len == 1,
+            row_block_tables: self.row_block_tables.clone(),
+            row_context_lens: self.row_context_lens.clone(),
+        }
+    }
+
+    /// Upload all dynamic per-step inputs directly from host slices via async HtoD copies
+    /// (zero GPU tensor allocations, zero `htod_sync_copy` stalls, zero `compute_cos_sin` kernels!).
+    /// When `tree_parents` specifies a non-chain tree (e.g. `[-1, 0, 1, 0]` or `[-1, 0, 0, 0]`),
+    /// packs GDN parent bits into `active_lane_u32` and sibling skip counts into `row_context_lens`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn update_step_inputs_host(
+        &self,
+        res_bf16: &[half::bf16],
+        cos_bf16: &[half::bf16],
+        sin_bf16: &[half::bf16],
+        start_pos: usize,
+        seq_len: usize,
+        block_table: &[u32],
+        block_size: usize,
+        active_lane: u32,
+        tree_parents: Option<&[i8]>,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let is_tree = tree_parents.is_some_and(|p| {
+            p.len() == seq_len
+                && p.len() <= 4
+                && p.iter().enumerate().skip(1).any(|(i, &par)| par != (i as i8 - 1))
+        });
+        let lane_word = if is_tree {
+            let mut mask = 0u32;
+            for (i, &par) in tree_parents.unwrap().iter().enumerate().skip(1) {
+                mask |= ((par.max(0) as u32) & 3) << (2 * i);
+            }
+            (active_lane & 0xff) | 0x8000_0000 | (mask << 8)
+        } else {
+            active_lane
+        };
+        upload_host_slice(&[lane_word], &self.active_lane_u32, 0, stream)?;
+        upload_host_slice(res_bf16, &self.res, 0, stream)?;
+        upload_host_slice(cos_bf16, &self.cos, 0, stream)?;
+        upload_host_slice(sin_bf16, &self.sin, 0, stream)?;
+
+        let kv_len = start_pos + seq_len;
+        let mut slots = [0i64; 8];
+        for q in 0..seq_len {
+            let pos = start_pos + q;
+            let blk = block_table[pos / block_size] as i64;
+            slots[q] = blk * block_size as i64 + (pos % block_size) as i64;
+        }
+        upload_host_slice(&slots[..seq_len], &self.slot_mapping, 0, stream)?;
+        upload_host_slice(block_table, &self.block_tables, 0, stream)?;
+        upload_host_slice(&[kv_len as u32], &self.context_lens, 0, stream)?;
+
+        if let (Some(dst_rbt), Some(dst_rcl)) = (&self.row_block_tables, &self.row_context_lens) {
+            let mut rcl = [0u32; 8];
+            let bt_stride = self.max_blocks * 4;
+            for q in 0..seq_len {
+                upload_host_slice(block_table, dst_rbt, q * bt_stride, stream)?;
+                let skip_cnt: u32 = if is_tree && q > 0 {
+                    let par = tree_parents.unwrap()[q].max(0) as usize;
+                    (q - 1 - par) as u32
+                } else {
+                    0
+                };
+                rcl[q] = ((start_pos + q + 1) as u32 & 0x000f_ffff) | ((skip_cnt & 0x0f) << 24);
+            }
+            upload_host_slice(&rcl[..seq_len], dst_rcl, 0, stream)?;
+        }
+        Ok(())
+    }
+
     /// Copy the current step's dynamic RoPE & paged-attention metadata into static buffers.
     pub(crate) fn update_step_inputs(
         &self,
@@ -285,10 +415,191 @@ impl SeqGraphSlot {
     }
 }
 
+/// Key for a captured `blk.40` MTP greedy draft graph.
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+pub(crate) struct MtpGraphKey {
+    pub(crate) rows: usize,
+    pub(crate) draft_vocab: usize,
+}
+
+/// Fixed device buffers + bucketed CUDA graph for one `(rows, draft_vocab)` `blk.40` MTP shape.
+pub(crate) struct MtpGraphSlot {
+    pub(crate) warmed_steps: usize,
+    pub(crate) max_blocks: usize,
+
+    pub(crate) input_embeds: Tensor,
+    pub(crate) target_hidden: Tensor,
+    pub(crate) cos: Tensor,
+    pub(crate) sin: Tensor,
+    pub(crate) slot_mapping: Tensor,
+    pub(crate) block_tables: Tensor,
+    pub(crate) context_lens: Tensor,
+    pub(crate) cu_context_lens: Tensor,
+    pub(crate) row_block_tables: Option<Tensor>,
+    pub(crate) row_context_lens: Option<Tensor>,
+
+    pub(crate) chain_hidden: Tensor,
+    /// Packed `[id0, p0_bits, id1, p1_bits, id2, p2_bits]` (24 bytes in one D2H read!).
+    pub(crate) draft_out_u32: Tensor,
+    pub(crate) graph: Option<(usize, CudaGraph)>, // (kv_bucket, graph)
+}
+
+impl MtpGraphSlot {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        rows: usize,
+        hc: usize,
+        hidden: usize,
+        half_rot: usize,
+        max_blocks: usize,
+        dtype: DType,
+        device: &Device,
+    ) -> Result<Self> {
+        let hc_hidden = hc * hidden;
+        let (row_block_tables, row_context_lens) = if rows > 1 {
+            (
+                Some(Tensor::zeros((rows, max_blocks), DType::U32, device)?),
+                Some(Tensor::zeros((rows,), DType::U32, device)?),
+            )
+        } else {
+            (None, None)
+        };
+        Ok(Self {
+            warmed_steps: 0,
+            max_blocks,
+            input_embeds: Tensor::zeros((1, rows, hidden), dtype, device)?,
+            target_hidden: Tensor::zeros((1, rows, hc_hidden), dtype, device)?,
+            cos: Tensor::zeros((1, rows, half_rot), dtype, device)?,
+            sin: Tensor::zeros((1, rows, half_rot), dtype, device)?,
+            slot_mapping: Tensor::zeros((rows,), DType::I64, device)?,
+            block_tables: Tensor::zeros((1, max_blocks), DType::U32, device)?,
+            context_lens: Tensor::zeros((1,), DType::U32, device)?,
+            cu_context_lens: Tensor::zeros((2,), DType::U32, device)?,
+            row_block_tables,
+            row_context_lens,
+            chain_hidden: Tensor::zeros((1, 1, hc_hidden), dtype, device)?,
+            draft_out_u32: Tensor::zeros((6,), DType::U32, device)?,
+            graph: None,
+        })
+    }
+
+    pub(crate) fn paged_meta_host(
+        &self,
+        kv_len: usize,
+        rows: usize,
+        block_table: &[u32],
+        kv_bucket: usize,
+        block_size: usize,
+    ) -> PagedAttnMeta {
+        let bucket_max_ctx = ((kv_bucket + 1) * 512).min(self.max_blocks * block_size);
+        PagedAttnMeta {
+            slot_mapping: self.slot_mapping.clone(),
+            block_tables: self.block_tables.clone(),
+            context_lens: self.context_lens.clone(),
+            cu_context_lens: self.cu_context_lens.clone(),
+            host_context_lens: vec![kv_len],
+            host_query_lens: vec![rows],
+            host_block_tables: vec![block_table.to_vec()],
+            max_context_len: bucket_max_ctx,
+            is_decode: rows == 1,
+            row_block_tables: self.row_block_tables.clone(),
+            row_context_lens: self.row_context_lens.clone(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn update_inputs_host(
+        &self,
+        embeds_bf16: &[half::bf16],
+        target_hidden: &Tensor,
+        cos_bf16: &[half::bf16],
+        sin_bf16: &[half::bf16],
+        start_pos: usize,
+        rows: usize,
+        block_table: &[u32],
+        block_size: usize,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        upload_host_slice(embeds_bf16, &self.input_embeds, 0, stream)?;
+        copy_tensor_into(target_hidden, &self.target_hidden, stream)?;
+        upload_host_slice(cos_bf16, &self.cos, 0, stream)?;
+        upload_host_slice(sin_bf16, &self.sin, 0, stream)?;
+
+        let kv_len = start_pos + rows;
+        let mut slots = [0i64; 8];
+        for q in 0..rows {
+            let pos = start_pos + q;
+            let blk = block_table[pos / block_size] as i64;
+            slots[q] = blk * block_size as i64 + (pos % block_size) as i64;
+        }
+        upload_host_slice(&slots[..rows], &self.slot_mapping, 0, stream)?;
+        upload_host_slice(block_table, &self.block_tables, 0, stream)?;
+        upload_host_slice(&[kv_len as u32], &self.context_lens, 0, stream)?;
+        if let (Some(dst_rbt), Some(dst_rcl)) = (&self.row_block_tables, &self.row_context_lens) {
+            let mut rcl = [0u32; 8];
+            let bt_stride = self.max_blocks * 4;
+            for q in 0..rows {
+                upload_host_slice(block_table, dst_rbt, q * bt_stride, stream)?;
+                rcl[q] = (start_pos + q + 1) as u32;
+            }
+            upload_host_slice(&rcl[..rows], dst_rcl, 0, stream)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn paged_meta_for(
+        &self,
+        src: &PagedAttnMeta,
+        kv_bucket: usize,
+        block_size: usize,
+    ) -> PagedAttnMeta {
+        let bucket_max_ctx = ((kv_bucket + 1) * 512).min(self.max_blocks * block_size);
+        PagedAttnMeta {
+            slot_mapping: self.slot_mapping.clone(),
+            block_tables: self.block_tables.clone(),
+            context_lens: self.context_lens.clone(),
+            cu_context_lens: self.cu_context_lens.clone(),
+            host_context_lens: src.host_context_lens.clone(),
+            host_query_lens: src.host_query_lens.clone(),
+            host_block_tables: src.host_block_tables.clone(),
+            max_context_len: bucket_max_ctx,
+            is_decode: src.is_decode,
+            row_block_tables: self.row_block_tables.clone(),
+            row_context_lens: self.row_context_lens.clone(),
+        }
+    }
+
+    pub(crate) fn update_inputs(
+        &self,
+        embeds: &Tensor,
+        target_hidden: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        meta: &PagedAttnMeta,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        copy_tensor_into(embeds, &self.input_embeds, stream)?;
+        copy_tensor_into(target_hidden, &self.target_hidden, stream)?;
+        copy_tensor_into(cos, &self.cos, stream)?;
+        copy_tensor_into(sin, &self.sin, stream)?;
+        copy_tensor_into(&meta.slot_mapping.to_dtype(DType::I64)?, &self.slot_mapping, stream)?;
+        copy_block_table_into(&meta.block_tables, &self.block_tables, stream)?;
+        copy_tensor_into(&meta.context_lens.to_dtype(DType::U32)?, &self.context_lens, stream)?;
+        if let (Some(src_rbt), Some(dst_rbt)) = (&meta.row_block_tables, &self.row_block_tables) {
+            copy_block_table_into(src_rbt, dst_rbt, stream)?;
+        }
+        if let (Some(src_rcl), Some(dst_rcl)) = (&meta.row_context_lens, &self.row_context_lens) {
+            copy_tensor_into(&src_rcl.to_dtype(DType::U32)?, dst_rcl, stream)?;
+        }
+        Ok(())
+    }
+}
+
 /// Top-level graph cache owned by `Qwen4ExpModel` (serialized by an outer `Mutex`).
 pub(crate) struct DecodeGraphCache {
     pub(crate) cache_identity: Option<(u64, u64)>,
     pub(crate) slots: HashMap<GraphSlotKey, SeqGraphSlot>,
+    pub(crate) mtp_slots: HashMap<MtpGraphKey, MtpGraphSlot>,
 }
 
 // SAFETY: `DecodeGraphCache` is always stored inside a `Mutex`, ensuring strictly serialized
@@ -300,6 +611,7 @@ impl DecodeGraphCache {
         Self {
             cache_identity: None,
             slots: HashMap::new(),
+            mtp_slots: HashMap::new(),
         }
     }
 
@@ -307,6 +619,7 @@ impl DecodeGraphCache {
     pub(crate) fn check_cache_identity(&mut self, identity: (u64, u64)) {
         if self.cache_identity != Some(identity) {
             self.slots.clear();
+            self.mtp_slots.clear();
             self.cache_identity = Some(identity);
         }
     }
@@ -325,8 +638,10 @@ where
         .context()
         .synchronize()
         .map_err(|e| candle_core::Error::Msg(format!("cuCtxSynchronize before capture: {e:?}")))?;
-    // Clear any stale fast_mmvq key before capture so behavior inside capture is 100% reproducible.
+    // Clear any stale Q8 keys before capture so behavior inside capture is 100% reproducible.
     naiwa_quant::gguf::fast_mmvq::clear_q8_cache();
+    naiwa_quant::clear_moe_q8_cache();
+    naiwa_attn::qwen4_exp::clear_hc_q8_cache();
     let _guard = EventTrackingGuard::pause(stream.context());
     stream
         .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
@@ -334,6 +649,7 @@ where
     let res = body();
     // Drop any inside-capture tensor clones held in global Q8 caches BEFORE end_capture.
     naiwa_quant::gguf::fast_mmvq::clear_q8_cache();
+    naiwa_quant::clear_moe_q8_cache();
     naiwa_attn::qwen4_exp::clear_hc_q8_cache();
     let flags = sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH;
     let end = stream.end_capture(flags);

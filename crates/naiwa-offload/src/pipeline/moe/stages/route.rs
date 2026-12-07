@@ -16,9 +16,9 @@ pub(crate) struct RoutePlan {
 }
 
 pub(crate) struct PendingRoute {
-    db: Arc<TopkDoorbell>,
-    pub_state: TopkPublish,
-    n: usize,
+    pub(crate) db: Arc<TopkDoorbell>,
+    pub(crate) pub_state: TopkPublish,
+    pub(crate) n: usize,
 }
 
 pub(crate) struct Route;
@@ -53,10 +53,11 @@ impl Route {
         rows: usize,
         pending: Option<PendingRoute>,
     ) -> Result<RoutePlan> {
-        let n = rows * layer.top_k();
-        let (ids_rows, weight_rows, x_bell): (
-            Vec<Vec<u32>>,
-            Vec<Vec<f32>>,
+        let top_k = layer.top_k();
+        let n = rows * top_k;
+        let (ids_flat, weights_flat, x_bell): (
+            Vec<u32>,
+            Vec<f32>,
             Option<(Arc<TopkDoorbell>, (usize, DType, usize))>,
         ) = if let Some(p) = pending {
             let (ids, ws, x_meta) = p.db.wait_and_read(p.pub_state, p.n)?;
@@ -64,29 +65,29 @@ impl Route {
                 let bad: Vec<u32> = ids.iter().copied().filter(|id| *id as usize >= layer.num_experts()).take(8).collect();
                 candle_core::bail!(
                     "doorbell garbage: layer {} n {} rows {} top_k {} ids_shape {:?} bad_ids {:x?}",
-                    layer.layer(), n, rows, layer.top_k(), topk_ids.shape(), bad
+                    layer.layer(), n, rows, top_k, topk_ids.shape(), bad
                 );
             }
-            (
-                ids.chunks(layer.top_k()).map(<[u32]>::to_vec).collect(),
-                ws.chunks(layer.top_k()).map(<[f32]>::to_vec).collect(),
-                x_meta.map(|m| (p.db, m)),
-            )
+            (ids, ws, x_meta.map(|m| (p.db, m)))
         } else {
             (
-                topk_ids.reshape((rows, ()))?.to_vec2::<u32>()?,
-                topk_weights.reshape((rows, ()))?.to_dtype(DType::F32)?.to_vec2::<f32>()?,
+                topk_ids.reshape((n,))?.to_vec1::<u32>()?,
+                topk_weights.reshape((n,))?.to_dtype(DType::F32)?.to_vec1::<f32>()?,
                 None,
             )
         };
 
-        let (mut resident, staged, mut misses) = ((0..rows).map(|_| Vec::new()).collect::<Vec<_>>(), (0..rows).map(|_| Vec::new()).collect(), vec![Vec::new(); rows]);
+        let mut resident: Vec<Vec<Hit>> = (0..rows).map(|_| Vec::with_capacity(top_k)).collect();
+        let staged: Vec<Vec<Hit>> = (0..rows).map(|_| Vec::new()).collect();
+        let mut misses: Vec<Vec<(u32, f32)>> = (0..rows).map(|_| Vec::new()).collect();
         let mut work_trace = None;
         {
             let mut st = layer.state().lock().unwrap();
             st.tick += 1;
             let tick = st.tick;
             if crate::config::diag().work_trace {
+                let ids_rows: Vec<Vec<u32>> = ids_flat.chunks(top_k).map(<[u32]>::to_vec).collect();
+                let weight_rows: Vec<Vec<f32>> = weights_flat.chunks(top_k).map(<[f32]>::to_vec).collect();
                 let residency: Vec<_> = st.slots.iter().enumerate().filter(|(_, s)| s.buf.is_some()).filter_map(|(slot, s)| s.expert.map(|id| (slot, id))).collect();
                 work_trace = Some(serde_json::json!({
                     "schema": 1, "layer": layer.layer(), "tick": tick, "rows": rows, "ids": ids_rows,
@@ -98,19 +99,54 @@ impl Route {
                 use std::sync::atomic::{AtomicU64, Ordering};
                 static SEQ: AtomicU64 = AtomicU64::new(0);
                 let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+                let ids_rows: Vec<Vec<u32>> = ids_flat.chunks(top_k).map(<[u32]>::to_vec).collect();
                 let res_ids: Vec<_> = st.slots.iter().filter(|s| s.buf.is_some()).filter_map(|s| s.expert).collect();
                 eprintln!("ROUTE_IDS seq={seq} layer={} rows={} ids={:?} resident={:?}", layer.layer(), rows, ids_rows, res_ids);
             }
-            for (t, (ids, ws)) in ids_rows.iter().zip(&weight_rows).enumerate() {
-                for (&id, &w) in ids.iter().zip(ws) {
-                    st.hit_counts[id as usize] += 1;
-                    if let Some(slot) = st.slots.iter().position(|s| s.expert == Some(id as usize) && s.buf.is_some()) {
-                        let buf = parking_lot::RwLock::read_arc_recursive(st.slots[slot].buf.as_ref().unwrap());
-                        st.slots[slot].last_use = tick;
-                        crate::stats::schedule::detail(layer.layer(), tick, "resident_use", 0, Some(id as usize), Some(slot));
-                        resident[t].push((buf, slot, w));
-                    } else {
-                        misses[t].push((id, w));
+            // Build a fast O(1) stack LUT (avoids 24x linear scans over 120 slots per layer!).
+            let n_exp = layer.num_experts();
+            if n_exp <= 512 {
+                let mut lut = [-1i16; 512];
+                for (slot, s) in st.slots.iter().enumerate() {
+                    if let (Some(e), Some(_)) = (s.expert, &s.buf) {
+                        if e < 512 {
+                            lut[e] = slot as i16;
+                        }
+                    }
+                }
+                for t in 0..rows {
+                    let base = t * top_k;
+                    for j in 0..top_k {
+                        let id = ids_flat[base + j];
+                        let w = weights_flat[base + j];
+                        st.hit_counts[id as usize] += 1;
+                        let slot_i = lut[id as usize];
+                        if slot_i >= 0 {
+                            let slot = slot_i as usize;
+                            let buf = parking_lot::RwLock::read_arc_recursive(st.slots[slot].buf.as_ref().unwrap());
+                            st.slots[slot].last_use = tick;
+                            crate::stats::schedule::detail(layer.layer(), tick, "resident_use", 0, Some(id as usize), Some(slot));
+                            resident[t].push((buf, slot, w));
+                        } else {
+                            misses[t].push((id, w));
+                        }
+                    }
+                }
+            } else {
+                for t in 0..rows {
+                    let base = t * top_k;
+                    for j in 0..top_k {
+                        let id = ids_flat[base + j];
+                        let w = weights_flat[base + j];
+                        st.hit_counts[id as usize] += 1;
+                        if let Some(slot) = st.slots.iter().position(|s| s.expert == Some(id as usize) && s.buf.is_some()) {
+                            let buf = parking_lot::RwLock::read_arc_recursive(st.slots[slot].buf.as_ref().unwrap());
+                            st.slots[slot].last_use = tick;
+                            crate::stats::schedule::detail(layer.layer(), tick, "resident_use", 0, Some(id as usize), Some(slot));
+                            resident[t].push((buf, slot, w));
+                        } else {
+                            misses[t].push((id, w));
+                        }
                     }
                 }
             }

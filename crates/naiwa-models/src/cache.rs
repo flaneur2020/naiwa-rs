@@ -411,6 +411,13 @@ impl HybridCache {
         }
     }
 
+    /// Immutable borrow of all GDN slot states for `layer_idx`.
+    pub fn gdn_layer(&self, layer_idx: usize) -> Option<&[GdnSeqState]> {
+        self.gdn_states
+            .get(layer_idx)
+            .and_then(|opt| opt.as_deref())
+    }
+
     /// Mutable borrow of all GDN slot states for `layer_idx`.
     pub fn gdn_layer_mut(&mut self, layer_idx: usize) -> Option<&mut [GdnSeqState]> {
         self.gdn_states
@@ -461,6 +468,46 @@ impl HybridCache {
             }
             states[slot] = restored;
         }
+        Ok(())
+    }
+
+    /// Commit a speculative tree branch (arbitrary ordered `node_indices`, e.g. `[0, 3]`) into
+    /// PLE state by replaying only the accepted nodes' `conv_inputs` and tokens from `pre_states`.
+    pub fn commit_ple_tree_path(
+        &mut self,
+        stash: &PleVerifyStash,
+        slot: usize,
+        node_indices: &[usize],
+        ple: &PleConfig,
+    ) -> Result<()> {
+        let Some(states) = self.ple_states.as_mut() else {
+            return Ok(());
+        };
+        let state_len = ple.conv_state_len();
+        let context_len = ple.context_len();
+        let pre = &stash.pre_states[0];
+        let mut restored = pre.snapshot()?;
+        if !node_indices.is_empty() {
+            let mut rows = Vec::with_capacity(node_indices.len());
+            let mut hist = pre.history.clone();
+            for &idx in node_indices {
+                rows.push(stash.conv_inputs[0].narrow(0, idx, 1)?);
+                hist.push(Some(stash.tokens[0][idx]));
+            }
+            let x_sel = if rows.len() == 1 {
+                rows.pop().unwrap()
+            } else {
+                Tensor::cat(&rows, 0)?
+            };
+            let x_t = x_sel.t()?;
+            let padded = Tensor::cat(&[&restored.conv_state, &x_t], 1)?;
+            let total = padded.dim(1)?;
+            restored.conv_state = padded
+                .narrow(1, total - state_len, state_len)?
+                .contiguous()?;
+            restored.history = hist[hist.len() - context_len..].to_vec();
+        }
+        states[slot] = restored;
         Ok(())
     }
 

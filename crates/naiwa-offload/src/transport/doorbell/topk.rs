@@ -198,6 +198,44 @@ mod cuda {
             })
         }
 
+        /// Arm a `TopkPublish` right BEFORE launching a `pre_moe` CUDA graph that already
+        /// captured `doorbell_d2h_kernel` on `(ids, weights, x2d)`.
+        pub(crate) fn arm_prepublished(
+            &self,
+            ids: &Tensor,
+            weights: &Tensor,
+            x2d: Option<&Tensor>,
+            n: usize,
+        ) -> Option<TopkPublish> {
+            if n > self.max_n {
+                return None;
+            }
+            let buf = self.inner.buf();
+            let last_seq = buf.read_volatile::<u32>(SEQ_OFF);
+            let x_meta = x2d.and_then(|x| {
+                if !x.is_contiguous() {
+                    return None;
+                }
+                let eb = match x.dtype() {
+                    DType::BF16 | DType::F16 => 2usize,
+                    DType::F32 => 4usize,
+                    _ => return None,
+                };
+                let bytes = x.elem_count() * eb;
+                if bytes == 0 || !bytes.is_multiple_of(4) || bytes / 4 > self.max_x_words {
+                    return None;
+                }
+                Some((bytes / 4, x.dtype(), x.elem_count()))
+            });
+            Some(TopkPublish {
+                expected_seq: last_seq.wrapping_add(1),
+                _keep_ids: ids.clone(),
+                _keep_ws: weights.clone(),
+                _keep_x: x2d.cloned(),
+                x_meta,
+            })
+        }
+
         /// Wait for a previously queued `publish` and read back `n` `(ids, weights)` pairs.
         pub(crate) fn wait_and_read(
             &self,
@@ -281,6 +319,15 @@ mod stub {
             _x2d: Option<&Tensor>,
             _n: usize,
         ) -> Result<TopkPublish> {
+            match *self {}
+        }
+        pub(crate) fn arm_prepublished(
+            &self,
+            _ids: &Tensor,
+            _weights: &Tensor,
+            _x2d: Option<&Tensor>,
+            _n: usize,
+        ) -> Option<TopkPublish> {
             match *self {}
         }
         pub(crate) fn wait_and_read(

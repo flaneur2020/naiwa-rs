@@ -138,3 +138,59 @@ extern "C" void naiwa_reshape_and_cache(
   }
   CUDA_CHECK(cudaGetLastError());
 }
+
+// Copy a single physical KV slot (`src_slot -> dst_slot`) in-place (used when a non-chain
+// speculative tree branch such as `top2` or `top3` is accepted).
+template <typename cache_t>
+static __global__ void copy_kv_slot_kernel(
+    cache_t *__restrict__ key_cache,
+    cache_t *__restrict__ value_cache,
+    int64_t src_slot,
+    int64_t dst_slot,
+    int num_heads,
+    int head_size,
+    int block_size,
+    int x) {
+  const int64_t src_blk = src_slot / block_size;
+  const int64_t src_off = src_slot % block_size;
+  const int64_t dst_blk = dst_slot / block_size;
+  const int64_t dst_off = dst_slot % block_size;
+  const int n = num_heads * head_size;
+  const int64_t head_stride = (int64_t)head_size * block_size;
+  const int64_t blk_stride = (int64_t)num_heads * head_stride;
+  for (int i = threadIdx.x; i < n; i += blockDim.x) {
+    const int head_idx = i / head_size;
+    const int head_offset = i % head_size;
+    const int x_idx = head_offset / x;
+    const int x_offset = head_offset % x;
+    const int64_t k_base = head_idx * head_stride + (int64_t)x_idx * block_size * x + x_offset;
+    key_cache[dst_blk * blk_stride + k_base + dst_off * x] =
+        key_cache[src_blk * blk_stride + k_base + src_off * x];
+    const int64_t v_base = head_idx * head_stride + (int64_t)head_offset * block_size;
+    value_cache[dst_blk * blk_stride + v_base + dst_off] =
+        value_cache[src_blk * blk_stride + v_base + src_off];
+  }
+}
+
+extern "C" void naiwa_copy_kv_slot(
+    void *key_cache, void *value_cache,
+    int64_t src_slot, int64_t dst_slot,
+    int32_t num_heads, int32_t head_size, int32_t block_size, int32_t x,
+    uint32_t cache_dtype, cudaStream_t stream) {
+  if (src_slot == dst_slot || src_slot < 0 || dst_slot < 0) return;
+  dim3 block(std::min(num_heads * head_size, 512));
+  if (cache_dtype == 3) {
+    copy_kv_slot_kernel<uint8_t><<<1, block, 0, stream>>>(
+        (uint8_t *)key_cache, (uint8_t *)value_cache,
+        src_slot, dst_slot, num_heads, head_size, block_size, x);
+  } else if (cache_dtype == 2) {
+    copy_kv_slot_kernel<float><<<1, block, 0, stream>>>(
+        (float *)key_cache, (float *)value_cache,
+        src_slot, dst_slot, num_heads, head_size, block_size, x);
+  } else {
+    copy_kv_slot_kernel<uint16_t><<<1, block, 0, stream>>>(
+        (uint16_t *)key_cache, (uint16_t *)value_cache,
+        src_slot, dst_slot, num_heads, head_size, block_size, x);
+  }
+  CUDA_CHECK(cudaGetLastError());
+}

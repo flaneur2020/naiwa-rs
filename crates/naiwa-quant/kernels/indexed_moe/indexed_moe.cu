@@ -2277,6 +2277,192 @@ struct MoeSmallArgs {
 
 #define MOE_SMALL_SMEM_Q8_CAP 256
 
+// Unpack-once 2-row multi-token Q4_K dot product for grouped MTP verify (`batch in 2..=4`):
+// loads `all_mid` Q8_1 activations (`u00..u11`, `d8_0..1`) and computes `dot2_0`, `dot2_1` ONCE
+// and reuses them across 2 consecutive output rows (`row0`, `row1`), cutting L1 & dp4a work in
+// half while doubling HBM Memory-Level Parallelism (2 weight loads in flight per warp).
+static __device__ __forceinline__ void vec_dot_q4_K_q8_1_multi4_r2(
+    const block_q4_K *__restrict__ bq0,
+    const block_q4_K *__restrict__ bq1,
+    const block_q8_1 *__restrict__ all_mid,
+    const int k_q8_blocks,
+    const int kby,
+    const int iqs,
+    const int8_t tasks[4],
+    const float *__restrict__ weights,
+    float acc0[4],
+    float acc1[4]) {
+  const int bq8_offset = QR4_K * ((iqs / 2) / (QI8_1 / 2));
+  const int q8_off = (iqs / 2) % 4;
+  const int j = bq8_offset / 2;
+
+  // Issue both rows' weight loads up front for 2x HBM latency hiding.
+  const int *q4_0 = (const int *)(bq0->qs + 16 * bq8_offset + 4 * q8_off);
+  const int *q4_1 = (const int *)(bq1->qs + 16 * bq8_offset + 4 * q8_off);
+  const int a0 = q4_0[0], a1 = q4_0[4];
+  const int b0 = q4_1[0], b1 = q4_1[4];
+  const uint16_t *sc0_p = (const uint16_t *)bq0->scales;
+  const uint16_t *sc1_p = (const uint16_t *)bq1->scales;
+  uint16_t aux0[2], aux1[2];
+  if (j < 2) {
+    aux0[0] = sc0_p[j + 0] & 0x3f3f;
+    aux0[1] = sc0_p[j + 2] & 0x3f3f;
+    aux1[0] = sc1_p[j + 0] & 0x3f3f;
+    aux1[1] = sc1_p[j + 2] & 0x3f3f;
+  } else {
+    aux0[0] = ((sc0_p[j + 2] >> 0) & 0x0f0f) | ((sc0_p[j - 2] & 0xc0c0) >> 2);
+    aux0[1] = ((sc0_p[j + 2] >> 4) & 0x0f0f) | ((sc0_p[j - 0] & 0xc0c0) >> 2);
+    aux1[0] = ((sc1_p[j + 2] >> 0) & 0x0f0f) | ((sc1_p[j - 2] & 0xc0c0) >> 2);
+    aux1[1] = ((sc1_p[j + 2] >> 4) & 0x0f0f) | ((sc1_p[j - 0] & 0xc0c0) >> 2);
+  }
+  const uint8_t *sc0 = (const uint8_t *)aux0;
+  const uint8_t *m0 = sc0 + 2;
+  const uint8_t *sc1 = (const uint8_t *)aux1;
+  const uint8_t *m1 = sc1 + 2;
+  const float2 dm0 = __half22float2(bq0->dm);
+  const float2 dm1 = __half22float2(bq1->dm);
+
+  const int a00 = a0 & 0x0F0F0F0F, a10 = a1 & 0x0F0F0F0F;
+  const int a01 = (a0 >> 4) & 0x0F0F0F0F, a11 = (a1 >> 4) & 0x0F0F0F0F;
+  const int b00 = b0 & 0x0F0F0F0F, b10 = b1 & 0x0F0F0F0F;
+  const int b01 = (b0 >> 4) & 0x0F0F0F0F, b11 = (b1 >> 4) & 0x0F0F0F0F;
+
+#pragma unroll
+  for (int t = 0; t < 4; ++t) {
+    const int task_id = (int)tasks[t];
+    if (task_id >= 0) {
+      const float tw = weights[task_id];
+      const block_q8_1 *x_base =
+          &all_mid[(size_t)task_id * k_q8_blocks + kby + bq8_offset];
+      const block_q8_1 &xb0 = x_base[0];
+      const block_q8_1 &xb1 = x_base[1];
+      const int *q8_0 = (const int *)xb0.qs + q8_off;
+      const int *q8_1 = (const int *)xb1.qs + q8_off;
+      const int u00 = q8_0[0], u01 = q8_0[4];
+      const int u10 = q8_1[0], u11 = q8_1[4];
+      const float d8_0 = __low2float(xb0.ds);
+      const float d8_1 = __low2float(xb1.ds);
+      // Shared across BOTH row0 and row1!
+      const int dot2_0 = ggml_cuda_dp4a(0x01010101, u01, ggml_cuda_dp4a(0x01010101, u00, 0));
+      const int dot2_1 = ggml_cuda_dp4a(0x01010101, u11, ggml_cuda_dp4a(0x01010101, u10, 0));
+      const float d8_0_d2 = d8_0 * (float)dot2_0;
+      const float d8_1_d2 = d8_1 * (float)dot2_1;
+
+      const int d10_0 = ggml_cuda_dp4a(a10, u01, ggml_cuda_dp4a(a00, u00, 0));
+      const int d11_0 = ggml_cuda_dp4a(a11, u11, ggml_cuda_dp4a(a01, u10, 0));
+      const float sf_d0 = d8_0 * (d10_0 * sc0[0]) + d8_1 * (d11_0 * sc0[1]);
+      const float sf_m0 = d8_0_d2 * m0[0] + d8_1_d2 * m0[1];
+      acc0[t] = fmaf(fmaf(dm0.x, sf_d0, -dm0.y * sf_m0), tw, acc0[t]);
+
+      const int d10_1 = ggml_cuda_dp4a(b10, u01, ggml_cuda_dp4a(b00, u00, 0));
+      const int d11_1 = ggml_cuda_dp4a(b11, u11, ggml_cuda_dp4a(b01, u10, 0));
+      const float sf_d1 = d8_0 * (d10_1 * sc1[0]) + d8_1 * (d11_1 * sc1[1]);
+      const float sf_m1 = d8_0_d2 * m1[0] + d8_1_d2 * m1[1];
+      acc1[t] = fmaf(fmaf(dm1.x, sf_d1, -dm1.y * sf_m1), tw, acc1[t]);
+    }
+  }
+}
+
+// Unpack-once multi-token Q4_K dot product for grouped MTP verify (`batch in 2..=4`):
+// decodes `block_q4_K` nibbles, scales, mins, and `dm` ONCE across all active tokens sharing an
+// expert, reading the tiny (~18 KB) `all_mid` Q8_1 activations directly through L1 cache.
+static __device__ __forceinline__ void vec_dot_q4_K_q8_1_multi4(
+    const block_q4_K *__restrict__ bq4_K,
+    const block_q8_1 *__restrict__ all_mid,
+    const int k_q8_blocks,
+    const int kby,
+    const int iqs,
+    const int8_t tasks[4],
+    float tmp[4]) {
+  const int bq8_offset = QR4_K * ((iqs / 2) / (QI8_1 / 2));
+  const int q8_off = (iqs / 2) % 4;
+  const int *q4 = (const int *)(bq4_K->qs + 16 * bq8_offset + 4 * q8_off);
+  const int v0 = q4[0];
+  const int v1 = q4[4];
+  const int v00 = v0 & 0x0F0F0F0F;
+  const int v10 = v1 & 0x0F0F0F0F;
+  const int v01 = (v0 >> 4) & 0x0F0F0F0F;
+  const int v11 = (v1 >> 4) & 0x0F0F0F0F;
+
+  const uint16_t *scales = (const uint16_t *)bq4_K->scales;
+  uint16_t aux[2];
+  const int j = bq8_offset / 2;
+  if (j < 2) {
+    aux[0] = scales[j + 0] & 0x3f3f;
+    aux[1] = scales[j + 2] & 0x3f3f;
+  } else {
+    aux[0] = ((scales[j + 2] >> 0) & 0x0f0f) | ((scales[j - 2] & 0xc0c0) >> 2);
+    aux[1] = ((scales[j + 2] >> 4) & 0x0f0f) | ((scales[j - 0] & 0xc0c0) >> 2);
+  }
+  const uint8_t *sc = (const uint8_t *)aux;
+  const uint8_t *m = sc + 2;
+  const float2 dm4f = __half22float2(bq4_K->dm);
+
+#pragma unroll
+  for (int t = 0; t < 4; ++t) {
+    const int task_id = (int)tasks[t];
+    if (task_id >= 0) {
+      const block_q8_1 *x_base =
+          &all_mid[(size_t)task_id * k_q8_blocks + kby + bq8_offset];
+      const block_q8_1 &xb0 = x_base[0];
+      const block_q8_1 &xb1 = x_base[1];
+      const int *q8_0 = (const int *)xb0.qs + q8_off;
+      const int *q8_1 = (const int *)xb1.qs + q8_off;
+      const int u00 = q8_0[0], u01 = q8_0[4];
+      const int u10 = q8_1[0], u11 = q8_1[4];
+      const int dot1_0 = ggml_cuda_dp4a(v10, u01, ggml_cuda_dp4a(v00, u00, 0));
+      const int dot2_0 = ggml_cuda_dp4a(0x01010101, u01, ggml_cuda_dp4a(0x01010101, u00, 0));
+      const int dot1_1 = ggml_cuda_dp4a(v11, u11, ggml_cuda_dp4a(v01, u10, 0));
+      const int dot2_1 = ggml_cuda_dp4a(0x01010101, u11, ggml_cuda_dp4a(0x01010101, u10, 0));
+      const float d8_0 = __low2float(xb0.ds);
+      const float d8_1 = __low2float(xb1.ds);
+      const float sumf_d = d8_0 * (dot1_0 * sc[0]) + d8_1 * (dot1_1 * sc[1]);
+      const float sumf_m = d8_0 * (dot2_0 * m[0]) + d8_1 * (dot2_1 * m[1]);
+      tmp[t] += fmaf(dm4f.x, sumf_d, -dm4f.y * sumf_m);
+    }
+  }
+}
+
+// Unpack-once multi-token IQ4_XS dot product for grouped MTP verify (`batch in 2..=4`):
+// decodes `block_iq4_xs` table lookups and scale ONCE across all active tokens sharing an expert.
+// Loops `j` outer with a single live `int2 v` (instead of `int2 v[4]`) to cut register pressure
+// from ~72 down to <=60 regs/thread, unlocking 4 blocks/SM (100% occupancy) on SM89.
+static __device__ __forceinline__ void vec_dot_iq4_xs_q8_1_multi4(
+    const block_iq4_xs *__restrict__ bq4,
+    const block_q8_1 *__restrict__ x_base,
+    const int k_q8_blocks,
+    const int kby,
+    const int iqs,
+    const int8_t tasks[4],
+    float acc[4]) {
+  int sumi[4] = {0, 0, 0, 0};
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int aux_q4 = get_int_from_uint8_aligned(bq4->qs, 4 * iqs + j);
+    const int2 v = get_int_from_table_16(aux_q4, kvalues_iq4nl);
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+      if (tasks[t] >= 0) {
+        const block_q8_1 &xb = x_base[t * k_q8_blocks + kby + iqs];
+        const int u0 = get_int_from_int8_aligned(xb.qs, j + 0);
+        const int u1 = get_int_from_int8_aligned(xb.qs, j + 4);
+        sumi[t] = ggml_cuda_dp4a(v.x, u0, sumi[t]);
+        sumi[t] = ggml_cuda_dp4a(v.y, u1, sumi[t]);
+      }
+    }
+  }
+  const int ls = ((bq4->scales_l[iqs / 2] >> (4 * (iqs % 2))) & 0x0f) |
+                 (((bq4->scales_h >> (2 * iqs)) & 0x03) << 4);
+  const float wd = __half2float(bq4->d) * (float)(ls - 32);
+#pragma unroll
+  for (int t = 0; t < 4; ++t) {
+    if (tasks[t] >= 0) {
+      const block_q8_1 &xb = x_base[t * k_q8_blocks + kby + iqs];
+      acc[t] = fmaf(wd * __low2float(xb.ds), (float)sumi[t], acc[t]);
+    }
+  }
+}
+
 template <int qk, int qi, typename block_q_t, int vdr,
           vec_dot_q_cuda_t vec_dot_q_cuda>
 static __device__ void moe_gemv_fused_gu_q8_1_small_impl(
@@ -2291,7 +2477,6 @@ static __device__ void moe_gemv_fused_gu_q8_1_small_impl(
 
   const int warp_id = threadIdx.y; // 0..7
   const int lane = threadIdx.x;
-  const int tid = warp_id * WARP_SIZE + lane;
   const size_t weight_block_size = sizeof(block_q_t);
   const size_t input_block_size = sizeof(block_q8_1);
   const size_t blocks_per_row = ((size_t)k + qk - 1) / qk;
@@ -2307,9 +2492,8 @@ static __device__ void moe_gemv_fused_gu_q8_1_small_impl(
   const int kbx0 = lane / (qi / vdr);
   const int kqs = vdr * (lane % (qi / vdr));
 
-  __shared__ block_q8_1 s_x[MOE_SMALL_SMEM_Q8_CAP];
-
-  // Grouped path for MTP verify (batch in 2..=4): read each unique expert ONCE.
+  // Grouped path for MTP verify (batch in 2..=4): read each unique expert ONCE directly from
+  // L1-cached `all_inputs` (~9 KB total, 0 input smem, 0 pre-loop __syncthreads, high occupancy).
   if (args.n_unique > 0) {
     const int u = blockIdx.y;
     const unsigned int expert_id = args.unique_ids[u];
@@ -2320,18 +2504,7 @@ static __device__ void moe_gemv_fused_gu_q8_1_small_impl(
         (const block_q_t *)((const char *)up_weights +
                             (size_t)expert_id * expert_stride_bytes);
 
-    const int total_q8 = batch * k_q8_blocks;
-    const bool use_smem = (total_q8 <= MOE_SMALL_SMEM_Q8_CAP);
-    if (use_smem) {
-      const int total_u32 = (total_q8 * (int)sizeof(block_q8_1)) >> 2;
-      const uint32_t *src32 = (const uint32_t *)all_inputs;
-      uint32_t *dst32 = (uint32_t *)s_x;
-      for (int i = tid; i < total_u32; i += 256) {
-        dst32[i] = src32[i];
-      }
-      __syncthreads();
-    }
-    const block_q8_1 *x_base = use_smem ? s_x : (const block_q8_1 *)all_inputs;
+    const block_q8_1 *x_base = (const block_q8_1 *)all_inputs;
 
     int8_t tasks[4];
 #pragma unroll
@@ -2341,7 +2514,7 @@ static __device__ void moe_gemv_fused_gu_q8_1_small_impl(
 
     __shared__ float s_vals_grp[4][32];
 
-#pragma unroll
+#pragma unroll 1
     for (int r = 0; r < 4; ++r) {
       const int local_r = warp_id * 4 + r;
       const int row = base_row + local_r;
@@ -2351,12 +2524,22 @@ static __device__ void moe_gemv_fused_gu_q8_1_small_impl(
         const int kby = kbx * (qk / QK8_1);
         const block_q_t *gw = &gate_w[kbx + (size_t)row * blocks_per_row];
         const block_q_t *uw = &up_w[kbx + (size_t)row * blocks_per_row];
+        if constexpr (sizeof(block_q_t) == sizeof(block_iq4_xs) && qk == QK_K &&
+                      qi == 8 && vdr == VDR_IQ4_XS_Q8_1_MMVQ) {
+          vec_dot_iq4_xs_q8_1_multi4(
+              reinterpret_cast<const block_iq4_xs *>(gw), x_base, k_q8_blocks,
+              kby, kqs, tasks, g_sum);
+          vec_dot_iq4_xs_q8_1_multi4(
+              reinterpret_cast<const block_iq4_xs *>(uw), x_base, k_q8_blocks,
+              kby, kqs, tasks, u_sum);
+        } else {
 #pragma unroll
-        for (int t = 0; t < 4; ++t) {
-          if (tasks[t] >= 0) {
-            const block_q8_1 *xt = &x_base[t * k_q8_blocks + kby];
-            g_sum[t] += vec_dot_q_cuda(gw, xt, kqs);
-            u_sum[t] += vec_dot_q_cuda(uw, xt, kqs);
+          for (int t = 0; t < 4; ++t) {
+            if (tasks[t] >= 0) {
+              const block_q8_1 *xt = &x_base[t * k_q8_blocks + kby];
+              g_sum[t] += vec_dot_q_cuda(gw, xt, kqs);
+              u_sum[t] += vec_dot_q_cuda(uw, xt, kqs);
+            }
           }
         }
       }
@@ -2395,27 +2578,16 @@ static __device__ void moe_gemv_fused_gu_q8_1_small_impl(
     return;
   }
 
-  // Single-token (or batch > 4 fallback) path: 8 warps = 4 rows/warp, x in smem.
+  // Single-token (or batch > 4 fallback) path: 8 warps = 4 rows/warp, direct L1-cached x.
   const int current_topk = blockIdx.y;
   const int current_batch = blockIdx.z;
   const int task_id = current_batch * topk + current_topk;
   if (args.weights[task_id] == 0.0f) return;
 
   const unsigned int expert_id = args.ids[task_id];
-  const block_q8_1 *x_glb =
+  const block_q8_1 *x =
       (const block_q8_1 *)((const char *)all_inputs +
                            (size_t)current_batch * input_stride_bytes);
-  const bool use_smem = (k_q8_blocks <= MOE_SMALL_SMEM_Q8_CAP);
-  if (use_smem) {
-    const int total_u32 = (k_q8_blocks * (int)sizeof(block_q8_1)) >> 2;
-    const uint32_t *src32 = (const uint32_t *)x_glb;
-    uint32_t *dst32 = (uint32_t *)s_x;
-    for (int i = tid; i < total_u32; i += 256) {
-      dst32[i] = src32[i];
-    }
-    __syncthreads();
-  }
-  const block_q8_1 *x = use_smem ? s_x : x_glb;
 
   const block_q_t *gate_w =
       (const block_q_t *)((const char *)gate_weights +
@@ -2466,71 +2638,151 @@ static __device__ void moe_gemv_fused_gu_q8_1_small_impl(
 }
 
 // Deterministic down+reduce over all topk slots in one launch:
-// - Uses 8 warps/block, 1 row/warp (256 blocks x 8 warps = 2,048 warps = 93%
-//   occupancy on SM89 for n=2048) to hide DRAM latency completely.
-// - Stages q8_mid into shared memory when it fits (<= 256 Q8_1 blocks = 9.2 KB).
+// - Uses 4 warps/block (128 threads, 0 static smem, 0 __syncthreads): 512 blocks fit in 1 single
+//   wave on 46-SM SM89 at 100% occupancy, reading the tiny (~18 KB) Q8_1 mid activations straight
+//   out of L1 cache (eliminating 276 MB/step of redundant smem copies on resident + DMA calls!).
 // - For MTP verify (batch in 2..=4, args.n_unique > 0), reads each unique expert's
 //   down weight ONCE across all active rows in the verify window.
 template <int qk, int qi, typename block_q_t, int vdr,
-          vec_dot_q_cuda_t vec_dot_q_cuda>
+          vec_dot_q_cuda_t vec_dot_q_cuda, int SUB_ROWS, int NWARPS = 4>
 static __device__ void moe_gemv_down_det_reduce_small_impl(
     const void *__restrict__ all_weights, const void *__restrict__ all_inputs,
     MoeSmallArgs args, float *__restrict__ all_outputs, const int n,
     const int k, const int batch, const int topk, const int k_padded) {
-  constexpr int NWARPS = 8;
   constexpr int THREADS_PER_BLK = qi / vdr;
+  constexpr int SUB_WIDTH = WARP_SIZE / SUB_ROWS; // 8, 16, or 32
+  constexpr int BLOCK_ROWS = NWARPS * SUB_ROWS;   // 16, 8, or 4
 
-  const int warp_id = threadIdx.y; // 0..7
+  const int warp_id = threadIdx.y; // 0..NWARPS-1
   const int lane = threadIdx.x;    // 0..31
-  const int tid = warp_id * WARP_SIZE + lane;
-  const int row = NWARPS * blockIdx.x + warp_id;
+  const int sub_row = lane / SUB_WIDTH;
+  const int sub_lane = lane % SUB_WIDTH;
+  const int row = BLOCK_ROWS * blockIdx.x + warp_id * SUB_ROWS + sub_row;
+  if (row >= n) return;
 
   const size_t weight_block_size = sizeof(block_q_t);
-  const size_t input_block_size = sizeof(block_q8_1);
   const size_t blocks_per_row = ((size_t)k + qk - 1) / qk;
   const size_t expert_stride_bytes =
       (size_t)n * blocks_per_row * weight_block_size;
   const int k_q8_blocks = k_padded / QK8_1;
-  const size_t input_stride_bytes = (size_t)k_q8_blocks * input_block_size;
   const int blocks_per_row_x = (int)blocks_per_row;
-  constexpr int blocks_per_iter = vdr * WARP_SIZE / qi;
-  const int kbx0 = lane / THREADS_PER_BLK;
-  const int kqs = vdr * (lane % THREADS_PER_BLK);
+  constexpr int blocks_per_iter = SUB_WIDTH / THREADS_PER_BLK;
+  const int kbx0 = sub_lane / THREADS_PER_BLK;
+  const int kqs = vdr * (sub_lane % THREADS_PER_BLK);
+
+  auto sub_reduce = [&](float v) __attribute__((always_inline)) {
+    if constexpr (SUB_WIDTH >= 32) v += __shfl_xor_sync(0xffffffff, v, 16);
+    if constexpr (SUB_WIDTH >= 16) v += __shfl_xor_sync(0xffffffff, v, 8);
+    if constexpr (SUB_WIDTH >= 8) v += __shfl_xor_sync(0xffffffff, v, 4);
+    if constexpr (SUB_WIDTH >= 4) v += __shfl_xor_sync(0xffffffff, v, 2);
+    if constexpr (SUB_WIDTH >= 2) v += __shfl_xor_sync(0xffffffff, v, 1);
+    return v;
+  };
+
+  const block_q8_1 *all_mid_q8 = (const block_q8_1 *)all_inputs;
 
   // Grouped path for MTP verify (batch in 2..=4): grid.y == 1, read each unique expert ONCE.
+  // For Q4_K with SUB_ROWS == 1 and even `n`: 2-row-per-warp specialization (64 threads/block,
+  // 512 blocks = 1 single wave on 46 SMs) reuses L1 `all_mid` & `dot2` across 2 rows at 2x MLP!
+  if constexpr (sizeof(block_q_t) == sizeof(block_q4_K) && qk == QK_K &&
+                qi == QI4_K && vdr == VDR_Q4_K_Q8_1_MMVQ && SUB_ROWS == 1) {
+    if (args.n_unique > 0) {
+      const int row0 = (NWARPS * blockIdx.x + warp_id) * 2;
+      if (row0 >= n) return;
+      const bool has_row1 = (row0 + 1 < n);
+      float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      for (int u = 0; u < args.n_unique; ++u) {
+        const unsigned int eid = args.unique_ids[u];
+        const block_q4_K *w =
+            (const block_q4_K *)((const char *)all_weights +
+                                 (size_t)eid * expert_stride_bytes);
+        int8_t tasks[4];
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+          tasks[t] = (t < batch) ? args.unique_tasks[u][t] : (int8_t)-1;
+        }
+        for (int kbx = kbx0; kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+          const int kby = kbx * (qk / QK8_1);
+          const block_q4_K *wb0 = &w[kbx + (size_t)row0 * blocks_per_row];
+          if (has_row1) {
+            const block_q4_K *wb1 = &w[kbx + (size_t)(row0 + 1) * blocks_per_row];
+            vec_dot_q4_K_q8_1_multi4_r2(wb0, wb1, all_mid_q8, k_q8_blocks, kby,
+                                        kqs, tasks, args.weights, acc0, acc1);
+          } else {
+            float tmp[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            vec_dot_q4_K_q8_1_multi4(wb0, all_mid_q8, k_q8_blocks, kby, kqs,
+                                     tasks, tmp);
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+              const int tid_t = (int)tasks[t];
+              if (tid_t >= 0) acc0[t] = fmaf(tmp[t], args.weights[tid_t], acc0[t]);
+            }
+          }
+        }
+      }
+#pragma unroll
+      for (int t = 0; t < 4; ++t) {
+        if (t < batch) {
+          const float s0 = sub_reduce(acc0[t]);
+          const float s1 = has_row1 ? sub_reduce(acc1[t]) : 0.0f;
+          if (sub_lane == 0) {
+            all_outputs[(size_t)t * n + row0] = s0;
+            if (has_row1) all_outputs[(size_t)t * n + row0 + 1] = s1;
+          }
+        }
+      }
+      return;
+    }
+  }
+
   if (args.n_unique > 0) {
-    if (row >= n) return;
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (int u = 0; u < args.n_unique; ++u) {
       const unsigned int eid = args.unique_ids[u];
       const block_q_t *w =
           (const block_q_t *)((const char *)all_weights +
                               (size_t)eid * expert_stride_bytes);
+      int8_t tasks[4];
 #pragma unroll
       for (int t = 0; t < 4; ++t) {
-        if (t < batch) {
-          const int task_id = (int)args.unique_tasks[u][t];
-          if (task_id >= 0) {
-            const float tw = args.weights[task_id];
-            const block_q8_1 *x =
-                (const block_q8_1 *)((const char *)all_inputs +
-                                     (size_t)task_id * input_stride_bytes);
-            float tmp = 0.0f;
-            for (int kbx = kbx0; kbx < blocks_per_row_x;
-                 kbx += blocks_per_iter) {
-              const int kby = kbx * (qk / QK8_1);
-              tmp += vec_dot_q_cuda(&w[kbx + (size_t)row * blocks_per_row],
-                                    &x[kby], kqs);
+        tasks[t] = (t < batch) ? args.unique_tasks[u][t] : (int8_t)-1;
+      }
+      float tmp[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      for (int kbx = kbx0; kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+        const int kby = kbx * (qk / QK8_1);
+        const block_q_t *wb = &w[kbx + (size_t)row * blocks_per_row];
+        if constexpr (sizeof(block_q_t) == sizeof(block_q4_K) && qk == QK_K &&
+                      qi == QI4_K && vdr == VDR_Q4_K_Q8_1_MMVQ) {
+          vec_dot_q4_K_q8_1_multi4(
+              reinterpret_cast<const block_q4_K *>(wb), all_mid_q8,
+              k_q8_blocks, kby, kqs, tasks, tmp);
+        } else {
+#pragma unroll
+          for (int t = 0; t < 4; ++t) {
+            const int task_id = (int)tasks[t];
+            if (task_id >= 0) {
+              const block_q8_1 *x = &all_mid_q8[(size_t)task_id * k_q8_blocks + kby];
+              tmp[t] += vec_dot_q_cuda(wb, x, kqs);
             }
-            tmp = warp_reduce_sum(tmp);
-            acc[t] = fmaf(tmp, tw, acc[t]);
           }
         }
       }
+#pragma unroll
+      for (int t = 0; t < 4; ++t) {
+        const int task_id = (int)tasks[t];
+        if (task_id >= 0) {
+          acc[t] = fmaf(tmp[t], args.weights[task_id], acc[t]);
+        }
+      }
     }
-    if (lane == 0) {
-      for (int t = 0; t < batch; ++t) {
-        all_outputs[(size_t)t * n + row] = acc[t];
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+      if (t < batch) {
+        const float sum_t = sub_reduce(acc[t]);
+        if (sub_lane == 0) {
+          all_outputs[(size_t)t * n + row] = sum_t;
+        }
       }
     }
     return;
@@ -2538,24 +2790,6 @@ static __device__ void moe_gemv_down_det_reduce_small_impl(
 
   const int current_batch = blockIdx.y;
   float *out = all_outputs + (size_t)current_batch * n;
-
-  __shared__ block_q8_1 s_mid[MOE_SMALL_SMEM_Q8_CAP];
-  const int total_mid_q8 = topk * k_q8_blocks;
-  const bool use_smem = (total_mid_q8 <= MOE_SMALL_SMEM_Q8_CAP);
-  if (use_smem) {
-    const block_q8_1 *mid_glb =
-        (const block_q8_1 *)((const char *)all_inputs +
-                             (size_t)(current_batch * topk) *
-                                 input_stride_bytes);
-    const int total_u32 = (total_mid_q8 * (int)sizeof(block_q8_1)) >> 2;
-    const uint32_t *src32 = (const uint32_t *)mid_glb;
-    uint32_t *dst32 = (uint32_t *)s_mid;
-    for (int i = tid; i < total_u32; i += 256) {
-      dst32[i] = src32[i];
-    }
-    __syncthreads();
-  }
-  if (row >= n) return;
 
   float acc = 0.0f;
   for (int e = 0; e < topk; ++e) {
@@ -2566,20 +2800,17 @@ static __device__ void moe_gemv_down_det_reduce_small_impl(
     const block_q_t *w =
         (const block_q_t *)((const char *)all_weights +
                             (size_t)eid * expert_stride_bytes);
-    const block_q8_1 *x =
-        use_smem ? &s_mid[e * k_q8_blocks]
-                 : (const block_q8_1 *)((const char *)all_inputs +
-                                        (size_t)task_id * input_stride_bytes);
+    const block_q8_1 *x = &all_mid_q8[(size_t)task_id * k_q8_blocks];
     float tmp = 0.0f;
     for (int kbx = kbx0; kbx < blocks_per_row_x; kbx += blocks_per_iter) {
       const int kby = kbx * (qk / QK8_1);
       tmp += vec_dot_q_cuda(&w[kbx + (size_t)row * blocks_per_row], &x[kby],
                             kqs);
     }
-    tmp = warp_reduce_sum(tmp);
     acc = fmaf(tmp, tw, acc);
   }
-  if (lane == 0) {
+  acc = sub_reduce(acc);
+  if (sub_lane == 0) {
     out[row] = acc;
   }
 }
@@ -2626,14 +2857,47 @@ FUSED_GU_Q8_1_SMALL(iq2s_q8_1, QK_K, QI2_S, block_iq2_s, VDR_IQ2_S_Q8_1_MMVQ, ve
 
 #define DOWN_DET_REDUCE_SMALL(suffix, qk_val, qi_val, block_type, vdr_val,     \
                               vd_fn)                                           \
-  static __global__ void __launch_bounds__(256, 2)                             \
+  static __global__ void __launch_bounds__(128, 8)                             \
       moe_gemv_down_det_reduce_small_##suffix(                                 \
       const void *__restrict__ all_weights,                                    \
       const void *__restrict__ all_inputs, MoeSmallArgs args,                  \
       float *__restrict__ all_outputs, const int n, const int k,               \
       const int batch, const int topk, const int k_padded) {                   \
     moe_gemv_down_det_reduce_small_impl<qk_val, qi_val, block_type, vdr_val,   \
-                                        vd_fn>(                                \
+                                        vd_fn, 1, 4>(                          \
+        all_weights, all_inputs, args, all_outputs, n, k, batch, topk,         \
+        k_padded);                                                             \
+  }                                                                            \
+  static __global__ void __launch_bounds__(64, 12)                             \
+      moe_gemv_down_det_reduce_small_w2_##suffix(                              \
+      const void *__restrict__ all_weights,                                    \
+      const void *__restrict__ all_inputs, MoeSmallArgs args,                  \
+      float *__restrict__ all_outputs, const int n, const int k,               \
+      const int batch, const int topk, const int k_padded) {                   \
+    moe_gemv_down_det_reduce_small_impl<qk_val, qi_val, block_type, vdr_val,   \
+                                        vd_fn, 1, 2>(                          \
+        all_weights, all_inputs, args, all_outputs, n, k, batch, topk,         \
+        k_padded);                                                             \
+  }                                                                            \
+  static __global__ void __launch_bounds__(128, 8)                             \
+      moe_gemv_down_det_reduce_small2_##suffix(                                \
+      const void *__restrict__ all_weights,                                    \
+      const void *__restrict__ all_inputs, MoeSmallArgs args,                  \
+      float *__restrict__ all_outputs, const int n, const int k,               \
+      const int batch, const int topk, const int k_padded) {                   \
+    moe_gemv_down_det_reduce_small_impl<qk_val, qi_val, block_type, vdr_val,   \
+                                        vd_fn, 2, 4>(                          \
+        all_weights, all_inputs, args, all_outputs, n, k, batch, topk,         \
+        k_padded);                                                             \
+  }                                                                            \
+  static __global__ void __launch_bounds__(128, 8)                             \
+      moe_gemv_down_det_reduce_small4_##suffix(                                \
+      const void *__restrict__ all_weights,                                    \
+      const void *__restrict__ all_inputs, MoeSmallArgs args,                  \
+      float *__restrict__ all_outputs, const int n, const int k,               \
+      const int batch, const int topk, const int k_padded) {                   \
+    moe_gemv_down_det_reduce_small_impl<qk_val, qi_val, block_type, vdr_val,   \
+                                        vd_fn, 4, 4>(                          \
         all_weights, all_inputs, args, all_outputs, n, k, batch, topk,         \
         k_padded);                                                             \
   }                                                                            \
@@ -2641,12 +2905,40 @@ FUSED_GU_Q8_1_SMALL(iq2s_q8_1, QK_K, QI2_S, block_iq2_s, VDR_IQ2_S_Q8_1_MMVQ, ve
       const void *all_weights, const void *all_inputs, MoeSmallArgs args,      \
       float *all_outputs, int n, int k, int batch, int topk, int k_padded,     \
       void *stream) {                                                          \
-    dim3 grid((n + 7) / 8, args.n_unique > 0 ? 1 : batch);                     \
-    dim3 block(WARP_SIZE, 8, 1);                                               \
+    const int blocks_per_row = (k + qk_val - 1) / qk_val;                      \
+    constexpr int tpb = qi_val / vdr_val;                                      \
+    const int need_threads = blocks_per_row * tpb;                             \
+    dim3 block(WARP_SIZE, 4, 1);                                               \
     cudaStream_t s = static_cast<cudaStream_t>(stream);                        \
-    moe_gemv_down_det_reduce_small_##suffix<<<grid, block, 0, s>>>(            \
-        all_weights, all_inputs, args, all_outputs, n, k, batch, topk,         \
-        k_padded);                                                             \
+    const int gy = args.n_unique > 0 ? 1 : batch;                              \
+    if (tpb <= 8 && need_threads <= 8) {                                       \
+      dim3 grid((n + 15) / 16, gy);                                            \
+      moe_gemv_down_det_reduce_small4_##suffix<<<grid, block, 0, s>>>(         \
+          all_weights, all_inputs, args, all_outputs, n, k, batch, topk,       \
+          k_padded);                                                           \
+    } else if (tpb <= 16 && need_threads <= 16) {                              \
+      dim3 grid((n + 7) / 8, gy);                                              \
+      moe_gemv_down_det_reduce_small2_##suffix<<<grid, block, 0, s>>>(         \
+          all_weights, all_inputs, args, all_outputs, n, k, batch, topk,       \
+          k_padded);                                                           \
+    } else {                                                                   \
+      const bool use_r2 = (sizeof(block_type) == sizeof(block_q4_K) &&         \
+                           qk_val == QK_K && qi_val == QI4_K &&                \
+                           vdr_val == VDR_Q4_K_Q8_1_MMVQ &&                    \
+                           args.n_unique > 0);                                 \
+      if (use_r2) {                                                            \
+        dim3 block2(WARP_SIZE, 2, 1);                                          \
+        dim3 grid2((n + 3) / 4, gy);                                           \
+        moe_gemv_down_det_reduce_small_w2_##suffix<<<grid2, block2, 0, s>>>(   \
+            all_weights, all_inputs, args, all_outputs, n, k, batch, topk,     \
+            k_padded);                                                         \
+      } else {                                                                 \
+        dim3 grid((n + 3) / 4, gy);                                            \
+        moe_gemv_down_det_reduce_small_##suffix<<<grid, block, 0, s>>>(        \
+            all_weights, all_inputs, args, all_outputs, n, k, batch, topk,     \
+            k_padded);                                                         \
+      }                                                                        \
+    }                                                                          \
   }
 
 DOWN_DET_REDUCE_SMALL(iq4xs_q8_1, QK_K, 8, block_iq4_xs, VDR_IQ4_XS_Q8_1_MMVQ, vec_dot_iq4_xs_q8_1)

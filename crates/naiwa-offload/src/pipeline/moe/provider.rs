@@ -280,7 +280,7 @@ impl RoutedExpertsProvider for GpuCacheMoeProvider {
             },
             transport: LayerTransport {
                 staging_enabled: dma.is_some() && self.pcie_frac > 0.0, dma, staging: Arc::clone(&self.staging),
-                staging_done: parking_lot::Mutex::new(None), preload: parking_lot::Mutex::new(None),
+                staging_gu_done: parking_lot::Mutex::new(None), staging_done: parking_lot::Mutex::new(None), prepublished_route: parking_lot::Mutex::new(None), preload: parking_lot::Mutex::new(None),
                 lookahead_chan, pcie_frac: self.pcie_frac, lookahead_swaps: self.lookahead_swaps, lookahead: self.lookahead,
             },
         });

@@ -191,9 +191,14 @@ pub fn load_model(
                     as u64;
                 let default_reserve_mib: u64 = match (model_opts.prefill_stream, kv_offload_cfg.is_some()) {
                     (true, true) => 1056,
+                    // Scale reserve with MTP lanes (each extra verify seq_len captures 40 CUDA graphs
+                    // + scratch pools; keeping ~500 MiB free avoids NVIDIA sysmem paging fallback).
+                    (true, false) if est_blocks * block_size <= 4096 => {
+                        560 + 48 * mtp_lanes as u64
+                    }
                     (true, false) => 720,
                     (false, true) => 672,
-                    (false, false) => 550,
+                    (false, false) => 560 + 48 * mtp_lanes as u64,
                 };
                 let reserve_mib: u64 = std::env::var("NAIWA_AUTO_CACHE_RESERVE_MIB")
                     .ok()

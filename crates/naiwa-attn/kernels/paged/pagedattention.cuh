@@ -135,7 +135,11 @@ __device__ void paged_attention_kernel(
   const int partition_idx = blockIdx.z;
   const int max_num_partitions = gridDim.z;
   constexpr bool USE_PARTITIONING = PARTITION_SIZE > 0;
-  const uint32_t context_len = context_lens[seq_idx];
+  const uint32_t raw_ctx = context_lens[seq_idx];
+  const uint32_t context_len = raw_ctx & 0x000fffffu;
+  const uint32_t tree_skip_cnt = (raw_ctx >> 24) & 0x0fu;
+  const int tree_skip_end = (int)context_len - 1;
+  const int tree_skip_start = tree_skip_end - (int)tree_skip_cnt;
   if (USE_PARTITIONING && partition_idx * PARTITION_SIZE >= context_len) {
     // No work to do. Terminate the thread block.
     return;
@@ -284,9 +288,14 @@ __device__ void paged_attention_kernel(
 
       if (thread_group_offset == 0) {
         // Store the partial reductions to shared memory.
-        // NOTE(woosuk): It is required to zero out the masked logits.
-        const bool mask = token_idx >= context_len;
-        logits[token_idx - start_token_idx] = mask ? 0.f : qk;
+        // Tree speculation: mask out sibling slots in `[tree_skip_start, tree_skip_end)`.
+        const bool oob = token_idx >= context_len;
+        const bool skipped = (tree_skip_cnt > 0u) &&
+                             (token_idx >= tree_skip_start) &&
+                             (token_idx < tree_skip_end);
+        const bool mask = oob || skipped;
+        logits[token_idx - start_token_idx] =
+            skipped ? -FLT_MAX : (oob ? 0.f : qk);
         // Update the max value.
         qk_max = mask ? qk_max : fmaxf(qk_max, qk);
       }
@@ -324,7 +333,7 @@ __device__ void paged_attention_kernel(
   // Get the sum of the exp values.
   float exp_sum = 0.f;
   for (int i = thread_idx; i < num_tokens; i += NUM_THREADS) {
-    float val = __expf(logits[i] - qk_max);
+    float val = (logits[i] <= -1e30f) ? 0.f : __expf(logits[i] - qk_max);
     logits[i] = val;
     exp_sum += val;
   }
@@ -561,7 +570,7 @@ __global__ void paged_attention_v2_reduce_kernel(
   const int num_heads = gridDim.x;
   const int head_idx = blockIdx.x;
   const int seq_idx = blockIdx.y;
-  const uint32_t context_len = context_lens[seq_idx];
+  const uint32_t context_len = context_lens[seq_idx] & 0x000fffffu;
   const int num_partitions = DIVIDE_ROUND_UP(context_len, PARTITION_SIZE);
   if (num_partitions == 1 && sinks == nullptr) {
     // No need to reduce. Only copy tmp_out to out.

@@ -10,6 +10,31 @@
 #include <cuda_runtime.h>
 #include <stdint.h>
 
+__device__ __forceinline__ void copy_u32_span_vec(
+    volatile uint32_t* dst,
+    const uint32_t* src,
+    int n)
+{
+    if (n <= 0) return;
+    // Use 16-byte uint4 stores over PCIe when both pointers are 16-byte aligned (4x fewer TLPs).
+    if (n >= 4 && (((uintptr_t)dst | (uintptr_t)src) & 15u) == 0) {
+        const int n4 = n >> 2;
+        uint4* dst4 = (uint4*)dst;
+        const uint4* src4 = (const uint4*)src;
+        for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+            dst4[i] = src4[i];
+        }
+        const int tail = n4 << 2;
+        for (int i = tail + threadIdx.x; i < n; i += blockDim.x) {
+            dst[i] = src[i];
+        }
+    } else {
+        for (int i = threadIdx.x; i < n; i += blockDim.x) {
+            dst[i] = src[i];
+        }
+    }
+}
+
 __global__ void doorbell_d2h_kernel(
     volatile uint32_t* d_seq,
     volatile uint32_t* dst0,
@@ -22,15 +47,9 @@ __global__ void doorbell_d2h_kernel(
     const uint32_t* src2,
     int n2)
 {
-    for (int i = threadIdx.x; i < n0; i += blockDim.x) {
-        dst0[i] = src0[i];
-    }
-    for (int i = threadIdx.x; i < n1; i += blockDim.x) {
-        dst1[i] = src1[i];
-    }
-    for (int i = threadIdx.x; i < n2; i += blockDim.x) {
-        dst2[i] = src2[i];
-    }
+    copy_u32_span_vec(dst0, src0, n0);
+    copy_u32_span_vec(dst1, src1, n1);
+    copy_u32_span_vec(dst2, src2, n2);
     __syncthreads();
     if (threadIdx.x == 0) {
         __threadfence_system();

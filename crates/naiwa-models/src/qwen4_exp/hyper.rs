@@ -101,6 +101,54 @@ impl GatedResidual {
         Ok((h, inject))
     }
 
+    /// Same as [`Self::mix_and_inject`], writing `h` and `inject` directly into static caller
+    /// buffers `h_dst` / `inject_dst` when the fused quantized CUDA path applies (returns `true`
+    /// if written directly, `false` if caller should fall back to `mix_and_inject` + copy).
+    #[cfg(feature = "cuda")]
+    pub(crate) fn mix_and_inject_into(
+        &self,
+        xn: &Tensor,
+        h_dst: &Tensor,
+        inject_dst: &Tensor,
+    ) -> Result<bool> {
+        if !xn.device().is_cuda() || !matches!(xn.dtype(), DType::BF16 | DType::F16) {
+            return Ok(false);
+        }
+        let width = xn.dim(D::Minus1)?;
+        let tokens = xn.elem_count() / width.max(1);
+        if tokens == 0 || tokens > naiwa_attn::qwen4_exp::HC_FUSED_MAX_TOKENS {
+            return Ok(false);
+        }
+        let (Some(wq_down), Some(wq_up), Some(inj_layer)) = (
+            self.down.qtensor(),
+            self.up.qtensor(),
+            self.inject.as_ref(),
+        ) else {
+            return Ok(false);
+        };
+        let Some(wq_inj) = inj_layer.qtensor() else {
+            return Ok(false);
+        };
+        if wq_inj.dtype() != wq_down.dtype()
+            || naiwa_attn::qwen4_exp::hc_down_quant_code(wq_down.dtype(), width).is_none()
+        {
+            return Ok(false);
+        }
+        let rank = wq_up.shape().dims2()?.1;
+        if naiwa_attn::qwen4_exp::hc_up_quant_code(wq_up.dtype(), rank).is_none() {
+            return Ok(false);
+        }
+        let (lo, _) = naiwa_attn::qwen4_exp::hc_down_inject_act_quant_into(
+            xn,
+            wq_down.as_ref(),
+            Some(wq_inj.as_ref()),
+            self.hc,
+            Some(inject_dst),
+        )?;
+        naiwa_attn::qwen4_exp::hc_up_mix_quant_into(xn, &lo, wq_up.as_ref(), self.hc, h_dst)?;
+        Ok(true)
+    }
+
     #[cfg(feature = "cuda")]
     fn fused_down_act(
         &self,
@@ -165,6 +213,35 @@ impl GatedResidual {
             .as_ref()
             .expect("final hyper-connection mixer has no injection")
             .forward(xn)
+    }
+
+    /// Fused `gated_add(routed, shared, gate)` + `combine_into` in one CUDA kernel launch.
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn combine_gated_add_into(
+        &self,
+        res: &Tensor,
+        routed: &Tensor,
+        shared: &Tensor,
+        gate: &Tensor,
+        inject: &Tensor,
+        next: Option<&GatedResidual>,
+        res_dst: &Tensor,
+        xn_dst: Option<&Tensor>,
+    ) -> Result<()> {
+        let next = next.filter(|n| n.norm_weight.device().same_device(res.device()));
+        naiwa_attn::qwen4_exp::gated_add_hc_combine_into(
+            res,
+            routed,
+            shared,
+            gate,
+            inject,
+            next.map(|n| &n.norm_weight),
+            self.hc,
+            self.eps,
+            res_dst,
+            xn_dst,
+        )
     }
 
     /// Like [`Self::combine`], writing directly into caller-owned `res_dst` and optional `xn_dst`

@@ -12,8 +12,8 @@ pub use gguf::{dequant_qtensor_cpu, is_custom_iq_dtype, qtensor_matmul, GgufArch
 #[cfg(feature = "cuda")]
 pub use gguf::{
     clear_moe_q8_cache, indexed_moe_fused_decode, indexed_moe_fused_decode_small,
-    moe_workspace_bytes, qtensor_indexed_moe_forward, shared_mlp_fused_decode_small,
-    ACT_GELU_PYTORCH_TANH, ACT_SILU,
+    indexed_moe_fused_decode_small_with_down_wait, moe_workspace_bytes,
+    qtensor_indexed_moe_forward, shared_mlp_fused_decode_small, ACT_GELU_PYTORCH_TANH, ACT_SILU,
 };
 pub use gguf::{fused_moe_decode, install_task_dispatcher};
 pub use linear::QLinear;

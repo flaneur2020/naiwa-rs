@@ -7,7 +7,7 @@ use candle_core::Tensor;
 use naiwa_quant::Activation;
 
 use super::observer::DecodeObserver;
-use super::stages::{CpuMiss, CpuPending, DmaMiss, Gpu, Hit, Preload, Route};
+use super::stages::{CpuMiss, DmaMiss, Gpu, Hit, Preload, Route};
 use crate::memory::CachedLayer;
 
 /// Submit GPU expert compute for `hits`, record a read fence on every `SlotBuf`, and drop `hits`
@@ -19,8 +19,9 @@ fn run_and_fence_gpu(
     x2d: &Tensor,
     act: Activation,
     x_q8_ready: &mut bool,
+    before_down: Option<&dyn Fn() -> candle_core::Result<()>>,
 ) -> candle_core::Result<Tensor> {
-    let out = Gpu::submit(layer, &hits, x2d, act, x_q8_ready);
+    let out = Gpu::submit_with_down_wait(layer, &hits, x2d, act, x_q8_ready, before_down);
     let fenced = match layer.dma() {
         Some(dma) => dma.mark(crate::transport::DmaLane::Compute).map(|done| {
             for (buf, _, _) in hits.iter().flatten() {
@@ -54,7 +55,11 @@ pub(crate) fn forward(
 
     Preload::submit(layer, &x2d, rows, hidden)?;
 
-    let pending_route = Route::publish(layer, topk_ids, topk_weights, Some(&x2d), rows)?;
+    let prepublished = layer.take_prepublished_route();
+    let pending_route = match prepublished {
+        Some((db, pub_state, n)) => Some(super::stages::PendingRoute { db, pub_state, n }),
+        None => Route::publish(layer, topk_ids, topk_weights, Some(&x2d), rows)?,
+    };
     // Queue independent GPU side work (e.g. shared expert) right behind the async doorbell write
     // so the GPU stays busy while the host spins on the doorbell, routes, and launches DMA/CPU.
     if let Some(run_side) = side {
@@ -65,48 +70,72 @@ pub(crate) fn forward(
 
     let route_ready = obs.route_ready();
     let mut host_x = plan.host_x.take();
-    let mut cpu_early: Option<Option<CpuPending>> = None;
-    let staged_candidates = if !layer.staging_enabled() {
-        Vec::new()
-    } else if crate::config::runtime().cpu_before_dma {
-        DmaMiss::submit(layer, &mut plan, Some(&mut |misses, chosen| {
-            let cpu_misses: Vec<Vec<(u32, f32)>> = misses.iter()
-                .map(|r| r.iter().copied().filter(|(id, _)| !chosen.contains(id)).collect())
-                .collect();
-            cpu_early = Some(CpuMiss::submit(layer, &cpu_misses, &x2d, host_x.take(), rows, route_ready)?);
-            Ok(())
-        }))?
-    } else {
-        DmaMiss::submit(layer, &mut plan, None)?
-    };
-    obs.on_dma_enqueued(&mut plan)?;
+    #[cfg(feature = "cuda")]
+    let split = layer.staging_enabled();
+    #[cfg(not(feature = "cuda"))]
+    let split = false;
 
-    let cpu = match cpu_early {
-        Some(pending) => pending,
-        None => CpuMiss::submit(layer, &plan.misses, &x2d, host_x.take(), rows, route_ready)?,
+    let chosen_dma = if split {
+        DmaMiss::choose(layer, &plan.misses)
+    } else {
+        Vec::new()
     };
+    let cpu_misses: Vec<Vec<(u32, f32)>> = if chosen_dma.is_empty() {
+        plan.misses.clone()
+    } else {
+        plan.misses
+            .iter()
+            .map(|r| r.iter().copied().filter(|(id, _)| !chosen_dma.contains(id)).collect())
+            .collect()
+    };
+    let cpu = CpuMiss::submit(layer, &cpu_misses, &x2d, host_x.take(), rows, route_ready)?;
     obs.on_cpu_submitted();
 
     #[cfg(feature = "cuda")]
     layer.wait_preload()?;
     obs.gpu_mark("preload_ready");
 
-    #[cfg(feature = "cuda")]
-    let split = layer.staging_enabled();
-    #[cfg(not(feature = "cuda"))]
-    let split = false;
-
     let mut x_q8_ready = false;
-    let resident_out = split.then(|| run_and_fence_gpu(layer, std::mem::take(&mut plan.resident), &x2d, act, &mut x_q8_ready)).transpose()?;
+    let resident_out = split
+        .then(|| {
+            run_and_fence_gpu(
+                layer,
+                std::mem::take(&mut plan.resident),
+                &x2d,
+                act,
+                &mut x_q8_ready,
+                None,
+            )
+        })
+        .transpose()?;
     obs.gpu_mark("resident_end");
+
+    let staged_candidates = if split && !chosen_dma.is_empty() {
+        let c = DmaMiss::enqueue(layer, &mut plan, chosen_dma)?;
+        obs.on_dma_enqueued(&mut plan)?;
+        c
+    } else {
+        Vec::new()
+    };
+
     #[cfg(feature = "cuda")]
-    layer.wait_staging()?;
+    layer.wait_staging_gu()?;
     obs.gpu_mark("staging_ready");
 
     let gpu_out = if let Some(resident_out) = resident_out {
         let staged_out = (!plan.staged.iter().all(Vec::is_empty))
-            .then(|| run_and_fence_gpu(layer, plan.staged, &x2d, act, &mut x_q8_ready))
+            .then(|| {
+                #[cfg(feature = "cuda")]
+                let wait_down = || layer.wait_staging();
+                #[cfg(feature = "cuda")]
+                let hook: Option<&dyn Fn() -> candle_core::Result<()>> = Some(&wait_down);
+                #[cfg(not(feature = "cuda"))]
+                let hook: Option<&dyn Fn() -> candle_core::Result<()>> = None;
+                run_and_fence_gpu(layer, plan.staged, &x2d, act, &mut x_q8_ready, hook)
+            })
             .transpose()?;
+        #[cfg(feature = "cuda")]
+        layer.wait_staging()?;
         obs.gpu_mark("staged_end");
         #[cfg(feature = "cuda")]
         if !staged_candidates.is_empty() {
@@ -117,7 +146,9 @@ pub(crate) fn forward(
         match staged_out { Some(s) => (resident_out + s)?, None => resident_out }
     } else {
         drop((staged_candidates, plan.staged));
-        let out = run_and_fence_gpu(layer, plan.resident, &x2d, act, &mut x_q8_ready)?;
+        #[cfg(feature = "cuda")]
+        layer.wait_staging()?;
+        let out = run_and_fence_gpu(layer, plan.resident, &x2d, act, &mut x_q8_ready, None)?;
         obs.gpu_mark("staged_end");
         out
     };
@@ -158,7 +189,7 @@ mod tests {
                 state: Mutex::new(LayerState { doorbell: None, slots: (0..slots).map(|_| Slot::empty()).collect(), hit_counts: vec![0; e], tick: 0, usable: slots }),
                 layers: Arc::default(), borrow_gate: Arc::default(), filling: AtomicBool::new(false),
             },
-            transport: LayerTransport { dma: None, staging: Arc::default(), staging_enabled: false, staging_done: parking_lot::Mutex::new(None), preload: parking_lot::Mutex::new(None), lookahead_chan: None, pcie_frac: 0.0, lookahead_swaps: 2, lookahead: true },
+            transport: LayerTransport { dma: None, staging: Arc::default(), staging_enabled: false, staging_gu_done: parking_lot::Mutex::new(None), staging_done: parking_lot::Mutex::new(None), prepublished_route: parking_lot::Mutex::new(None), preload: parking_lot::Mutex::new(None), lookahead_chan: None, pcie_frac: 0.0, lookahead_swaps: 2, lookahead: true },
         });
         for ex in [0, 2] {
             assert!(layer.admit(ex, true).unwrap().is_some());

@@ -8,6 +8,7 @@ use crate::memory::{CachedLayer, SlotData};
 use super::Hit;
 
 #[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
 fn fused_decode(
     bank: &crate::memory::Bank,
     x2d: &Tensor,
@@ -16,17 +17,31 @@ fn fused_decode(
     rows: usize,
     act_type: i32,
     x_q8_ready: &mut bool,
+    before_down: Option<&dyn Fn() -> candle_core::Result<()>>,
 ) -> candle_core::Result<Tensor> {
     use candle_core::cuda::cudarc::driver::DevicePtr;
     let (dev, topk) = (x2d.device().as_cuda_device()?, ids.len() / rows);
     if let Some(out) = unsafe {
-        naiwa_quant::indexed_moe_fused_decode_small(
-            &bank.proj.gate, &bank.proj.up, &bank.proj.down,
-            x2d, &ids, &weights, rows, topk, act_type, *x_q8_ready, dev,
+        naiwa_quant::indexed_moe_fused_decode_small_with_down_wait(
+            &bank.proj.gate,
+            &bank.proj.up,
+            &bank.proj.down,
+            x2d,
+            &ids,
+            &weights,
+            rows,
+            topk,
+            act_type,
+            *x_q8_ready,
+            before_down,
+            dev,
         )?
     } {
         *x_q8_ready = true;
         return Ok(out);
+    }
+    if let Some(wait_down) = before_down {
+        wait_down()?;
     }
     let (ids, weights) = (Tensor::new(ids, x2d.device())?, Tensor::new(weights, x2d.device())?);
     let ((ids_st, _), (w_st, _)) = (ids.storage_and_layout(), weights.storage_and_layout());
@@ -46,12 +61,24 @@ fn fused_decode(
 pub(crate) struct Gpu;
 
 impl Gpu {
+    #[allow(dead_code)]
     pub(crate) fn submit(
         layer: &CachedLayer,
         hits: &[Vec<Hit>],
         x2d: &Tensor,
         act: Activation,
+        x_q8_ready: &mut bool,
+    ) -> candle_core::Result<Tensor> {
+        Self::submit_with_down_wait(layer, hits, x2d, act, x_q8_ready, None)
+    }
+
+    pub(crate) fn submit_with_down_wait(
+        layer: &CachedLayer,
+        hits: &[Vec<Hit>],
+        x2d: &Tensor,
+        act: Activation,
         #[allow(unused_variables)] x_q8_ready: &mut bool,
+        #[allow(unused_variables)] before_down: Option<&dyn Fn() -> candle_core::Result<()>>,
     ) -> candle_core::Result<Tensor> {
         let rows = hits.len();
         #[cfg(feature = "cuda")]
@@ -76,7 +103,16 @@ impl Gpu {
                 let mut acc: Option<Tensor> = None;
                 for (bank, per_row) in groups {
                     let (ids, ws, _) = super::pack_padded_rows(&per_row);
-                    let y = fused_decode(bank, x2d, ids, ws, rows, act_type, x_q8_ready)?;
+                    let y = fused_decode(
+                        bank,
+                        x2d,
+                        ids,
+                        ws,
+                        rows,
+                        act_type,
+                        x_q8_ready,
+                        before_down,
+                    )?;
                     acc = Some(match acc { Some(a) => (a + y)?, None => y });
                 }
                 return match acc {

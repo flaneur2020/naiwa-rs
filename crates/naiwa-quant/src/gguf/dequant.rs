@@ -24,8 +24,46 @@ pub fn is_fork_iq(dtype: GgmlDType) -> bool {
     )
 }
 
+fn dequant_kquant<T: candle_core::quantized::k_quants::GgmlType>(
+    bytes: &[u8],
+    dst: &mut [f32],
+) -> Result<()> {
+    let type_size = std::mem::size_of::<T>();
+    if !bytes.len().is_multiple_of(type_size) {
+        candle_core::bail!(
+            "k-quant dequantize: byte len {} not divisible by block size {type_size}",
+            bytes.len()
+        );
+    }
+    let nb = bytes.len() / type_size;
+    if dst.len() != nb * T::BLCK_SIZE {
+        candle_core::bail!(
+            "k-quant dequantize: dst len {} != expected {}",
+            dst.len(),
+            nb * T::BLCK_SIZE
+        );
+    }
+    for b in 0..nb {
+        let mut blk = std::mem::MaybeUninit::<T>::uninit();
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr().add(b * type_size),
+                blk.as_mut_ptr().cast::<u8>(),
+                type_size,
+            );
+            let val = blk.assume_init();
+            T::to_float(
+                std::slice::from_ref(&val),
+                &mut dst[b * T::BLCK_SIZE..(b + 1) * T::BLCK_SIZE],
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Dequantize `bytes` (`dst.len()` packed blocks) into `dst`.
 pub fn dequantize(bytes: &[u8], dtype: GgmlDType, dst: &mut [f32]) -> Result<()> {
+    use candle_core::quantized::k_quants::{BlockQ4K, BlockQ5K, BlockQ6K, BlockQ8_0};
     match dtype {
         GgmlDType::IQ4XS => iq4xs::dequantize(bytes, dst),
         GgmlDType::IQ4NL => iq4nl::dequantize(bytes, dst),
@@ -33,6 +71,10 @@ pub fn dequantize(bytes: &[u8], dtype: GgmlDType, dst: &mut [f32]) -> Result<()>
         GgmlDType::IQ3_XXS => iq3xxs::dequantize(bytes, dst),
         GgmlDType::IQ2_S => iq2s::dequantize(bytes, dst),
         GgmlDType::IQ3_S => iq3s::dequantize(bytes, dst),
+        GgmlDType::Q8_0 => dequant_kquant::<BlockQ8_0>(bytes, dst),
+        GgmlDType::Q4K => dequant_kquant::<BlockQ4K>(bytes, dst),
+        GgmlDType::Q5K => dequant_kquant::<BlockQ5K>(bytes, dst),
+        GgmlDType::Q6K => dequant_kquant::<BlockQ6K>(bytes, dst),
         other => candle_core::bail!("no CPU dequantizer for {other:?}"),
     }
 }
@@ -71,9 +113,12 @@ mod tests {
         // IQ2_S: 256 elements per 82-byte block.
         let mut iq2s = [0f32; 256];
         dequantize(&[0u8; 82], GgmlDType::IQ2_S, &mut iq2s).unwrap();
-        // A dtype candle owns has no kernel here.
+        // K-quants used for host-resident embedding/PLE tables also dispatch cleanly.
+        let mut q4k = [0f32; 256];
+        dequantize(&[0u8; 144], GgmlDType::Q4K, &mut q4k).unwrap();
+        // An unhandled dtype returns an error.
         let mut other = [0f32; 256];
-        assert!(dequantize(&[0u8; 144], GgmlDType::Q4K, &mut other).is_err());
+        assert!(dequantize(&[0u8; 84], GgmlDType::Q2K, &mut other).is_err());
         // A length that does not match the block count is rejected.
         assert!(dequantize(&[0u8; 17], GgmlDType::Q2_0, &mut q2_0).is_err());
     }

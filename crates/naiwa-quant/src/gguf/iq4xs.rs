@@ -274,11 +274,72 @@ pub fn quantize_row_q8_k(x: &[f32], dst: &mut [u8]) -> Result<()> {
 /// Uses AVX2 when the CPU has it.
 pub fn vec_dot_q8_k(w: &[u8], q8: &[u8]) -> Result<f32> {
     #[cfg(target_arch = "x86_64")]
-    if is_x86_feature_detected!("avx2") {
-        // SAFETY: guarded by the runtime feature check.
-        return unsafe { vec_dot_q8_k_avx2(w, q8) };
+    {
+        static HAS_AVX2_FMA_F16C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *HAS_AVX2_FMA_F16C.get_or_init(|| {
+            is_x86_feature_detected!("avx2")
+                && is_x86_feature_detected!("fma")
+                && is_x86_feature_detected!("f16c")
+        }) {
+            // SAFETY: guarded by cached runtime feature check.
+            return unsafe { vec_dot_q8_k_avx2_fma(w, q8) };
+        }
+        if is_x86_feature_detected!("avx2") {
+            return unsafe { vec_dot_q8_k_avx2(w, q8) };
+        }
     }
     vec_dot_q8_k_scalar(w, q8)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn vec_dot_q8_k_avx2_fma(w: &[u8], q8: &[u8]) -> Result<f32> {
+    use std::arch::x86_64::*;
+    let nb = check_dot(w, q8)?;
+    let values = _mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i);
+    let m4b = _mm_set1_epi8(0x0f);
+    let mut accum = _mm256_setzero_ps();
+    for b in 0..nb {
+        let wb = &w[b * BLOCK_BYTES..(b + 1) * BLOCK_BYTES];
+        let qb = &q8[b * Q8K_BYTES..(b + 1) * Q8K_BYTES];
+        let mut qs = wb.as_ptr().add(8);
+        let scales_l = wb.as_ptr().add(4);
+        let mut sh = rd_u16(wb, 2);
+        let mut q8p = qb.as_ptr().add(4) as *const i8;
+        let mut sumi1 = _mm256_setzero_si256();
+        let mut sumi2 = _mm256_setzero_si256();
+        for ib in (0..8).step_by(2) {
+            let bits1 = _mm_loadu_si128(qs as *const __m128i);
+            let bits2 = _mm_loadu_si128(qs.add(16) as *const __m128i);
+            qs = qs.add(32);
+            let q8b1 = _mm256_loadu_si256(q8p as *const __m256i);
+            let q8b2 = _mm256_loadu_si256(q8p.add(32) as *const __m256i);
+            q8p = q8p.add(64);
+            let q4b1 = mm256_set_m128i(
+                _mm_shuffle_epi8(values, _mm_and_si128(_mm_srli_epi16::<4>(bits1), m4b)),
+                _mm_shuffle_epi8(values, _mm_and_si128(bits1, m4b)),
+            );
+            let q4b2 = mm256_set_m128i(
+                _mm_shuffle_epi8(values, _mm_and_si128(_mm_srli_epi16::<4>(bits2), m4b)),
+                _mm_shuffle_epi8(values, _mm_and_si128(bits2, m4b)),
+            );
+            let p1 = mul_add_epi8(q4b1, q8b1);
+            let p2 = mul_add_epi8(q4b2, q8b2);
+            let sl = *scales_l.add(ib / 2);
+            let ls1 = (((sl & 0xf) as i32) | (((sh << 4) & 0x30) as i32)) - 32;
+            let ls2 = (((sl >> 4) as i32) | (((sh << 2) & 0x30) as i32)) - 32;
+            sh >>= 4;
+            sumi1 = _mm256_add_epi32(sumi1, _mm256_madd_epi16(p1, _mm256_set1_epi16(ls1 as i16)));
+            sumi2 = _mm256_add_epi32(sumi2, _mm256_madd_epi16(p2, _mm256_set1_epi16(ls2 as i16)));
+        }
+        let d_w = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(rd_u16(wb, 0) as i32)));
+        accum = _mm256_fmadd_ps(
+            _mm256_set1_ps(d_w * rd_f32(qb, 0)),
+            _mm256_cvtepi32_ps(_mm256_add_epi32(sumi1, sumi2)),
+            accum,
+        );
+    }
+    Ok(hsum_ps_256(accum))
 }
 
 fn check_dot(w: &[u8], q8: &[u8]) -> Result<usize> {
@@ -394,6 +455,96 @@ pub unsafe fn vec_dot_q8_k_avx2(w: &[u8], q8: &[u8]) -> Result<f32> {
         );
     }
     Ok(hsum_ps_256(accum))
+}
+
+/// Dot product of one packed IQ4_XS weight row against TWO packed Q8_K activations in a single
+/// pass over the weights (unpacks nibbles, codebook lookups, `|w|`, and scales ONCE for both rows!).
+#[cfg(target_arch = "x86_64")]
+pub fn vec_dot_q8_k_x2(w: &[u8], q0: &[u8], q1: &[u8]) -> Result<(f32, f32)> {
+    if is_x86_feature_detected!("avx2")
+        && is_x86_feature_detected!("fma")
+        && is_x86_feature_detected!("f16c")
+    {
+        // SAFETY: guarded by the runtime feature check.
+        return unsafe { vec_dot_q8_k_x2_avx2(w, q0, q1) };
+    }
+    Ok((vec_dot_q8_k(w, q0)?, vec_dot_q8_k(w, q1)?))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn vec_dot_q8_k_x2_avx2(w: &[u8], q0: &[u8], q1: &[u8]) -> Result<(f32, f32)> {
+    use std::arch::x86_64::*;
+    let nb = check_dot(w, q0)?;
+    if q1.len() != q0.len() {
+        bail!("IQ4_XS x2: mismatched Q8_K lengths {} vs {}", q0.len(), q1.len());
+    }
+    let values = _mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i);
+    let m4b = _mm_set1_epi8(0x0f);
+    let mut accum0 = _mm256_setzero_ps();
+    let mut accum1 = _mm256_setzero_ps();
+    for b in 0..nb {
+        let wb = &w[b * BLOCK_BYTES..(b + 1) * BLOCK_BYTES];
+        let qb0 = &q0[b * Q8K_BYTES..(b + 1) * Q8K_BYTES];
+        let qb1 = &q1[b * Q8K_BYTES..(b + 1) * Q8K_BYTES];
+        let mut qs = wb.as_ptr().add(8);
+        let scales_l = wb.as_ptr().add(4);
+        let mut sh = rd_u16(wb, 2);
+        let mut q8p0 = qb0.as_ptr().add(4) as *const i8;
+        let mut q8p1 = qb1.as_ptr().add(4) as *const i8;
+        let mut sumi0_a = _mm256_setzero_si256();
+        let mut sumi0_b = _mm256_setzero_si256();
+        let mut sumi1_a = _mm256_setzero_si256();
+        let mut sumi1_b = _mm256_setzero_si256();
+        for ib in (0..8).step_by(2) {
+            let bits1 = _mm_loadu_si128(qs as *const __m128i);
+            let bits2 = _mm_loadu_si128(qs.add(16) as *const __m128i);
+            qs = qs.add(32);
+            let q4b1 = mm256_set_m128i(
+                _mm_shuffle_epi8(values, _mm_and_si128(_mm_srli_epi16::<4>(bits1), m4b)),
+                _mm_shuffle_epi8(values, _mm_and_si128(bits1, m4b)),
+            );
+            let q4b2 = mm256_set_m128i(
+                _mm_shuffle_epi8(values, _mm_and_si128(_mm_srli_epi16::<4>(bits2), m4b)),
+                _mm_shuffle_epi8(values, _mm_and_si128(bits2, m4b)),
+            );
+            let ax1 = _mm256_sign_epi8(q4b1, q4b1);
+            let ax2 = _mm256_sign_epi8(q4b2, q4b2);
+
+            let sl = *scales_l.add(ib / 2);
+            let ls1 = _mm256_set1_epi16(((((sl & 0xf) as i32) | (((sh << 4) & 0x30) as i32)) - 32) as i16);
+            let ls2 = _mm256_set1_epi16(((((sl >> 4) as i32) | (((sh << 2) & 0x30) as i32)) - 32) as i16);
+            sh >>= 4;
+
+            let q8_0a = _mm256_loadu_si256(q8p0 as *const __m256i);
+            let q8_0b = _mm256_loadu_si256(q8p0.add(32) as *const __m256i);
+            q8p0 = q8p0.add(64);
+            let p0a = _mm256_maddubs_epi16(ax1, _mm256_sign_epi8(q8_0a, q4b1));
+            let p0b = _mm256_maddubs_epi16(ax2, _mm256_sign_epi8(q8_0b, q4b2));
+            sumi0_a = _mm256_add_epi32(sumi0_a, _mm256_madd_epi16(p0a, ls1));
+            sumi0_b = _mm256_add_epi32(sumi0_b, _mm256_madd_epi16(p0b, ls2));
+
+            let q8_1a = _mm256_loadu_si256(q8p1 as *const __m256i);
+            let q8_1b = _mm256_loadu_si256(q8p1.add(32) as *const __m256i);
+            q8p1 = q8p1.add(64);
+            let p1a = _mm256_maddubs_epi16(ax1, _mm256_sign_epi8(q8_1a, q4b1));
+            let p1b = _mm256_maddubs_epi16(ax2, _mm256_sign_epi8(q8_1b, q4b2));
+            sumi1_a = _mm256_add_epi32(sumi1_a, _mm256_madd_epi16(p1a, ls1));
+            sumi1_b = _mm256_add_epi32(sumi1_b, _mm256_madd_epi16(p1b, ls2));
+        }
+        let d_w = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(rd_u16(wb, 0) as i32)));
+        accum0 = _mm256_fmadd_ps(
+            _mm256_set1_ps(d_w * rd_f32(qb0, 0)),
+            _mm256_cvtepi32_ps(_mm256_add_epi32(sumi0_a, sumi0_b)),
+            accum0,
+        );
+        accum1 = _mm256_fmadd_ps(
+            _mm256_set1_ps(d_w * rd_f32(qb1, 0)),
+            _mm256_cvtepi32_ps(_mm256_add_epi32(sumi1_a, sumi1_b)),
+            accum1,
+        );
+    }
+    Ok((hsum_ps_256(accum0), hsum_ps_256(accum1)))
 }
 
 /// `mul_add_epi8` from ggml: signed `a[i] * b[i]` with adjacent pairs summed

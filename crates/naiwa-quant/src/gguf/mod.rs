@@ -23,8 +23,8 @@ pub use archive::{GgufArchive, GgufDType, GgufTensorInfo};
 #[cfg(feature = "cuda")]
 pub use cuda::{
     clear_moe_q8_cache, indexed_moe_fused_decode, indexed_moe_fused_decode_small,
-    moe_workspace_bytes, qtensor_indexed_moe_forward, shared_mlp_fused_decode_small,
-    ACT_GELU_PYTORCH_TANH, ACT_SILU,
+    indexed_moe_fused_decode_small_with_down_wait, moe_workspace_bytes,
+    qtensor_indexed_moe_forward, shared_mlp_fused_decode_small, ACT_GELU_PYTORCH_TANH, ACT_SILU,
 };
 pub use fused_cpu::{fused_moe_decode, install_task_dispatcher};
 

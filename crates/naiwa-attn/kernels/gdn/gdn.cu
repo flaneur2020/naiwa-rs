@@ -3749,14 +3749,17 @@ static __global__ void gdn_speculative_conv_checkpoints_width4_kernel(
   }
   const bool channel_valid = channel < conv_dim;
 
-  const uint32_t active_slot = active_slots[batch_idx];
-  if (active_slot == GDN_SPEC_CHECKPOINT_PAD_SLOT) {
+  const uint32_t raw_active_slot = active_slots[batch_idx];
+  if (raw_active_slot == GDN_SPEC_CHECKPOINT_PAD_SLOT) {
     for (int position = 0; channel_valid && position < seq_len; position++) {
       output[((size_t)batch_idx * seq_len + position) * conv_dim + channel] =
           (T)0.0f;
     }
     return;
   }
+  const uint32_t active_slot = raw_active_slot & 0xffu;
+  const bool is_tree = (raw_active_slot & 0x80000000u) != 0u;
+  const uint32_t tree_parents = (raw_active_slot >> 8) & 0xffu;
 
   auto *states = reinterpret_cast<GdnConvWidth4<T> *>(state_pool);
   const auto *weights = reinterpret_cast<const GdnConvWidth4<T> *>(weight);
@@ -3804,7 +3807,12 @@ static __global__ void gdn_speculative_conv_checkpoints_width4_kernel(
   const size_t base_slot =
       gdn_spec_checkpoint_base(active_slot, checkpoint_lanes);
 
+  GdnConvWidth4<T> saved_states[4];
   for (int position = 0; position < seq_len; position++) {
+    if (is_tree && position > 0) {
+      const int parent = (int)((tree_parents >> (2 * position)) & 3u);
+      state = saved_states[parent];
+    }
 #pragma unroll
     for (int i = 0; i < GDN_PACKED_CONV_WIDTH - 1; i++) {
       state.values[i] = state.values[i + 1];
@@ -3813,6 +3821,9 @@ static __global__ void gdn_speculative_conv_checkpoints_width4_kernel(
         x[(size_t)batch_idx * x_stride_b + (size_t)position * x_stride_s +
           (size_t)channel * x_stride_c];
     state.values[GDN_PACKED_CONV_WIDTH - 1] = input;
+    if (is_tree && position < 4) {
+      saved_states[position] = state;
+    }
     if (!write_checkpoints && pending_conv_input != nullptr) {
       pending_conv_input[((size_t)active_slot * max_pending_rows + position) *
                              conv_dim +
@@ -3979,8 +3990,8 @@ static __global__ __launch_bounds__(GDN_SPEC_FUSED_THREADS, 2)
     return;
   }
 
-  const uint32_t active_slot = active_slots[batch_idx];
-  if (active_slot == GDN_SPEC_CHECKPOINT_PAD_SLOT) {
+  const uint32_t raw_active_slot = active_slots[batch_idx];
+  if (raw_active_slot == GDN_SPEC_CHECKPOINT_PAD_SLOT) {
     for (int linear = tid; linear < seq_len * V;
          linear += GDN_SPEC_FUSED_THREADS) {
       const int position = linear / V;
@@ -4052,6 +4063,9 @@ static __global__ __launch_bounds__(GDN_SPEC_FUSED_THREADS, 2)
     }
     return;
   }
+  const uint32_t active_slot = raw_active_slot & 0xffu;
+  const bool is_tree = (raw_active_slot & 0x80000000u) != 0u;
+  const uint32_t tree_parents = (raw_active_slot >> 8) & 0xffu;
 
   const int values_per_group = num_v_heads / num_k_heads;
   const int key_head = tiled_v_heads
@@ -4297,6 +4311,22 @@ static __global__ __launch_bounds__(GDN_SPEC_FUSED_THREADS, 2)
     }
 
     for (int position = 0; position < seq_len; position++) {
+      if (is_tree && position > 0) {
+        const int parent = (int)((tree_parents >> (2 * position)) & 3u);
+        if (parent != position - 1) {
+          const StateT *parent_src =
+              state_pool +
+              (((base_slot + parent) * num_v_heads + value_head) *
+               state_head_elements);
+#pragma unroll
+          for (int row = 0; row < VALUES_PER_WARP; row++) {
+            const int value =
+                chunk * GDN_SPEC_FUSED_VALUE_CHUNK + value_rows[row];
+            state[row] = gdn_load_state_x4(parent_src + (size_t)value * K +
+                                           key_base);
+          }
+        }
+      }
       const float4 query = *reinterpret_cast<const float4 *>(
           &shared_query[position][key_base]);
       const float4 key = *reinterpret_cast<const float4 *>(

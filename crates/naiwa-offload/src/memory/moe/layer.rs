@@ -69,8 +69,12 @@ pub(crate) struct LayerTransport {
     pub(crate) staging: Arc<StagingRings>,
     /// True when `--pcie-frac > 0` and a DMA engine is active for this layer.
     pub(crate) staging_enabled: bool,
+    /// Gate+up staging DMA completion handle so `staged moe_gu` overlaps with `down` H2D!
+    pub(crate) staging_gu_done: parking_lot::Mutex<Option<DmaHandle>>,
     /// Latest staging DMA completion handle on the DMA engine.
     pub(crate) staging_done: parking_lot::Mutex<Option<DmaHandle>>,
+    /// Pre-armed doorbell state when `doorbell_d2h_kernel` was captured inside `pre_moe` graph.
+    pub(crate) prepublished_route: parking_lot::Mutex<Option<(Arc<crate::transport::TopkDoorbell>, crate::transport::TopkPublish, usize)>>,
     /// Latest preload completion handle between the lookahead thread and the token thread.
     pub(crate) preload: parking_lot::Mutex<Option<DmaHandle>>,
     /// Advisory GPU -> host activation doorbell for lookahead prediction.
@@ -148,8 +152,28 @@ impl CachedLayer {
     }
 
     #[inline]
+    pub(crate) fn set_staging_gu_done(&self, handle: DmaHandle) {
+        *self.transport.staging_gu_done.lock() = Some(handle);
+    }
+
+    #[inline]
     pub(crate) fn set_staging_done(&self, handle: DmaHandle) {
         *self.transport.staging_done.lock() = Some(handle);
+    }
+
+    #[inline]
+    pub(crate) fn set_prepublished_route(
+        &self,
+        pending: (Arc<crate::transport::TopkDoorbell>, crate::transport::TopkPublish, usize),
+    ) {
+        *self.transport.prepublished_route.lock() = Some(pending);
+    }
+
+    #[inline]
+    pub(crate) fn take_prepublished_route(
+        &self,
+    ) -> Option<(Arc<crate::transport::TopkDoorbell>, crate::transport::TopkPublish, usize)> {
+        self.transport.prepublished_route.lock().take()
     }
 
     #[inline]
@@ -171,6 +195,16 @@ impl CachedLayer {
     #[inline]
     pub(crate) fn staging_enabled(&self) -> bool {
         self.transport.staging_enabled
+    }
+
+    /// Wait on the compute stream for this layer's staged `gate + up` DMA, if any.
+    #[inline]
+    pub(crate) fn wait_staging_gu(&self) -> candle_core::Result<()> {
+        if let Some(done) = self.transport.staging_gu_done.lock().take() {
+            stats::record_cache_sync_wait();
+            done.wait(DmaLane::Compute)?;
+        }
+        Ok(())
     }
 
     /// Wait on the compute stream for this layer's latest staging DMA, if any.

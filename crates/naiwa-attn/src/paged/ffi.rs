@@ -28,6 +28,20 @@ extern "C" {
         v_scale: *const f32,
     );
 
+    #[link_name = "naiwa_copy_kv_slot"]
+    pub fn copy_kv_slot(
+        key_cache: *mut c_void,
+        value_cache: *mut c_void,
+        src_slot: c_long,
+        dst_slot: c_long,
+        num_heads: c_int,
+        head_size: c_int,
+        block_size: c_int,
+        x: c_int,
+        cache_dtype: u32,
+        stream: CUstream,
+    );
+
     #[link_name = "naiwa_gather_kv_cache"]
     pub fn gather_kv_cache(
         key_cache: *const c_void,

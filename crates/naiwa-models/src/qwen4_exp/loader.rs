@@ -71,7 +71,12 @@ pub fn estimate_model_vram(
         && archive
             .tensor_info("token_embd.weight")
             .ok()
-            .is_some_and(|info| matches!(info.dtype().raw(), 18 | 20 | 21 | 22 | 23 | 42));
+            .is_some_and(|info| {
+                matches!(
+                    info.dtype().raw(),
+                    8 | 12 | 13 | 14 | 18 | 20 | 21 | 22 | 23 | 42
+                )
+            });
 
     let mut base_dense_bytes = 0u64;
     let mut mtp_dense_bytes = 0u64;
@@ -698,6 +703,10 @@ pub fn load_qwen4_exp_from_archive(
             .tensor_info("token_embd.weight")
             .context("missing GGUF tensor `token_embd.weight`")?;
         let host_iq_dtype = match emb_info.dtype().raw() {
+            8 => Some(candle_core::quantized::GgmlDType::Q8_0),
+            12 => Some(candle_core::quantized::GgmlDType::Q4K),
+            13 => Some(candle_core::quantized::GgmlDType::Q5K),
+            14 => Some(candle_core::quantized::GgmlDType::Q6K),
             18 => Some(candle_core::quantized::GgmlDType::IQ3_XXS),
             20 => Some(candle_core::quantized::GgmlDType::IQ4NL),
             21 => Some(candle_core::quantized::GgmlDType::IQ3_S),

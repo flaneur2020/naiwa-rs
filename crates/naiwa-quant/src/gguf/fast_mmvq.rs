@@ -639,6 +639,12 @@ fn fused_qkv_launcher(input_ty: DType, dtype: GgmlDType) -> Option<FusedQkvLaunc
 ///
 /// The output dtype matches the input dtype (BF16 → BF16, F16 → F16, F32 → F32).
 pub fn plain(w: &QTensor, xs: &Tensor) -> Result<Tensor> {
+    plain_rows(w, xs, usize::MAX)
+}
+
+/// Like [`plain`], but computes only the first `nrows_limit.min(w.nrows)` rows of `w`
+/// (zero-copy shortlist projection for speculative draft `lm_head`).
+pub fn plain_rows(w: &QTensor, xs: &Tensor, nrows_limit: usize) -> Result<Tensor> {
     let dtype = w.dtype();
     if !supports(dtype) {
         candle_core::bail!("fast_mmvq: unsupported quant dtype {dtype:?}");
@@ -649,7 +655,8 @@ pub fn plain(w: &QTensor, xs: &Tensor) -> Result<Tensor> {
     if !xs.device().same_device(&w.device()) {
         candle_core::bail!("fast_mmvq: input and weight are on different devices");
     }
-    let (nrows, ncols) = w.shape().dims2()?;
+    let (full_nrows, ncols) = w.shape().dims2()?;
+    let nrows = full_nrows.min(nrows_limit.max(1));
 
     let Some((&k, batch_dims)) = xs.dims().split_last() else {
         candle_core::bail!("fast_mmvq: input must have at least one dimension");

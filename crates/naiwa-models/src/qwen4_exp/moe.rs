@@ -79,6 +79,7 @@ impl SparseMoeBlock {
         &self,
         xs_flat: &Tensor,
     ) -> Result<(Tensor, Tensor, Option<Tensor>)> {
+        #[cfg(feature = "cuda")]
         let (n_tokens, hidden_dim) = xs_flat.dims2()?;
         #[cfg(feature = "cuda")]
         let fused_gates = if xs_flat.device().is_cuda()
@@ -106,6 +107,74 @@ impl SparseMoeBlock {
         let (topk_weights, topk_ids) =
             router_softmax_topk(&router_logits, self.num_experts_per_tok, self.norm_topk_prob)?;
         Ok((topk_weights, topk_ids, precomputed_shexp_gate))
+    }
+
+    /// Zero-copy routing stage for CUDA graph capture: writes `topk_weights`, `topk_ids`, and
+    /// `shexp_gate` directly into static caller buffers (eliminates 3 D2D memcpys per layer!).
+    #[cfg(feature = "cuda")]
+    pub(crate) fn route_and_shexp_gate_into(
+        &self,
+        xs_flat: &Tensor,
+        topk_weights_dst: &Tensor,
+        topk_ids_dst: &Tensor,
+        shexp_gate_dst: &Tensor,
+    ) -> Result<bool> {
+        let (n_tokens, hidden_dim) = xs_flat.dims2()?;
+        if !xs_flat.device().is_cuda() || n_tokens > 8 || !hidden_dim.is_multiple_of(8) {
+            return Ok(false);
+        }
+        let (Some(wr), Some(ws)) = (self.gate.dense_weight(), self.shared_expert_gate.dense_weight())
+        else {
+            return Ok(false);
+        };
+        if wr.dtype() != xs_flat.dtype() || ws.dtype() != xs_flat.dtype() {
+            return Ok(false);
+        }
+        let router_logits =
+            naiwa_attn::qwen4_exp::router_and_shexp_gate_gemv_into(xs_flat, wr, ws, shexp_gate_dst)?;
+        naiwa_attn::qwen4_exp::router_softmax_topk_into(
+            &router_logits,
+            self.num_experts_per_tok,
+            self.norm_topk_prob,
+            topk_weights_dst,
+            topk_ids_dst,
+        )?;
+        Ok(true)
+    }
+
+    /// Run routed experts (overlapped with shared expert) and return raw `(routed, shared, gate)`
+    /// so the caller can fuse `gated_add + mlp_hc.combine_into` into one CUDA kernel launch.
+    #[cfg(feature = "cuda")]
+    #[allow(dead_code)]
+    pub(crate) fn forward_routed_and_shared_parts(
+        &self,
+        xs: &Tensor,
+        xs_flat: &Tensor,
+        topk_weights: Tensor,
+        topk_ids: &Tensor,
+        mut precomputed_shexp_gate: Option<Tensor>,
+    ) -> Result<(Tensor, Tensor, Tensor)> {
+        let block_start = std::time::Instant::now();
+        let (b_size, seq_len, hidden_dim) = xs.dims3()?;
+        let hook_start = std::time::Instant::now();
+        let mut shared_pair: Option<(Tensor, Tensor)> = None;
+        let y = self
+            .experts
+            .forward_with_side_raw(xs, topk_weights, topk_ids, &mut || {
+                let gate_logits = match precomputed_shexp_gate.take() {
+                    Some(sg) => sg,
+                    None => self.shared_expert_gate.forward(xs_flat)?,
+                };
+                let shared_raw = self.shared_expert.forward(xs)?;
+                shared_pair = Some((shared_raw, gate_logits));
+                Ok(())
+            })?
+            .reshape((b_size, seq_len, hidden_dim))?;
+        let hook_nanos = hook_start.elapsed().as_nanos() as usize;
+        let block_nanos = block_start.elapsed().as_nanos() as usize;
+        moe_block_probe(block_nanos, hook_nanos);
+        let (shared_raw, gate_logits) = shared_pair.expect("forward_with_side invokes side closure");
+        Ok((y, shared_raw, gate_logits))
     }
 
     /// Run routed experts (overlapped with shared expert) and fuse `routed + shared * sigmoid(gate)`.

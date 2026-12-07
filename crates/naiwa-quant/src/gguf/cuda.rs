@@ -2016,6 +2016,63 @@ pub unsafe fn indexed_moe_fused_decode_small(
     reuse_x_q8: bool,
     dev: &CudaDevice,
 ) -> Result<Option<Tensor>> {
+    indexed_moe_fused_decode_small_with_down_wait(
+        gate_qt, up_qt, down_qt, xs_flat, ids, weights, batch, topk, act_type, reuse_x_q8, None,
+        dev,
+    )
+}
+
+/// Zero-alloc 4-slot ping-pong output pool for `indexed_moe_fused_decode_small_with_down_wait`:
+/// eliminates ~55 `cuMemAllocAsync` + `cuMemFreeAsync` calls per decode step while ensuring up to
+/// 4 simultaneous live routed output tensors (e.g. `resident` + `staged`) never alias.
+static MOE_DECODE_OUT_POOL: OnceLock<
+    Mutex<HashMap<(usize, usize, usize), (usize, [Tensor; 4])>>,
+> = OnceLock::new();
+
+fn acquire_moe_decode_out(
+    batch: usize,
+    hidden_size: usize,
+    dev: &CudaDevice,
+    device: &candle_core::Device,
+) -> Result<Tensor> {
+    let key = (dev.cuda_stream().cu_stream() as usize, batch, hidden_size);
+    let mut map = MOE_DECODE_OUT_POOL
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap();
+    let entry = match map.entry(key) {
+        std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+        std::collections::hash_map::Entry::Vacant(v) => {
+            let t0 = Tensor::zeros((batch, hidden_size), DType::F32, device)?;
+            let t1 = Tensor::zeros((batch, hidden_size), DType::F32, device)?;
+            let t2 = Tensor::zeros((batch, hidden_size), DType::F32, device)?;
+            let t3 = Tensor::zeros((batch, hidden_size), DType::F32, device)?;
+            v.insert((0usize, [t0, t1, t2, t3]))
+        }
+    };
+    let idx = entry.0;
+    entry.0 = (idx + 1) & 3;
+    Ok(entry.1[idx].clone())
+}
+
+/// Same as [`indexed_moe_fused_decode_small`], with an optional `before_down` stream hook invoked
+/// between `moe_gemv_fused_gu` and `moe_gemv_down` so PCIe H2D copies of `down` weights overlap
+/// concurrently behind `moe_gemv_fused_gu`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn indexed_moe_fused_decode_small_with_down_wait(
+    gate_qt: &QTensor,
+    up_qt: &QTensor,
+    down_qt: &QTensor,
+    xs_flat: &Tensor,
+    ids: &[u32],
+    weights: &[f32],
+    batch: usize,
+    topk: usize,
+    act_type: i32,
+    reuse_x_q8: bool,
+    before_down: Option<&dyn Fn() -> Result<()>>,
+    dev: &CudaDevice,
+) -> Result<Option<Tensor>> {
     let tasks = batch * topk;
     if tasks == 0 || tasks > 64 || ids.len() != tasks || weights.len() != tasks {
         return Ok(None);
@@ -2087,6 +2144,16 @@ pub unsafe fn indexed_moe_fused_decode_small(
 
     let xs_ptr = tensor_cuda_ptr(&xs_contig)?;
     let mut x_q8_ws = u8_workspace_ensure(&MOE_DECODE_Q8_WORKSPACE, dev, input_q8_bytes)?;
+    let mid_q8_ws = u8_workspace_ensure(&MOE_DECODE_MID_Q8_WORKSPACE, dev, mid_q8_bytes)?;
+    let stream = dev.cuda_stream().cu_stream() as *mut std::ffi::c_void;
+    let gate_ptr = gate_qt.device_ptr()? as *const std::ffi::c_void;
+    let up_ptr = up_qt.device_ptr()? as *const std::ffi::c_void;
+    let down_ptr = down_qt.device_ptr()? as *const std::ffi::c_void;
+    // Reuse a pre-allocated F32 output tensor from the 4-slot stream ring (0 `cuMemAllocAsync`!)
+    // BEFORE launching `quantize_q8_1_bf16` so `quantize -> gu -> down` submit back-to-back!
+    let final_out_tensor = acquire_moe_decode_out(batch, hidden_size, dev, xs_flat.device())?;
+    let out_ptr = tensor_cuda_ptr(&final_out_tensor)? as *mut f32;
+
     let cached_hit = reuse_x_q8
         || x_q8_ws.packed.as_ref().is_some_and(|pk| {
             pk.ptr == xs_ptr && pk.rows == input_rows && pk.k == k && pk.dtype == xs_contig.dtype()
@@ -2102,17 +2169,9 @@ pub unsafe fn indexed_moe_fused_decode_small(
         });
     }
 
-    let mid_q8_ws = u8_workspace_ensure(&MOE_DECODE_MID_Q8_WORKSPACE, dev, mid_q8_bytes)?;
-    let stream = dev.cuda_stream().cu_stream() as *mut std::ffi::c_void;
-    let gate_ptr = gate_qt.device_ptr()? as *const std::ffi::c_void;
-    let up_ptr = up_qt.device_ptr()? as *const std::ffi::c_void;
-    let down_ptr = down_qt.device_ptr()? as *const std::ffi::c_void;
-    let final_out = unsafe { dev.alloc::<f32>(batch * hidden_size)? };
-
     {
         let (x_ptr, _xg) = slice_ptr(&x_q8_ws.slice, 0);
         let (mid_ptr, _mg) = slice_ptr(&mid_q8_ws.slice, 0);
-        let (out_ptr, _og) = slice_ptr(&final_out, 0);
         unsafe {
             gu_fn(
                 gate_ptr,
@@ -2129,11 +2188,16 @@ pub unsafe fn indexed_moe_fused_decode_small(
                 act_type,
                 stream,
             );
+        }
+        if let Some(wait_down) = before_down {
+            wait_down()?;
+        }
+        unsafe {
             down_fn(
                 down_ptr,
                 mid_ptr as *const std::ffi::c_void,
                 args,
-                out_ptr as *mut f32,
+                out_ptr,
                 hidden_size as i32,
                 intermediate_size as i32,
                 batch as i32,
@@ -2144,11 +2208,7 @@ pub unsafe fn indexed_moe_fused_decode_small(
         }
     }
 
-    let out_shape: Shape = vec![batch, hidden_size].into();
-    Ok(Some(Tensor::from((
-        Storage::Cuda(CudaStorage::wrap_cuda_slice(final_out, dev.clone())),
-        out_shape,
-    ))))
+    Ok(Some(final_out_tensor))
 }
 
 /// Fused small-batch (`batch <= 4`) shared-MLP decode: quantizes `xs` ONCE into

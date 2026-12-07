@@ -214,6 +214,57 @@ mod ffi {
             dtype: i32,
             stream: i64,
         );
+        #[link_name = "naiwa_qwen4_topk3_rows_with_prob"]
+        pub(super) fn qwen4_topk3_rows_with_prob(
+            logits: *const c_void,
+            scratch: *mut c_void,
+            out_packed6: *mut u32,
+            rows: i32,
+            vocab: i32,
+            dtype: i32,
+            stream: i64,
+        );
+        #[link_name = "naiwa_qwen4_argmax_rows_with_prob"]
+        pub(super) fn qwen4_argmax_rows_with_prob(
+            logits: *const c_void,
+            scratch: *mut c_void,
+            out_ids: *mut u32,
+            out_probs: *mut f32,
+            rows: i32,
+            vocab: i32,
+            dtype: i32,
+            stream: i64,
+        );
+        #[link_name = "naiwa_qwen4_broadcast_add_hc"]
+        pub(super) fn qwen4_broadcast_add_hc(
+            hidden: *const c_void,
+            embeds: *const c_void,
+            out: *mut c_void,
+            rows: i32,
+            hc: i32,
+            hidden_dim: i32,
+            dtype: i32,
+            stream: i64,
+        );
+        #[link_name = "naiwa_qwen4_gated_add_hc_combine"]
+        pub(super) fn qwen4_gated_add_hc_combine(
+            res: *const c_void,
+            routed: *const c_void,
+            shared: *const c_void,
+            gate: *const c_void,
+            inject: *const c_void,
+            res_out: *mut c_void,
+            next_weight: *const f32,
+            xn_out: *mut c_void,
+            q8_out: *mut c_void,
+            rows: i32,
+            hc: i32,
+            hidden: i32,
+            eps: f32,
+            dtype: i32,
+            routed_is_f32: i32,
+            stream: i64,
+        );
         #[link_name = "naiwa_qwen4_hc_combine"]
         pub(super) fn qwen4_hc_combine(
             res: *const c_void,
@@ -844,12 +895,56 @@ pub fn clear_hc_q8_cache() {
     }
 }
 
+/// Mark a static outside-capture `xn` buffer as already quantized into `HC_Q8_SCRATCH` on this
+/// stream (written by the previous layer's `combine_gated_add_into`), so a captured CUDA graph
+/// skips the redundant `q4_quantize_xn_q8_kernel` launch on every layer!
+pub fn seed_hc_q8_key(xn: &Tensor) -> Result<()> {
+    let width = xn.dim(candle_core::D::Minus1)?;
+    let tokens = xn.elem_count() / width.max(1);
+    if tokens == 0 || tokens > HC_FUSED_MAX_TOKENS || !width.is_multiple_of(32) {
+        return Ok(());
+    }
+    let dev = xn.device().as_cuda_device()?;
+    let cu_stream = dev.cuda_stream();
+    let q8_bytes = (width / 32) * tokens * 48;
+    let mut map = HC_Q8_SCRATCH
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap();
+    let entry = match map.entry(cu_stream.cu_stream() as usize) {
+        std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+        std::collections::hash_map::Entry::Vacant(v) => {
+            v.insert(HcQ8Entry::alloc(dev, q8_bytes.max(128 * 1024))?)
+        }
+    };
+    let _ = entry.ensure(dev, q8_bytes)?;
+    entry.key = Some(HcQ8Key {
+        _src: xn.clone(),
+        ptr: dev_ptr(xn)?,
+        tokens,
+        width,
+        dtype: xn.dtype(),
+    });
+    Ok(())
+}
+
 /// Fused quantized `lo = silu(down(xn) / hc)` + optional `inject(xn)` for `tokens <= 8`.
 pub fn hc_down_inject_act_quant(
     xn: &Tensor,
     w_down: &candle_core::quantized::QTensor,
     w_inject: Option<&candle_core::quantized::QTensor>,
     hc: usize,
+) -> Result<(Tensor, Option<Tensor>)> {
+    hc_down_inject_act_quant_into(xn, w_down, w_inject, hc, None)
+}
+
+/// Same as [`hc_down_inject_act_quant`], optionally writing `inject` directly into `inject_dst`.
+pub fn hc_down_inject_act_quant_into(
+    xn: &Tensor,
+    w_down: &candle_core::quantized::QTensor,
+    w_inject: Option<&candle_core::quantized::QTensor>,
+    hc: usize,
+    inject_dst: Option<&Tensor>,
 ) -> Result<(Tensor, Option<Tensor>)> {
     let xn = xn.contiguous()?;
     let width = xn.dim(candle_core::D::Minus1)?;
@@ -876,9 +971,13 @@ pub fn hc_down_inject_act_quant(
     *lo_shape.last_mut().expect("rank >= 1") = rank;
     let lo_out = empty(&lo_shape, xn.dtype(), xn.device())?;
     let inject_out = if w_inject.is_some() {
-        let mut inj_shape = xn.dims().to_vec();
-        *inj_shape.last_mut().expect("rank >= 1") = hc;
-        Some(empty(&inj_shape, xn.dtype(), xn.device())?)
+        if let Some(dst) = inject_dst {
+            Some(dst.clone())
+        } else {
+            let mut inj_shape = xn.dims().to_vec();
+            *inj_shape.last_mut().expect("rank >= 1") = hc;
+            Some(empty(&inj_shape, xn.dtype(), xn.device())?)
+        }
     } else {
         None
     };
@@ -951,6 +1050,22 @@ pub fn hc_up_mix_quant(
     w_up: &candle_core::quantized::QTensor,
     hc: usize,
 ) -> Result<Tensor> {
+    let mut shape = xn.dims().to_vec();
+    let width = xn.dim(candle_core::D::Minus1)?;
+    *shape.last_mut().expect("rank >= 1") = width / hc;
+    let out = empty(&shape, xn.dtype(), xn.device())?;
+    hc_up_mix_quant_into(xn, lo, w_up, hc, &out)?;
+    Ok(out)
+}
+
+/// Same as [`hc_up_mix_quant`], writing directly into caller-provided `out_dst` (zero alloc/copy).
+pub fn hc_up_mix_quant_into(
+    xn: &Tensor,
+    lo: &Tensor,
+    w_up: &candle_core::quantized::QTensor,
+    hc: usize,
+    out_dst: &Tensor,
+) -> Result<()> {
     let xn = xn.contiguous()?;
     let lo = lo.contiguous()?;
     let width = xn.dim(candle_core::D::Minus1)?;
@@ -969,9 +1084,6 @@ pub fn hc_up_mix_quant(
     if tokens == 0 || tokens > HC_FUSED_MAX_TOKENS {
         candle_core::bail!("hc_up_mix_quant: tokens {tokens} not in 1..={HC_FUSED_MAX_TOKENS}");
     }
-    let mut shape = xn.dims().to_vec();
-    *shape.last_mut().expect("rank >= 1") = hidden;
-    let out = empty(&shape, xn.dtype(), xn.device())?;
     let dev = xn.device().as_cuda_device()?;
     let cu_stream = dev.cuda_stream();
     let wu_ptr = w_up.device_ptr()? as *const core::ffi::c_void;
@@ -980,7 +1092,7 @@ pub fn hc_up_mix_quant(
             dev_ptr(&xn)? as *const _,
             dev_ptr(&lo)? as *const _,
             wu_ptr,
-            dev_ptr(&out)? as *mut _,
+            dev_ptr(out_dst)? as *mut _,
             tokens as i32,
             rank as i32,
             hc as i32,
@@ -990,7 +1102,7 @@ pub fn hc_up_mix_quant(
             cu_stream.cu_stream() as i64,
         );
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Fused `routed + shared * sigmoid(gate)` in a single CUDA launch.
@@ -1036,6 +1148,19 @@ pub fn router_and_shexp_gate_gemv(
     w_router: &Tensor,
     w_shexp: &Tensor,
 ) -> Result<(Tensor, Tensor)> {
+    let (n_tokens, _) = xs.dims2()?;
+    let shexp_out = empty(&[n_tokens, 1], xs.dtype(), xs.device())?;
+    let router_out = router_and_shexp_gate_gemv_into(xs, w_router, w_shexp, &shexp_out)?;
+    Ok((router_out, shexp_out))
+}
+
+/// Same as [`router_and_shexp_gate_gemv`], writing `shexp_out` directly into `shexp_dst`.
+pub fn router_and_shexp_gate_gemv_into(
+    xs: &Tensor,
+    w_router: &Tensor,
+    w_shexp: &Tensor,
+    shexp_dst: &Tensor,
+) -> Result<Tensor> {
     let xs = xs.contiguous()?;
     let w_router = w_router.contiguous()?;
     let w_shexp = w_shexp.contiguous()?;
@@ -1045,14 +1170,13 @@ pub fn router_and_shexp_gate_gemv(
         candle_core::bail!("router_and_shexp_gate_gemv: shape mismatch");
     }
     let router_out = empty(&[n_tokens, n_experts], xs.dtype(), xs.device())?;
-    let shexp_out = empty(&[n_tokens, 1], xs.dtype(), xs.device())?;
     unsafe {
         ffi::qwen4_router_and_shexp_gate_gemv(
             dev_ptr(&xs)? as *const _,
             dev_ptr(&w_router)? as *const _,
             dev_ptr(&w_shexp)? as *const _,
             dev_ptr(&router_out)? as *mut _,
-            dev_ptr(&shexp_out)? as *mut _,
+            dev_ptr(shexp_dst)? as *mut _,
             n_tokens as i32,
             n_experts as i32,
             hidden as i32,
@@ -1060,7 +1184,7 @@ pub fn router_and_shexp_gate_gemv(
             stream(xs.device())?,
         );
     }
-    Ok((router_out, shexp_out))
+    Ok(router_out)
 }
 
 /// Fast 2-stage multi-block CUDA argmax over `[rows, vocab]` returning `U32 [rows]` (~5 us on 248K vocab).
@@ -1103,6 +1227,197 @@ pub fn argmax_rows(logits: &Tensor) -> Result<Tensor> {
         );
     }
     Ok(out)
+}
+
+/// Fast 2-stage multi-block CUDA top-3 + exact softmax probabilities over `[rows, vocab]`,
+/// returning `[rows, 6]` `U32` packed `[id0, p0_bits, id1, p1_bits, id2, p2_bits]`.
+pub fn topk3_rows_with_prob(logits: &Tensor) -> Result<Tensor> {
+    let logits = logits.contiguous()?;
+    let (rows, vocab) = if logits.rank() == 1 {
+        (1, logits.dim(0)?)
+    } else {
+        logits.dims2()?
+    };
+    let out = empty(&[rows, 6], DType::U32, logits.device())?;
+    let dev = logits.device().as_cuda_device()?;
+    let cu_stream = dev.cuda_stream();
+    // sizeof(Q4Top3) = 3*4 + 3*4 + 4 = 28 bytes (rounded up to 32 bytes for alignment).
+    let scratch_bytes = rows * 256 * 32;
+    let mut map = ARGMAX_SCRATCH
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap();
+    let buf = match map.entry(cu_stream.cu_stream() as usize) {
+        std::collections::hash_map::Entry::Occupied(mut o) => {
+            if o.get().len() < scratch_bytes {
+                *o.get_mut() = unsafe { dev.alloc::<u8>(scratch_bytes)? };
+            }
+            o.into_mut()
+        }
+        std::collections::hash_map::Entry::Vacant(v) => {
+            v.insert(unsafe { dev.alloc::<u8>(scratch_bytes.max(32 * 1024))? })
+        }
+    };
+    let (scratch_ptr, _sg) = buf.device_ptr_mut(&cu_stream);
+    unsafe {
+        ffi::qwen4_topk3_rows_with_prob(
+            dev_ptr(&logits)? as *const _,
+            scratch_ptr as *mut _,
+            dev_ptr(&out)? as *mut u32,
+            rows as i32,
+            vocab as i32,
+            dtype_code(logits.dtype())?,
+            cu_stream.cu_stream() as i64,
+        );
+    }
+    Ok(out)
+}
+
+/// Fast 2-stage multi-block CUDA argmax + exact top-1 softmax probability over `[rows, vocab]`,
+/// returning `(ids: [rows] U32, probs: [rows] F32)`.
+pub fn argmax_rows_with_prob(logits: &Tensor) -> Result<(Tensor, Tensor)> {
+    let logits = logits.contiguous()?;
+    let (rows, vocab) = if logits.rank() == 1 {
+        (1, logits.dim(0)?)
+    } else {
+        logits.dims2()?
+    };
+    let out_ids = empty(&[rows], DType::U32, logits.device())?;
+    let out_probs = empty(&[rows], DType::F32, logits.device())?;
+    let dev = logits.device().as_cuda_device()?;
+    let cu_stream = dev.cuda_stream();
+    let scratch_bytes = rows * 256 * 12;
+    let mut map = ARGMAX_SCRATCH
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap();
+    let buf = match map.entry(cu_stream.cu_stream() as usize) {
+        std::collections::hash_map::Entry::Occupied(mut o) => {
+            if o.get().len() < scratch_bytes {
+                *o.get_mut() = unsafe { dev.alloc::<u8>(scratch_bytes)? };
+            }
+            o.into_mut()
+        }
+        std::collections::hash_map::Entry::Vacant(v) => {
+            v.insert(unsafe { dev.alloc::<u8>(scratch_bytes.max(32 * 1024))? })
+        }
+    };
+    let (scratch_ptr, _sg) = buf.device_ptr_mut(&cu_stream);
+    unsafe {
+        ffi::qwen4_argmax_rows_with_prob(
+            dev_ptr(&logits)? as *const _,
+            scratch_ptr as *mut _,
+            dev_ptr(&out_ids)? as *mut u32,
+            dev_ptr(&out_probs)? as *mut f32,
+            rows as i32,
+            vocab as i32,
+            dtype_code(logits.dtype())?,
+            cu_stream.cu_stream() as i64,
+        );
+    }
+    Ok((out_ids, out_probs))
+}
+
+/// Capture-safe `out[r, c, d] = hidden[r, c, d] + embeds[r, d]`, returning `[batch, rows, hc * hidden]`.
+pub fn broadcast_add_hc(hidden: &Tensor, embeds: &Tensor, hc: usize) -> Result<Tensor> {
+    let hidden = hidden.contiguous()?;
+    let embeds = embeds.contiguous()?;
+    let (batch, rows, h_dim) = embeds.dims3()?;
+    let total_rows = batch * rows;
+    let out = empty(&[batch, rows, hc * h_dim], hidden.dtype(), hidden.device())?;
+    unsafe {
+        ffi::qwen4_broadcast_add_hc(
+            dev_ptr(&hidden)? as *const _,
+            dev_ptr(&embeds)? as *const _,
+            dev_ptr(&out)? as *mut _,
+            total_rows as i32,
+            hc as i32,
+            h_dim as i32,
+            dtype_code(hidden.dtype())?,
+            stream(hidden.device())?,
+        );
+    }
+    Ok(out)
+}
+
+/// Fused `gated_add(routed, shared, gate)` + `hc_combine_into(res, ..., next_norm)` in one
+/// kernel launch (zero intermediate `moe_out` allocation or global write/read).
+#[allow(clippy::too_many_arguments)]
+pub fn gated_add_hc_combine_into(
+    res: &Tensor,
+    routed: &Tensor,
+    shared: &Tensor,
+    gate: &Tensor,
+    inject: &Tensor,
+    next_norm: Option<&Tensor>,
+    hc: usize,
+    eps: f64,
+    res_dst: &Tensor,
+    xn_dst: Option<&Tensor>,
+) -> Result<()> {
+    let res = res.contiguous()?;
+    let routed = routed.contiguous()?;
+    let shared = shared.contiguous()?;
+    let gate = gate.contiguous()?;
+    let inject = inject.contiguous()?;
+    let width = res.dim(candle_core::D::Minus1)?;
+    let hidden = width / hc;
+    let rows = res.elem_count() / hidden;
+    let tokens = rows / hc.max(1);
+    let dev = res.device().as_cuda_device()?;
+    let cu_stream = dev.cuda_stream();
+    let routed_is_f32 = i32::from(routed.dtype() == DType::F32 && res.dtype() != DType::F32);
+    let write_q8 = xn_dst.is_some()
+        && next_norm.is_some()
+        && tokens > 0
+        && tokens <= HC_FUSED_MAX_TOKENS
+        && hidden.is_multiple_of(32);
+    let mut scratch_map = if write_q8 {
+        Some(HC_Q8_SCRATCH.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap())
+    } else {
+        None
+    };
+    let q8_bytes = (width / 32) * tokens * 48;
+    let q8_ptr = if let (Some(ref mut map), Some(xn_t)) = (&mut scratch_map, xn_dst) {
+        let entry = match map.entry(cu_stream.cu_stream() as usize) {
+            std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(HcQ8Entry::alloc(dev, q8_bytes.max(128 * 1024))?)
+            }
+        };
+        let ptr = entry.ensure(dev, q8_bytes)?;
+        entry.key = Some(HcQ8Key {
+            _src: xn_t.clone(),
+            ptr: dev_ptr(xn_t)?,
+            tokens,
+            width,
+            dtype: xn_t.dtype(),
+        });
+        ptr as *mut core::ffi::c_void
+    } else {
+        std::ptr::null_mut()
+    };
+    unsafe {
+        ffi::qwen4_gated_add_hc_combine(
+            dev_ptr(&res)? as *const _,
+            dev_ptr(&routed)? as *const _,
+            dev_ptr(&shared)? as *const _,
+            dev_ptr(&gate)? as *const _,
+            dev_ptr(&inject)? as *const _,
+            dev_ptr(res_dst)? as *mut _,
+            opt_ptr(next_norm)? as *const f32,
+            opt_ptr(xn_dst)? as *mut _,
+            q8_ptr,
+            rows as i32,
+            hc as i32,
+            hidden as i32,
+            eps as f32,
+            dtype_code(res.dtype())?,
+            routed_is_f32,
+            cu_stream.cu_stream() as i64,
+        );
+    }
+    Ok(())
 }
 
 /// `res + block_out * 2 * sigmoid(inject / hc)` per stream, plus the next mixer's grouped norm.
@@ -1654,6 +1969,22 @@ pub fn router_softmax_topk(
     top_k: usize,
     renormalize: bool,
 ) -> Result<(Tensor, Tensor)> {
+    let (n_tokens, _) = logits.dims2()?;
+    let device = logits.device();
+    let out_vals = empty(&[n_tokens, top_k], DType::F32, device)?;
+    let out_ids = empty(&[n_tokens, top_k], DType::U32, device)?;
+    router_softmax_topk_into(logits, top_k, renormalize, &out_vals, &out_ids)?;
+    Ok((out_vals, out_ids))
+}
+
+/// Same as [`router_softmax_topk`], writing directly into `out_vals` (`F32`) and `out_ids` (`U32`).
+pub fn router_softmax_topk_into(
+    logits: &Tensor,
+    top_k: usize,
+    renormalize: bool,
+    out_vals: &Tensor,
+    out_ids: &Tensor,
+) -> Result<()> {
     let logits = logits.contiguous()?;
     let (n_tokens, n_experts) = logits.dims2()?;
     if n_experts > 1024 {
@@ -1669,13 +2000,11 @@ pub fn router_softmax_topk(
         other => candle_core::bail!("router_softmax_topk unsupported dtype {other:?}"),
     };
     let device = logits.device();
-    let out_vals = empty(&[n_tokens, top_k], DType::F32, device)?;
-    let out_ids = empty(&[n_tokens, top_k], DType::U32, device)?;
     unsafe {
         ffi::qwen4_router_softmax_topk(
             dev_ptr(&logits)? as *const _,
-            dev_ptr(&out_vals)? as *mut f32,
-            dev_ptr(&out_ids)? as *mut u32,
+            dev_ptr(out_vals)? as *mut f32,
+            dev_ptr(out_ids)? as *mut u32,
             n_tokens as i32,
             n_experts as i32,
             top_k as i32,
@@ -1684,7 +2013,7 @@ pub fn router_softmax_topk(
             stream(device)?,
         );
     }
-    Ok((out_vals, out_ids))
+    Ok(())
 }
 
 /// Fused per-head RMSNorm + partial NeoX RoPE on CUDA.
@@ -2712,6 +3041,128 @@ mod tests {
                 "{name}: partial+LSE diverged from monolithic QSA attention (max_diff={max_diff}, n_unique={n_unique})"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn topk3_rows_with_prob_matches_cpu_softmax() -> Result<()> {
+        let device = Device::new_cuda(0)?;
+        let rows = 3usize;
+        let vocab = 2048usize;
+        let mut host = vec![0.0f32; rows * vocab];
+        for r in 0..rows {
+            for c in 0..vocab {
+                host[r * vocab + c] = ((r * 37 + c) as f32 * 0.013).sin() * 2.0;
+            }
+            // Plant distinct clear top-3 peaks per row.
+            host[r * vocab + 17 + r * 100] = 9.5;
+            host[r * vocab + 513 + r * 100] = 8.2;
+            host[r * vocab + 1500 + r * 50] = 7.4;
+        }
+        let logits = Tensor::from_slice(&host, (rows, vocab), &device)?;
+        let out = topk3_rows_with_prob(&logits)?.to_vec2::<u32>()?;
+        for r in 0..rows {
+            let slice = &host[r * vocab..(r + 1) * vocab];
+            let max_v = slice.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let sum_exp: f32 = slice.iter().map(|&v| (v - max_v).exp()).sum();
+            let mut idx: Vec<usize> = (0..vocab).collect();
+            idx.sort_by(|&a, &b| slice[b].total_cmp(&slice[a]));
+            for k in 0..3 {
+                let got_id = out[r][k * 2] as usize;
+                let got_p = f32::from_bits(out[r][k * 2 + 1]);
+                let want_p = (slice[idx[k]] - max_v).exp() / sum_exp;
+                assert_eq!(got_id, idx[k], "row {r} top-{k} id mismatch");
+                assert!(
+                    (got_p - want_p).abs() <= 1e-4,
+                    "row {r} top-{k} prob mismatch: got {got_p}, want {want_p}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn gated_add_hc_combine_matches_unfused() -> Result<()> {
+        let device = Device::new_cuda(0)?;
+        let dtype = DType::BF16;
+        let (rows, hc, hidden) = (3usize, 4usize, 256usize);
+        let mk = |n: usize, scale: f32| -> Result<Tensor> {
+            (Tensor::arange(0u32, n as u32, &device)?
+                .to_dtype(DType::F32)?
+                * scale as f64)?
+                .sin()?
+                .to_dtype(dtype)
+        };
+        let res = mk(rows * hc * hidden, 0.017)?.reshape((1, rows, hc * hidden))?;
+        let routed = mk(rows * hidden, 0.031)?.reshape((1, rows, hidden))?;
+        let shared = mk(rows * hidden, 0.023)?.reshape((1, rows, hidden))?;
+        let gate = mk(rows, 0.41)?.reshape((1, rows, 1))?;
+        let inject = mk(rows * hc, 0.19)?.reshape((1, rows, hc))?;
+        let norm_w = Tensor::ones((hc, hidden), DType::F32, &device)?;
+
+        let res_dst = empty_cuda(&[1, rows, hc * hidden], dtype, &device)?;
+        let xn_dst = empty_cuda(&[1, rows, hc * hidden], dtype, &device)?;
+        gated_add_hc_combine_into(
+            &res,
+            &routed,
+            &shared,
+            &gate,
+            &inject,
+            Some(&norm_w),
+            hc,
+            1e-6,
+            &res_dst,
+            Some(&xn_dst),
+        )?;
+
+        // Unfused reference matching q4_gated_add_hc_combine_kernel:
+        // b = routed + shared * sigmoid(gate), w = 2 * sigmoid(inject / hc), res_out = res + b * w.
+        let sig = (gate.to_dtype(DType::F32)?.neg()?.exp()? + 1.0)?.recip()?;
+        let combined = (&routed.to_dtype(DType::F32)?
+            + shared.to_dtype(DType::F32)?.broadcast_mul(&sig)?)?;
+        let res_f = res.to_dtype(DType::F32)?.reshape((rows, hc, hidden))?;
+        let inj_scaled = (inject.to_dtype(DType::F32)?.reshape((rows, hc, 1))? / hc as f64)?;
+        let w = ((inj_scaled.neg()?.exp()? + 1.0)?.recip()? * 2.0)?;
+        let ref_res = (&res_f + combined.reshape((rows, 1, hidden))?.broadcast_mul(&w)?)?
+            .reshape((1, rows, hc * hidden))?;
+        let diff: f32 = (&res_dst.to_dtype(DType::F32)? - &ref_res)?
+            .abs()?
+            .max_all()?
+            .to_scalar()?;
+        assert!(diff <= 2e-2, "gated_add_hc_combine_into res diff {diff}");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn copy_kv_slot_moves_selected_token_slot() -> Result<()> {
+        use candle_core::IndexOp;
+        let device = Device::new_cuda(0)?;
+        let dtype = DType::BF16;
+        // [num_blocks=2, num_kv_heads=2, head_size/x=8, block_size=4, x=8] for K
+        // [num_blocks=2, num_kv_heads=2, head_size=64, block_size=4] for V
+        let k_cache = (Tensor::arange(0u32, (2 * 2 * 8 * 4 * 8) as u32, &device)?
+            .to_dtype(DType::F32)?
+            * 0.01)?
+            .sin()?
+            .to_dtype(dtype)?
+            .reshape((2, 2, 8, 4, 8))?;
+        let v_cache = (Tensor::arange(0u32, (2 * 2 * 64 * 4) as u32, &device)?
+            .to_dtype(DType::F32)?
+            * 0.013)?
+            .cos()?
+            .to_dtype(dtype)?
+            .reshape((2, 2, 64, 4))?;
+        // Copy slot 5 (block 1, offset 1) into slot 2 (block 0, offset 2).
+        crate::paged::copy_kv_slot(&k_cache, &v_cache, 5, 2)?;
+        let k_src = k_cache.i((1, .., .., 1, ..))?.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+        let k_dst = k_cache.i((0, .., .., 2, ..))?.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+        assert_eq!(k_src, k_dst);
+        let v_src = v_cache.i((1, .., .., 1))?.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+        let v_dst = v_cache.i((0, .., .., 2))?.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+        assert_eq!(v_src, v_dst);
         Ok(())
     }
 }

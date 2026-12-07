@@ -1264,3 +1264,23 @@ fn cuda_indexed_moe_fused_decode_matches_the_cpu_kernel() {
     eprintln!("IQ4_XS fused decode max relative error: {max_rel:.4}");
 }
 
+#[test]
+fn vec_dot_q8_k_x2_matches_scalar_pair() {
+    let o = oracle();
+    let nb = o.nb_real.min(o.nb_syn).min(8);
+    let w = &o.real_raw[..nb * BLOCK_BYTES];
+    let q0 = &o.real_q8[..nb * Q8K_BYTES];
+    let q1 = &o.syn_q8[..nb * Q8K_BYTES];
+    let want0 = vec_dot_q8_k_scalar(w, q0).unwrap();
+    let want1 = vec_dot_q8_k_scalar(w, q1).unwrap();
+    let (got0, got1) = vec_dot_q8_k_x2(w, q0, q1).unwrap();
+    assert!(
+        close(got0, want0, 1e-5),
+        "vec_dot_q8_k_x2 lane 0: got {got0}, want {want0}"
+    );
+    assert!(
+        close(got1, want1, 1e-5),
+        "vec_dot_q8_k_x2 lane 1: got {got1}, want {want1}"
+    );
+}
+

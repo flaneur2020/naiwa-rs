@@ -68,6 +68,19 @@ impl Qwen4ExpMtpHead {
         backend: KvBackend<'_>,
         max_seqs: usize,
     ) -> Result<MtpForwardOutput> {
+        let cos_sin = self
+            .rotary_emb
+            .compute_cos_sin(input.position_ids, input.input_embeds.dtype())?;
+        self.forward_with_cos_sin(input, &cos_sin, backend, max_seqs)
+    }
+
+    pub(crate) fn forward_with_cos_sin(
+        &self,
+        input: &MtpForwardInput<'_>,
+        cos_sin: &(Tensor, Tensor),
+        backend: KvBackend<'_>,
+        max_seqs: usize,
+    ) -> Result<MtpForwardOutput> {
         let (batch, rows, _) = input.input_embeds.dims3()?;
         let norm_emb = candle_nn::ops::rms_norm(
             &input.input_embeds.contiguous()?,
@@ -82,17 +95,23 @@ impl Qwen4ExpMtpHead {
             self.eps as f32,
         )?
         .reshape((batch, rows * self.hc, self.hidden))?;
-        let hidden = self
-            .fc_hidden
-            .forward(&norm_hid)?
-            .reshape((batch, rows, self.hc, self.hidden))?;
-        let res = hidden.broadcast_add(&embeds.unsqueeze(2)?)?.reshape((
-            batch,
-            rows,
-            self.hc * self.hidden,
-        ))?;
+        let hidden = self.fc_hidden.forward(&norm_hid)?;
+        #[cfg(feature = "cuda")]
+        let res = if hidden.device().is_cuda() {
+            naiwa_attn::qwen4_exp::broadcast_add_hc(&hidden, &embeds, self.hc)?
+        } else {
+            hidden
+                .reshape((batch, rows, self.hc, self.hidden))?
+                .broadcast_add(&embeds.unsqueeze(2)?)?
+                .reshape((batch, rows, self.hc * self.hidden))?
+        };
+        #[cfg(not(feature = "cuda"))]
+        let res = hidden
+            .reshape((batch, rows, self.hc, self.hidden))?
+            .broadcast_add(&embeds.unsqueeze(2)?)?
+            .reshape((batch, rows, self.hc * self.hidden))?;
 
-        let cos_sin = self.rotary_emb.compute_cos_sin(input.position_ids, res.dtype())?;
+        let cos_sin = (cos_sin.0.clone(), cos_sin.1.clone());
         #[cfg(feature = "cuda")]
         let n_tokens = batch * rows;
         let max_kv = match input.chunk_spans {

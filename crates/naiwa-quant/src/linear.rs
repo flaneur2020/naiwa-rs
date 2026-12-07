@@ -1,6 +1,54 @@
 //! Single-device linear layer supporting both GGUF quantized weights (`QTensor`) and dense `Tensor`s.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+
+const HOST_EMBED_CACHE_SLOTS: usize = 4096;
+
+/// Direct-mapped host BF16 cache for dequantized quantized embedding rows (~16 MiB RAM, 0 VRAM).
+/// Eliminates repeated scalar `BlockQ5K::to_float` (~100 us/call) across verify + MTP steps.
+pub struct HostEmbedBf16Cache {
+    cols: usize,
+    tags: Vec<u32>,
+    data: Vec<half::bf16>,
+}
+
+impl HostEmbedBf16Cache {
+    fn new(cols: usize) -> Self {
+        Self {
+            cols,
+            tags: vec![u32::MAX; HOST_EMBED_CACHE_SLOTS],
+            data: vec![half::bf16::ZERO; HOST_EMBED_CACHE_SLOTS * cols],
+        }
+    }
+
+    #[inline]
+    fn get_or_dequant(
+        &mut self,
+        id: u32,
+        raw: &[u8],
+        rows: usize,
+        qdtype: candle_core::quantized::GgmlDType,
+        row_bytes: usize,
+        f32_tmp: &mut [f32],
+    ) -> Result<&[half::bf16]> {
+        let idx = id as usize;
+        if idx >= rows {
+            candle_core::bail!("embedding id {idx} out of range for {rows} rows");
+        }
+        let slot = idx & (HOST_EMBED_CACHE_SLOTS - 1);
+        let base = slot * self.cols;
+        if self.tags[slot] != id {
+            let src = &raw[idx * row_bytes..(idx + 1) * row_bytes];
+            dequant::dequantize(src, qdtype, f32_tmp)?;
+            let dst = &mut self.data[base..base + self.cols];
+            for (d, &v) in dst.iter_mut().zip(f32_tmp.iter()) {
+                *d = half::bf16::from_f32(v);
+            }
+            self.tags[slot] = id;
+        }
+        Ok(&self.data[base..base + self.cols])
+    }
+}
 
 use candle_core::{
     quantized::{QMatMul, QTensor},
@@ -17,7 +65,7 @@ pub enum QLinear {
         bias: Option<Tensor>,
         iq_host_bytes: Arc<OnceLock<Option<Vec<u8>>>>,
     },
-    /// Host-resident quantized embedding table (e.g. `IQ4_XS` `token_embd.weight`), avoiding
+    /// Host-resident quantized embedding table (e.g. `IQ4_XS` / `Q5_K` `token_embd.weight`), avoiding
     /// uploading hundreds of MB to VRAM only to copy it back to host on the first token.
     HostQuantizedEmbedding {
         raw: Arc<Vec<u8>>,
@@ -25,6 +73,7 @@ pub enum QLinear {
         cols: usize,
         dtype: candle_core::quantized::GgmlDType,
         device: Device,
+        bf16_cache: Arc<Mutex<HostEmbedBf16Cache>>,
     },
     Dense {
         weight: Tensor,
@@ -54,6 +103,7 @@ impl QLinear {
             cols,
             dtype,
             device,
+            bf16_cache: Arc::new(Mutex::new(HostEmbedBf16Cache::new(cols))),
         }
     }
 
@@ -84,6 +134,43 @@ impl QLinear {
         }
     }
 
+    /// Dequantize host-resident quantized embedding rows directly into a host `BF16` buffer
+    /// (zero GPU tensor allocation / sync). Returns `Ok(false)` if this embedding is device-resident.
+    pub fn embedding_dequant_host_bf16(
+        &self,
+        ids: &[u32],
+        out: &mut Vec<half::bf16>,
+    ) -> Result<bool> {
+        let (raw, rows, cols, qdtype, cache) = match self {
+            Self::HostQuantizedEmbedding {
+                raw,
+                rows,
+                cols,
+                dtype,
+                bf16_cache,
+                ..
+            } => (raw.as_ref(), *rows, *cols, *dtype, bf16_cache),
+            _ => return Ok(false),
+        };
+        let row_bytes = (cols / qdtype.block_size()) * qdtype.type_size();
+        if raw.len() < rows * row_bytes {
+            candle_core::bail!(
+                "Host embedding: {rows}x{cols} {qdtype:?} needs {} bytes, got {}",
+                rows * row_bytes,
+                raw.len()
+            );
+        }
+        let mut f32_row = vec![0f32; cols];
+        out.clear();
+        out.reserve(ids.len() * cols);
+        let mut guard = cache.lock().unwrap();
+        for &id in ids {
+            let row = guard.get_or_dequant(id, raw, rows, qdtype, row_bytes, &mut f32_row)?;
+            out.extend_from_slice(row);
+        }
+        Ok(true)
+    }
+
     /// Embedding lookup using host-resident token IDs directly (avoids a synchronous GPU->CPU
     /// copy of `input_ids` when the embedding table is host-dequantized, e.g. `IQ4_XS`).
     pub fn embedding_forward_host_ids(
@@ -99,6 +186,7 @@ impl QLinear {
                 cols,
                 dtype: qdtype,
                 device,
+                ..
             } => Self::dequant_host_iq_rows(raw, *rows, *cols, *qdtype, ids, prefix_shape, dtype, device),
             Self::Quantized {
                 weight,
@@ -214,6 +302,7 @@ impl QLinear {
                 cols,
                 dtype: qdtype,
                 device,
+                ..
             } => {
                 let row_bytes = (*cols / qdtype.block_size()) * qdtype.type_size();
                 if raw.len() < *rows * row_bytes {

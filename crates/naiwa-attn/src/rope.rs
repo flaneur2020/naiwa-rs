@@ -6,6 +6,7 @@ use candle_core::{DType, Device, Result, Tensor, D};
 #[derive(Clone, Debug)]
 pub struct RotaryEmbedding {
     inv_freq: Tensor,
+    inv_freq_host: Vec<f32>,
     rotary_dim: usize,
     attention_factor: f32,
 }
@@ -14,15 +15,63 @@ impl RotaryEmbedding {
     /// Construct standard RoPE over `rotary_dim` (even) with base `rope_theta`.
     pub fn new(rope_theta: f64, rotary_dim: usize, device: &Device) -> Result<Self> {
         let half = rotary_dim / 2;
-        let inv_freq: Vec<f32> = (0..half)
+        let inv_freq_host: Vec<f32> = (0..half)
             .map(|i| (1.0f64 / rope_theta.powf((2 * i) as f64 / rotary_dim as f64)) as f32)
             .collect();
-        let inv_freq = Tensor::from_vec(inv_freq, (half,), device)?;
+        let inv_freq = Tensor::from_slice(&inv_freq_host, (half,), device)?;
         Ok(Self {
             inv_freq,
+            inv_freq_host,
             rotary_dim,
             attention_factor: 1.0,
         })
+    }
+
+    /// Compute `(cos, sin)` directly on host in `BF16` for small decode/verify position slices
+    /// (`positions.len() * half_rot`), avoiding 6 GPU kernel launches per step.
+    pub fn compute_cos_sin_host_bf16(
+        &self,
+        positions: &[u32],
+        out_cos: &mut Vec<half::bf16>,
+        out_sin: &mut Vec<half::bf16>,
+    ) {
+        let half = self.inv_freq_host.len();
+        out_cos.clear();
+        out_sin.clear();
+        out_cos.reserve(positions.len() * half);
+        out_sin.reserve(positions.len() * half);
+        let scale = self.attention_factor;
+        for &p in positions {
+            let pf = p as f32;
+            for &inv in &self.inv_freq_host {
+                let (s, c) = (pf * inv).sin_cos();
+                out_cos.push(half::bf16::from_f32(c * scale));
+                out_sin.push(half::bf16::from_f32(s * scale));
+            }
+        }
+    }
+
+    /// Compute `(cos, sin)` directly on host in `F16` for small decode/verify position slices.
+    pub fn compute_cos_sin_host_f16(
+        &self,
+        positions: &[u32],
+        out_cos: &mut Vec<half::f16>,
+        out_sin: &mut Vec<half::f16>,
+    ) {
+        let half = self.inv_freq_host.len();
+        out_cos.clear();
+        out_sin.clear();
+        out_cos.reserve(positions.len() * half);
+        out_sin.reserve(positions.len() * half);
+        let scale = self.attention_factor;
+        for &p in positions {
+            let pf = p as f32;
+            for &inv in &self.inv_freq_host {
+                let (s, c) = (pf * inv).sin_cos();
+                out_cos.push(half::f16::from_f32(c * scale));
+                out_sin.push(half::f16::from_f32(s * scale));
+            }
+        }
     }
 
     pub fn rotary_dim(&self) -> usize {

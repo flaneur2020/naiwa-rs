@@ -112,6 +112,50 @@ impl RoutedExperts for CachedExperts {
     ) -> candle_core::Result<Tensor> {
         self.forward_inner(xs, topk_weights, topk_ids, Some(side), true)
     }
+
+    fn forward_raw(
+        &self,
+        xs: &Tensor,
+        topk_weights: Tensor,
+        topk_ids: &Tensor,
+    ) -> candle_core::Result<Tensor> {
+        self.forward_inner(xs, topk_weights, topk_ids, None, true)
+    }
+
+    fn record_route_doorbell(
+        &self,
+        topk_ids: &Tensor,
+        topk_weights: &Tensor,
+        x2d: &Tensor,
+    ) -> candle_core::Result<bool> {
+        let rows = topk_ids.dim(0)?;
+        let n = rows * self.layer.top_k();
+        if !topk_ids.device().is_cuda() || n == 0 {
+            return Ok(false);
+        }
+        let db = self.layer.state().lock().unwrap().doorbell.clone();
+        let Some(db) = db else {
+            return Ok(false);
+        };
+        let _ = db.publish(topk_ids, topk_weights, Some(x2d), n)?;
+        Ok(true)
+    }
+
+    fn begin_prepublished_route(
+        &self,
+        topk_ids: &Tensor,
+        topk_weights: &Tensor,
+        x2d: &Tensor,
+        rows: usize,
+    ) {
+        let n = rows * self.layer.top_k();
+        let db = self.layer.state().lock().unwrap().doorbell.clone();
+        if let Some(db) = db {
+            if let Some(pub_state) = db.arm_prepublished(topk_ids, topk_weights, Some(x2d), n) {
+                self.layer.set_prepublished_route((db, pub_state, n));
+            }
+        }
+    }
 }
 
 pub(crate) struct CpuExperts {

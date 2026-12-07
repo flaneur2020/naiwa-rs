@@ -630,6 +630,7 @@ impl EngineWorker {
                             &next_tok,
                             snap_len - 1,
                             false,
+                            self.model.config().vocab_size,
                             &mut sampler,
                             mtp_cfg,
                             &dev,
@@ -741,6 +742,9 @@ impl EngineWorker {
                 return;
             }
             if let (Some(mtp_cfg), Some(spec_h)) = (self.cfg.mtp.clone(), spec_h) {
+                let full_vocab = self.model.config().vocab_size;
+                seq.mtp.observe_tokens(&seq.prompt_tokens, full_vocab);
+                let draft_vocab = seq.mtp.observe_tokens(&[first_tok], full_vocab);
                 let last_pos = seq.kv_len - 1;
                 let warmup = mtp_warmup_chunk(
                     &self.model,
@@ -752,6 +756,7 @@ impl EngineWorker {
                     &[first_tok],
                     last_pos,
                     true,
+                    draft_vocab,
                     &mut seq.sampler,
                     &mtp_cfg,
                     &dev,
@@ -766,6 +771,7 @@ impl EngineWorker {
                         let k = mtp_cfg.n_predict.min(remaining_budget.saturating_sub(1));
                         if k == 0 {
                             seq.mtp.pending_drafts.clear();
+                            seq.mtp.tree_parents.clear();
                         } else {
                             match mtp_chain_drafts(
                                 &self.model,
@@ -777,11 +783,16 @@ impl EngineWorker {
                                 chain_h,
                                 last_pos,
                                 k,
+                                draft_vocab,
+                                Some((&seq.prompt_tokens, &seq.generated_tokens)),
                                 &mut seq.sampler,
                                 &mtp_cfg,
                                 &dev,
                             ) {
-                                Ok(drafts) => seq.mtp.pending_drafts = drafts,
+                                Ok((drafts, parents)) => {
+                                    seq.mtp.pending_drafts = drafts;
+                                    seq.mtp.tree_parents = parents;
+                                }
                                 Err(e) => {
                                     self.free_seq_blocks(&mut seq.block_table);
                                     self.cache.free_slot(seq.cache_slot);
@@ -885,6 +896,7 @@ impl EngineWorker {
                     shifted,
                     start,
                     false,
+                    self.model.config().vocab_size,
                     &mut seq.sampler,
                     mtp_cfg,
                     &dev,
@@ -930,6 +942,9 @@ impl EngineWorker {
         // then snapshot to host RAM (0 VRAM), then chain initial k drafts!
         let mut first_draft_and_chain = None;
         if let (Some(mtp_cfg), Some(spec_h)) = (self.cfg.mtp.clone(), &out.spec_hidden) {
+            let full_vocab = self.model.config().vocab_size;
+            seq.mtp.observe_tokens(&seq.prompt_tokens, full_vocab);
+            let draft_vocab = seq.mtp.observe_tokens(&[first_tok], full_vocab);
             let mut shifted = Vec::with_capacity(chunk_len);
             if chunk_len > 1 {
                 shifted.extend_from_slice(&seq.prompt_tokens[start + 1..end]);
@@ -945,6 +960,7 @@ impl EngineWorker {
                 &shifted,
                 start,
                 true,
+                draft_vocab,
                 &mut seq.sampler,
                 &mtp_cfg,
                 &dev,
@@ -1003,7 +1019,9 @@ impl EngineWorker {
             let k = mtp_cfg.n_predict.min(remaining_budget.saturating_sub(1));
             if k == 0 {
                 seq.mtp.pending_drafts.clear();
+                seq.mtp.tree_parents.clear();
             } else {
+                let draft_vocab = seq.mtp.draft_vocab;
                 match mtp_chain_drafts(
                     &self.model,
                     &self.cache,
@@ -1014,11 +1032,16 @@ impl EngineWorker {
                     chain_h,
                     end - 1,
                     k,
+                    draft_vocab,
+                    Some((&seq.prompt_tokens, &seq.generated_tokens)),
                     &mut seq.sampler,
                     &mtp_cfg,
                     &dev,
                 ) {
-                    Ok(drafts) => seq.mtp.pending_drafts = drafts,
+                    Ok((drafts, parents)) => {
+                        seq.mtp.pending_drafts = drafts;
+                        seq.mtp.tree_parents = parents;
+                    }
                     Err(e) => {
                         self.free_seq_blocks(&mut seq.block_table);
                         self.cache.free_slot(seq.cache_slot);
@@ -1075,7 +1098,22 @@ impl EngineWorker {
             .map(|s| s.block_table.as_slice())
             .collect();
 
+        let logits_raw = self.decoding.iter().all(|s| s.sampler.is_greedy());
         let fwd = (|| -> candle_core::Result<_> {
+            if b == 1 && slots[0] == 0 {
+                if let Some(out) = self.model.forward_decode_graphed_host(
+                    &tokens_host,
+                    self.decoding[0].kv_len,
+                    bt_refs[0],
+                    &mut self.cache,
+                    false,
+                    false,
+                    logits_raw,
+                    None,
+                )? {
+                    return Ok(out);
+                }
+            }
             let input_ids = Tensor::from_slice(&tokens_host, (b, 1), &dev)?;
             let position_ids = Tensor::from_slice(&pos_vec, (b, 1), &dev)?;
             let meta = self
@@ -1094,7 +1132,7 @@ impl EngineWorker {
                     logit_indices: None,
                     capture_spec_hidden: false,
                     capture_verify_stash: false,
-                    logits_raw: self.decoding.iter().all(|s| s.sampler.is_greedy()),
+                    logits_raw,
                 },
                 &mut self.cache,
             )
@@ -1182,11 +1220,15 @@ impl EngineWorker {
             return;
         }
 
-        let drafts = std::mem::take(&mut seq.mtp.pending_drafts);
-        let k = drafts.len();
-        let verify_len = k + 1;
+        let mut drafts = std::mem::take(&mut seq.mtp.pending_drafts);
+        let mut tree_parents = std::mem::take(&mut seq.mtp.tree_parents);
+        if tree_parents.len() != drafts.len() + 1 {
+            tree_parents = (-1..drafts.len() as i8).collect();
+        }
+        let mut k = drafts.len();
+        let mut verify_len = k + 1;
         let prev_kv_len = seq.kv_len;
-        let verify_end_kv = prev_kv_len + verify_len;
+        let mut verify_end_kv = prev_kv_len + verify_len;
 
         if verify_end_kv > self.model.config().max_position_embeddings
             || !self.bm.ensure_capacity(&mut seq.block_table, verify_end_kv)
@@ -1203,9 +1245,38 @@ impl EngineWorker {
         for d in &drafts {
             verify_tokens.push(d.token_id);
         }
-        let pos_vec: Vec<u32> = (prev_kv_len as u32..verify_end_kv as u32).collect();
 
         let fwd = (|| -> candle_core::Result<_> {
+            let logits_raw = seq.sampler.is_greedy();
+            if seq.cache_slot == 0 {
+                if let Some(out) = self.model.forward_decode_graphed_host(
+                    &verify_tokens,
+                    prev_kv_len,
+                    seq.block_table.as_slice(),
+                    &mut self.cache,
+                    true,
+                    true,
+                    logits_raw,
+                    Some(&tree_parents),
+                )? {
+                    return Ok(out);
+                }
+            }
+            // Eager fallback (step 0 warmup or Sparse QSA > 4096): supports linear chains only,
+            // so truncate any non-chain tree branches to the longest linear prefix from root 0.
+            let mut lin_len = 1usize;
+            while lin_len < verify_len && tree_parents[lin_len] == (lin_len as i8 - 1) {
+                lin_len += 1;
+            }
+            if lin_len < verify_len {
+                verify_len = lin_len;
+                k = verify_len - 1;
+                verify_end_kv = prev_kv_len + verify_len;
+                verify_tokens.truncate(verify_len);
+                drafts.truncate(k);
+                tree_parents.truncate(verify_len);
+            }
+            let pos_vec: Vec<u32> = (prev_kv_len as u32..verify_end_kv as u32).collect();
             let input_ids = Tensor::from_slice(&verify_tokens, (1, verify_len), &dev)?;
             let position_ids = Tensor::from_slice(&pos_vec, (1, verify_len), &dev)?;
             let meta = self.bm.build_meta(
@@ -1228,7 +1299,7 @@ impl EngineWorker {
                     logit_indices: None,
                     capture_spec_hidden: true,
                     capture_verify_stash: true,
-                    logits_raw: seq.sampler.is_greedy(),
+                    logits_raw,
                 },
                 &mut self.cache,
             )
@@ -1245,7 +1316,7 @@ impl EngineWorker {
         };
 
         // 2. Verify drafts against target logits[0..k+1]
-        let outcome = match verify_drafts(&out.logits, &drafts, &mut seq.sampler) {
+        let outcome = match verify_drafts(&out.logits, &drafts, &tree_parents, &mut seq.sampler) {
             Ok(o) => o,
             Err(e) => {
                 self.free_seq_blocks(&mut seq.block_table);
@@ -1259,10 +1330,33 @@ impl EngineWorker {
             .mtp
             .record(k, outcome.accepted_drafts.len());
 
-        // 3. Commit accepted prefix or roll back rejected suffix bit-exactly
+        // 3. Commit accepted prefix or tree branch bit-exactly (MUST compact KV before truncating blocks!)
         let keep = outcome.keep_rows;
+        let is_contiguous_prefix = outcome
+            .accepted_nodes
+            .iter()
+            .enumerate()
+            .all(|(i, &n)| i == n);
         seq.kv_len = prev_kv_len + keep;
-        if keep < verify_len {
+        if !is_contiguous_prefix {
+            if let Some(stash) = &out.verify_stash {
+                if let Err(e) = self.model.commit_tree_branch(
+                    &mut self.cache,
+                    stash,
+                    &seq.block_table,
+                    prev_kv_len,
+                    &outcome.accepted_nodes,
+                ) {
+                    self.free_seq_blocks(&mut seq.block_table);
+                    self.cache.free_slot(seq.cache_slot);
+                    seq.fail(format!("MTP tree branch commit failed: {e}"), &self.metrics);
+                    return;
+                }
+            }
+            if keep < verify_len {
+                self.truncate_seq_blocks(&mut seq.block_table, seq.kv_len);
+            }
+        } else if keep < verify_len {
             self.truncate_seq_blocks(&mut seq.block_table, seq.kv_len);
             if let Some(stash) = &out.verify_stash {
                 if let Err(e) = self
@@ -1277,10 +1371,71 @@ impl EngineWorker {
             }
         }
 
-        // 4. Emit accepted drafts + bonus token
+        // 4. Overlap async `blk.40` MTP refresh launch BEFORE detokenizing + streaming `emitted`
+        //    so ~114 us of CPU tokenizer decode & SSE runs completely in parallel behind `blk.40`!
         let mut emitted = Vec::with_capacity(keep);
         emitted.extend_from_slice(&outcome.accepted_drafts);
         emitted.push(outcome.bonus_token);
+
+        let proj_gen_len = seq.generated_tokens.len() + emitted.len();
+        let proj_rem = seq.sampler.params().max_tokens.saturating_sub(proj_gen_len);
+        let proj_next_k = mtp_cfg.n_predict.min(proj_rem.saturating_sub(1));
+        let has_fast_eos = {
+            let params = seq.sampler.params();
+            !params.ignore_eos
+                && emitted
+                    .iter()
+                    .any(|&t| self.tokenizer.is_stop_token(t) || params.stop_token_ids.contains(&t))
+        };
+        let mut pending_warmup = None;
+        if proj_next_k > 0
+            && !has_fast_eos
+            && seq.cache_slot == 0
+            && seq.sampler.is_greedy()
+            && (1..=4).contains(&emitted.len())
+            && std::env::var_os("NAIWA_MTP_TOPK_PROBE").is_none()
+        {
+            if let Some(spec_h) = &out.spec_hidden {
+                let full_vocab = self.model.config().vocab_size;
+                let draft_vocab = seq.mtp.observe_tokens(&emitted, full_vocab);
+                let launch_res = (|| -> candle_core::Result<_> {
+                    let keep_hidden = if is_contiguous_prefix {
+                        if keep == verify_len {
+                            spec_h.clone()
+                        } else {
+                            spec_h.narrow(1, 0, keep)?
+                        }
+                    } else {
+                        let mut rows = Vec::with_capacity(outcome.accepted_nodes.len());
+                        for &node_idx in &outcome.accepted_nodes {
+                            rows.push(spec_h.narrow(1, node_idx, 1)?);
+                        }
+                        if rows.len() == 1 {
+                            rows.pop().unwrap()
+                        } else {
+                            Tensor::cat(&rows, 1)?
+                        }
+                    };
+                    self.model.launch_mtp_draft_greedy_host(
+                        &emitted,
+                        &keep_hidden,
+                        prev_kv_len,
+                        &seq.block_table,
+                        &self.cache,
+                        draft_vocab,
+                    )
+                })();
+                match launch_res {
+                    Ok(p) => pending_warmup = p,
+                    Err(e) => {
+                        self.free_seq_blocks(&mut seq.block_table);
+                        self.cache.free_slot(seq.cache_slot);
+                        seq.fail(format!("MTP async refresh failed: {e}"), &self.metrics);
+                        return;
+                    }
+                }
+            }
+        }
 
         for &tok in &emitted {
             match seq.emit_token(&self.tokenizer, tok) {
@@ -1300,8 +1455,7 @@ impl EngineWorker {
             }
         }
 
-        // 5. Refresh MTP KV cache on [prev_kv_len .. prev_kv_len + keep] using true target hidden states
-        //    and chain next k drafts!
+        // 5. Complete overlapped `blk.40` refresh (or run synchronous fallback) and chain next k drafts!
         let remaining_budget = seq
             .sampler
             .params()
@@ -1310,27 +1464,61 @@ impl EngineWorker {
         let next_k = mtp_cfg.n_predict.min(remaining_budget.saturating_sub(1));
         if next_k > 0 {
             if let Some(spec_h) = &out.spec_hidden {
+                let full_vocab = self.model.config().vocab_size;
+                let draft_vocab = if pending_warmup.is_some() {
+                    seq.mtp.draft_vocab
+                } else {
+                    seq.mtp.observe_tokens(&emitted, full_vocab)
+                };
                 let res = (|| -> candle_core::Result<()> {
-                    let keep_hidden = if keep == verify_len {
-                        spec_h.clone()
+                    let first_pair = if let Some(pending) = pending_warmup.take() {
+                        let (top3, chain_h) = pending.finish()?;
+                        Some((
+                            crate::mtp::DraftProposal {
+                                token_id: top3[0].0,
+                                top1_prob: top3[0].1,
+                                top3,
+                                probs: None,
+                                probe_top4: None,
+                            },
+                            chain_h,
+                        ))
                     } else {
-                        spec_h.narrow(1, 0, keep)?.contiguous()?
+                        let keep_hidden = if is_contiguous_prefix {
+                            if keep == verify_len {
+                                spec_h.clone()
+                            } else {
+                                spec_h.narrow(1, 0, keep)?
+                            }
+                        } else {
+                            let mut rows = Vec::with_capacity(outcome.accepted_nodes.len());
+                            for &node_idx in &outcome.accepted_nodes {
+                                rows.push(spec_h.narrow(1, node_idx, 1)?);
+                            }
+                            if rows.len() == 1 {
+                                rows.pop().unwrap()
+                            } else {
+                                Tensor::cat(&rows, 1)?
+                            }
+                        };
+                        mtp_warmup_chunk(
+                            &self.model,
+                            &self.cache,
+                            &self.bm,
+                            seq.cache_slot,
+                            &seq.block_table,
+                            &keep_hidden,
+                            &emitted,
+                            prev_kv_len,
+                            true,
+                            draft_vocab,
+                            &mut seq.sampler,
+                            &mtp_cfg,
+                            &dev,
+                        )?
                     };
-                    if let Some((d0, chain_h)) = mtp_warmup_chunk(
-                        &self.model,
-                        &self.cache,
-                        &self.bm,
-                        seq.cache_slot,
-                        &seq.block_table,
-                        &keep_hidden,
-                        &emitted,
-                        prev_kv_len,
-                        true,
-                        &mut seq.sampler,
-                        &mtp_cfg,
-                        &dev,
-                    )? {
-                        let next_drafts = mtp_chain_drafts(
+                    if let Some((d0, chain_h)) = first_pair {
+                        let (next_drafts, next_parents) = mtp_chain_drafts(
                             &self.model,
                             &self.cache,
                             &mut self.bm,
@@ -1340,11 +1528,14 @@ impl EngineWorker {
                             chain_h,
                             seq.kv_len - 1,
                             next_k,
+                            draft_vocab,
+                            Some((&seq.prompt_tokens, &seq.generated_tokens)),
                             &mut seq.sampler,
                             &mtp_cfg,
                             &dev,
                         )?;
                         seq.mtp.pending_drafts = next_drafts;
+                        seq.mtp.tree_parents = next_parents;
                     }
                     Ok(())
                 })();

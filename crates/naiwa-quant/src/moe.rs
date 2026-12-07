@@ -111,6 +111,39 @@ pub trait RoutedExperts: Send + Sync {
     ) -> Result<Tensor> {
         self.forward_with_side(xs, topk_weights, topk_ids, side)
     }
+
+    /// Routed-only forward returning raw (F32 when available) output with NO side closure
+    /// (used when `shared_expert` already ran on GPU inside the `pre_moe` CUDA graph!).
+    fn forward_raw(
+        &self,
+        xs: &Tensor,
+        topk_weights: Tensor,
+        topk_ids: &Tensor,
+    ) -> Result<Tensor> {
+        self.forward(xs, topk_weights, topk_ids)
+    }
+
+    /// Record the GPU→CPU top-k route doorbell write on the current stream (for capture inside
+    /// a `pre_moe` CUDA graph using process-stable static tensors). Returns `Ok(true)` if recorded.
+    fn record_route_doorbell(
+        &self,
+        _topk_ids: &Tensor,
+        _topk_weights: &Tensor,
+        _x2d: &Tensor,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Arm the host doorbell sequence counter right BEFORE launching a `pre_moe` CUDA graph that
+    /// already recorded [`Self::record_route_doorbell`].
+    fn begin_prepublished_route(
+        &self,
+        _topk_ids: &Tensor,
+        _topk_weights: &Tensor,
+        _x2d: &Tensor,
+        _rows: usize,
+    ) {
+    }
 }
 
 /// Loaded 3-projection stacked quantized weights for one MoE layer:

@@ -4,17 +4,18 @@
 #   harness/serve/serve-qwen4-35b.sh [PORT] [CACHE_GB|auto] [extra serve flags...]
 #
 # Examples:
-#   # Recommended (built-in blk.40 MTP-1 + per-layer CUDA graphs: ~7.2-7.7 ms warm / 130-140 tok/s):
+#   # Recommended (built-in blk.40 MTP-2 + adaptive speculative tree + CUDA graphs:
+#   # ~5.9-6.1 ms warm / 163-168 tok/s on 4K context):
 #   harness/serve/serve-qwen4-35b.sh
 #
-#   # Non-speculative baseline (~9.6-9.8 ms warm / 102-104 tok/s):
-#   MTP=0 FRAC=0.35 harness/serve/serve-qwen4-35b.sh
+#   # Non-speculative baseline (~9.1-9.4 ms warm / 106-110 tok/s):
+#   MTP=0 harness/serve/serve-qwen4-35b.sh
 #
 #   # With an offline expert-frequency profile (recommended for fast cold-start warmup):
 #   EXPERT_PROFILE=/path/to/expert-profile.bin harness/serve/serve-qwen4-35b.sh
 #
-#   # MTP-2 speculative drafting (~8.3-8.7 ms warm / 115-120 tok/s):
-#   MTP_N=2 harness/serve/serve-qwen4-35b.sh
+#   # MTP-1 speculative drafting:
+#   MTP_N=1 harness/serve/serve-qwen4-35b.sh
 #
 # Works directly with Unsloth's published 2-shard GGUF (41-block in-file MTP + merged tensors +
 # shard 2 PLE) OR a converted trunk40 GGUF — no external split conversion required.
@@ -28,9 +29,9 @@
 #   MODEL             Model dir or GGUF path (default: $HOME/Models/qwen4-35b-a3b)
 #   FILES             Optional explicit GGUF shard list (-f)
 #   MTP               1 = enable in-file blk.40 MTP (default: 1; set 0 for nospec)
-#   MTP_N             Draft tokens per verify step (default: 1; 1 beats 2/3 on RTX 4070)
+#   MTP_N             Draft tokens per verify step (default: 2 with adaptive top-2 tree)
 #   SAMPLING          MTP draft sampling mode (default: greedy)
-#   FRAC              PCIe staging fraction of MoE misses (default: 0.40)
+#   FRAC              PCIe staging fraction of MoE misses (default: 0.35)
 #   CONTEXT           PagedAttention KV context length (default: 32768 for coding agents like pi;
 #                     set 4096 for max expert-cache size on short benchmarks)
 #   MAX_SEQS          Max concurrent sequences (default: 1)
@@ -79,7 +80,7 @@ fi
 ARGS=(
   serve -m "$MODEL"
   --cpu-moe --expert-cache-gb "$CACHE_GB"
-  --pcie-frac "${FRAC:-0.40}"
+  --pcie-frac "${FRAC:-0.35}"
   --prefill-stream --prefill-stream-min-tokens "${MIN_TOK:-64}"
   --max-num-batched-tokens 8192 --max-prefill-chunk-tokens 8192
   --max-seqs "${MAX_SEQS:-1}"
@@ -101,7 +102,7 @@ if [ -n "$PROFILE_PATH" ]; then
 fi
 
 if [ "${MTP:-1}" != "0" ]; then
-  ARGS+=(--mtp --mtp-n-predict "${MTP_N:-1}" --mtp-draft-sampling "${SAMPLING:-greedy}")
+  ARGS+=(--mtp --mtp-n-predict "${MTP_N:-2}" --mtp-draft-sampling "${SAMPLING:-greedy}")
 fi
 
 exec "$BIN" "${ARGS[@]}" "$@"

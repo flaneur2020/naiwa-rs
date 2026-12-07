@@ -16,6 +16,37 @@ pub(crate) type BeforeDmaHook<'a> = &'a mut dyn FnMut(&[Vec<(u32, f32)>], &[u32]
 pub(crate) struct DmaMiss;
 
 impl DmaMiss {
+    /// Pure CPU selection of which distinct miss expert IDs to stage over PCIe (`< 0.5 us`),
+    /// allowing `decode.rs` to dispatch `CpuMiss` and launch `resident` GPU MoE BEFORE paying
+    /// host `cuMemcpyHtoDAsync` driver overhead.
+    pub(crate) fn choose(layer: &CachedLayer, misses: &[Vec<(u32, f32)>]) -> Vec<u32> {
+        if misses.iter().all(Vec::is_empty) || !layer.staging_enabled() || layer.dma().is_none() {
+            return Vec::new();
+        }
+        let st = layer.state().lock().unwrap();
+        streamed_misses_ranked(misses, &st.hit_counts, layer.pcie_frac(), staging_ring_slots())
+    }
+
+    /// Enqueue PCIe H2D staging for pre-selected `chosen` expert IDs and record `staging_done`.
+    pub(crate) fn enqueue(
+        layer: &Arc<CachedLayer>,
+        plan: &mut RoutePlan,
+        chosen: Vec<u32>,
+    ) -> candle_core::Result<Vec<(u32, SlotRead)>> {
+        if chosen.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(dma) = layer.dma().filter(|_| layer.staging_enabled()) else {
+            return Ok(Vec::new());
+        };
+        let staged = stage_chosen(layer, dma, &mut plan.misses, &mut plan.staged, chosen)?;
+        if !staged.is_empty() || !plan.staged.iter().all(Vec::is_empty) {
+            layer.set_staging_done(dma.mark(DmaLane::Copy)?);
+        }
+        Ok(staged)
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn submit(
         layer: &Arc<CachedLayer>,
         plan: &mut RoutePlan,
@@ -25,7 +56,9 @@ impl DmaMiss {
             return Ok(Vec::new());
         }
         let Some(dma) = layer.dma().filter(|_| layer.staging_enabled()) else { return Ok(Vec::new()) };
-        let staged = stage_misses(layer, dma, &mut plan.misses, &mut plan.staged, before_dma)?;
+        let chosen = Self::choose(layer, &plan.misses);
+        if let Some(hook) = before_dma { hook(&plan.misses, &chosen)?; }
+        let staged = stage_chosen(layer, dma, &mut plan.misses, &mut plan.staged, chosen)?;
         if !staged.is_empty() || !plan.staged.iter().all(Vec::is_empty) {
             layer.set_staging_done(dma.mark(DmaLane::Copy)?);
         }
@@ -33,22 +66,17 @@ impl DmaMiss {
     }
 }
 
-fn stage_misses(
+fn stage_chosen(
     layer: &Arc<CachedLayer>,
     dma: &Arc<DmaEngine>,
     misses: &mut [Vec<(u32, f32)>],
     hits: &mut [Vec<Hit>],
-    before_dma: Option<BeforeDmaHook<'_>>,
+    chosen: Vec<u32>,
 ) -> candle_core::Result<Vec<(u32, SlotRead)>> {
     let Some((gate, up, down)) = layer.cpu().expert_qtensors() else { return Ok(Vec::new()) };
     let stacks = (Arc::clone(&gate), Arc::clone(&up), Arc::clone(&down));
     let key = staging_key(&stacks);
     let Some(ring) = layer.staging().ring(dma, &stacks, layer.slot_device())? else { return Ok(Vec::new()) };
-    let chosen = {
-        let st = layer.state().lock().unwrap();
-        streamed_misses_ranked(misses, &st.hit_counts, layer.pcie_frac(), staging_ring_slots())
-    };
-    if let Some(hook) = before_dma { hook(misses, &chosen)?; }
 
     if crate::config::diag().stage_trace {
         let tick = layer.state().lock().unwrap().tick;
@@ -74,22 +102,48 @@ fn stage_misses(
         let (len, start) = (ring.len(), ring.acquire(chosen.len()));
         let projs = [(&gate, gate.data()?), (&up, up.data()?), (&down, down.data()?)];
         let mut slot_of: HashMap<u32, (SlotHandle, usize)> = HashMap::with_capacity(chosen.len());
-        for (i, staging) in ring.take(start, chosen.len()).into_iter().enumerate() {
+        let mut down_jobs: Vec<(SlotHandle, std::ops::Range<usize>)> =
+            Vec::with_capacity(chosen.len());
+        let ring_slots = ring.take(start, chosen.len());
+        for (i, staging) in ring_slots.into_iter().enumerate() {
             let (expert, pos) = (chosen[i], (start + i) % len);
             let buf = staging.write();
-            let SlotData::Banked { memory, .. } = &buf.data else { unreachable!("staging ring slots are banked") };
-            let ranges = [expert_range(projs[0].0, expert as usize)?, expert_range(projs[1].0, expert as usize)?, expert_range(projs[2].0, expert as usize)?];
-            let bytes: usize = ranges.iter().map(|r| r.len()).sum();
-            if let Some(done) = buf.read_done.lock().take() { done.wait(DmaLane::Copy)?; }
-            for ((mem, (_, data)), r) in memory.iter().zip(&projs).zip(ranges) {
-                unsafe { mem.upload_async(dma, &data[r], true)? };
+            let SlotData::Banked { memory, .. } = &buf.data else {
+                unreachable!("staging ring slots are banked")
+            };
+            let r_gate = expert_range(projs[0].0, expert as usize)?;
+            let r_up = expert_range(projs[1].0, expert as usize)?;
+            let r_down = expert_range(projs[2].0, expert as usize)?;
+            let bytes = r_gate.len() + r_up.len() + r_down.len();
+            if let Some(done) = buf.read_done.lock().take() {
+                done.wait(DmaLane::Copy)?;
+            }
+            unsafe {
+                memory[0].upload_async(dma, &projs[0].1[r_gate], true)?;
+                memory[1].upload_async(dma, &projs[1].1[r_up], true)?;
             }
             drop(buf);
+            down_jobs.push((Arc::clone(staging), r_down));
             stats::record_cache_pcie(bytes as u64);
             if stats::schedule::enabled() {
-                stats::schedule::bytes(layer.layer(), layer.state().lock().unwrap().tick, "staged_h2d", bytes as u64);
+                stats::schedule::bytes(
+                    layer.layer(),
+                    layer.state().lock().unwrap().tick,
+                    "staged_h2d",
+                    bytes as u64,
+                );
             }
             slot_of.insert(expert, (Arc::clone(staging), pos));
+        }
+        layer.set_staging_gu_done(dma.mark(DmaLane::Copy)?);
+        for (staging, r_down) in down_jobs {
+            let buf = staging.read();
+            let SlotData::Banked { memory, .. } = &buf.data else {
+                unreachable!("staging ring slots are banked")
+            };
+            unsafe {
+                memory[2].upload_async(dma, &projs[2].1[r_down], true)?;
+            }
         }
         let cands = if promote {
             slot_of.iter().map(|(id, (h, _))| (*id, parking_lot::RwLock::read_arc_recursive(h))).collect()

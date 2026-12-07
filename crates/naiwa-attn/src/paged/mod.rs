@@ -204,6 +204,53 @@ pub fn reshape_and_cache(
     candle_core::bail!("reshape_and_cache requires CUDA")
 }
 
+/// Copy one physical KV slot (`src_slot -> dst_slot`) in-place inside `(key_cache, value_cache)`.
+/// Used by speculative tree verification when a non-chain branch (`top2`/`top3`) is accepted.
+pub fn copy_kv_slot(
+    key_cache: &Tensor,
+    value_cache: &Tensor,
+    src_slot: i64,
+    dst_slot: i64,
+) -> Result<()> {
+    if src_slot == dst_slot || src_slot < 0 || dst_slot < 0 {
+        return Ok(());
+    }
+    #[cfg(feature = "cuda")]
+    if key_cache.device().is_cuda() {
+        use candle_core::Storage;
+        use core::ffi::{c_int, c_long, c_void};
+        let (_, num_kv_heads, head_div_x, block_size, x) = key_cache.dims5()?;
+        let head_dim = head_div_x * x;
+        let cache_code = dtype_code(key_cache.dtype())?;
+        let dev = key_cache.device().as_cuda_device()?;
+        let stream = dev.cuda_stream();
+        let (kcs, kcl) = key_cache.storage_and_layout();
+        let (vcs, vcl) = value_cache.storage_and_layout();
+        let (Storage::Cuda(kc_c), Storage::Cuda(vc_c)) = (&*kcs, &*vcs) else {
+            candle_core::bail!("copy_kv_slot requires CUDA tensors");
+        };
+        let (kc_ptr, _kcg) = cuda_storage_ptr(kc_c, kcl.start_offset(), key_cache.dtype(), &stream)?;
+        let (vc_ptr, _vcg) = cuda_storage_ptr(vc_c, vcl.start_offset(), value_cache.dtype(), &stream)?;
+        unsafe {
+            ffi::copy_kv_slot(
+                kc_ptr as *mut c_void,
+                vc_ptr as *mut c_void,
+                src_slot as c_long,
+                dst_slot as c_long,
+                num_kv_heads as c_int,
+                head_dim as c_int,
+                block_size as c_int,
+                x as c_int,
+                cache_code,
+                stream.cu_stream(),
+            );
+        }
+        return Ok(());
+    }
+    let _ = (key_cache, value_cache, src_slot, dst_slot);
+    candle_core::bail!("copy_kv_slot is only supported on CUDA")
+}
+
 /// Gather contiguous `(k_out, v_out)` of shape `[total_tokens, num_kv_heads, head_dim]` from paged KV cache.
 #[cfg(feature = "cuda")]
 pub fn gather_kv_cache(

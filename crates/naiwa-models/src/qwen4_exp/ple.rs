@@ -149,10 +149,11 @@ impl PlePrefetchWorker {
 fn gather_iq4_nl_host(archive: &GgufArchive, head_dim: usize, rows: &[u64]) -> Result<Vec<f32>> {
     let row_bytes = iq4_nl_row_bytes(head_dim);
     let bytes = archive.tensor_data(GGUF_PLE_TABLE_NAME)?.bytes();
-    // Issue non-blocking MADV_WILLNEED hints for all rows up front so NVMe SSDs can fetch
-    // cold pages in parallel (high queue depth) instead of serially stalling at QD=1.
+    // Issue non-blocking MADV_WILLNEED hints for large prefill batches (> 32 rows) so NVMe SSDs
+    // can fetch cold pages in parallel; skip for small decode/verify gathers (<= 32 rows = ~3 KB)
+    // to avoid 24+ kernel `mmap_lock` syscalls on pages already hot in page cache.
     #[cfg(target_os = "linux")]
-    if rows.len() > 1 {
+    if rows.len() > 32 {
         let base = bytes.as_ptr() as usize;
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(1) as usize;
         for &row in rows {
@@ -190,9 +191,12 @@ fn gather_iq4_nl_host(archive: &GgufArchive, head_dim: usize, rows: &[u64]) -> R
     Ok(out)
 }
 
-/// Token indicating an in-flight background PLE host gather launched before Layer 0.
+/// Token indicating either an inline small-batch PLE host gather (`<= 32` rows, ~3 us inline
+/// without waking a background thread starved by spinning CPU MoE workers!) or an in-flight
+/// background gather launched before Layer 0 for larger prefill batches.
 pub(crate) struct PlePrefetch {
     num_rows: usize,
+    inline_data: Option<Vec<f32>>,
 }
 
 /// Memory-mapped IQ4_NL n-gram embedding table gathered on the host.
@@ -247,21 +251,69 @@ impl PleTable {
 
     fn start_prefetch(&self, rows: Vec<u64>) -> Option<PlePrefetch> {
         let num_rows = rows.len();
+        // For decode / MTP verify (`<= 32` rows = ~3.4 KB), dequantize directly inline (~3 us)
+        // instead of waking `PlePrefetchWorker` (which gets delayed ~450 us by OS scheduling
+        // against 5 busy-spinning CPU MoE threads on a 6-core CPU!).
+        if num_rows <= 32 {
+            let data = gather_iq4_nl_host(&self.archive, self.head_dim, &rows).ok()?;
+            return Some(PlePrefetch {
+                num_rows,
+                inline_data: Some(data),
+            });
+        }
         self.prefetch
             .tx
             .try_send(rows)
             .ok()
-            .map(|()| PlePrefetch { num_rows })
+            .map(|()| PlePrefetch {
+                num_rows,
+                inline_data: None,
+            })
     }
 
-    fn finish_prefetch(&self, token: PlePrefetch, device: &Device) -> Result<Tensor> {
-        let data = self
-            .prefetch
-            .rx
-            .lock()
-            .unwrap()
-            .recv()
-            .map_err(|_| candle_core::Error::msg("PLE prefetch worker channel closed"))??;
+    fn finish_prefetch(&self, token: PlePrefetch, device: &Device, target_dtype: DType) -> Result<Tensor> {
+        let data = match token.inline_data {
+            Some(d) => d,
+            None => self
+                .prefetch
+                .rx
+                .lock()
+                .unwrap()
+                .recv()
+                .map_err(|_| candle_core::Error::msg("PLE prefetch worker channel closed"))??,
+        };
+        #[cfg(feature = "cuda")]
+        if device.is_cuda() && target_dtype == DType::BF16 && token.num_rows <= 64 {
+            use candle_core::cuda_backend::cudarc::driver::result as cu_result;
+            let bf16_host: Vec<half::bf16> = data.iter().map(|&v| half::bf16::from_f32(v)).collect();
+            let dev = device.as_cuda_device()?;
+            let stream = dev.cuda_stream();
+            let dst = Tensor::zeros((token.num_rows, self.head_dim), DType::BF16, device)?;
+            let mut uploaded = false;
+            {
+                let (st, layout) = dst.storage_and_layout();
+                if let candle_core::Storage::Cuda(cu) = &*st {
+                    let (ptr, _g) = naiwa_quant::utils::slice_ptr_on_stream(
+                        cu.as_cuda_slice::<half::bf16>()?,
+                        layout.start_offset(),
+                        &stream,
+                    );
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(
+                            bf16_host.as_ptr().cast::<u8>(),
+                            std::mem::size_of_val(bf16_host.as_slice()),
+                        )
+                    };
+                    unsafe { cu_result::memcpy_htod_async(ptr, bytes, stream.cu_stream()) }
+                        .map_err(|e| candle_core::Error::Msg(format!("PLE async htod: {e:?}")))?;
+                    uploaded = true;
+                }
+            }
+            if uploaded {
+                return Ok(dst);
+            }
+        }
+        let _ = target_dtype;
         Tensor::from_vec(data, (token.num_rows, self.head_dim), device)
     }
 
@@ -304,20 +356,51 @@ impl PleLayer {
         slots: &[usize],
         states: &[PleSeqState],
     ) -> Option<PlePrefetch> {
+        self.begin_prefetch_tree(tokens_host, spans, slots, states, None)
+    }
+
+    pub(crate) fn begin_prefetch_tree(
+        &self,
+        tokens_host: &[u32],
+        spans: &[(usize, usize)],
+        slots: &[usize],
+        states: &[PleSeqState],
+        #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
+        tree_parents: Option<&[i8]>,
+    ) -> Option<PlePrefetch> {
         let n_tokens: usize = spans.iter().map(|&(_, len)| len).sum();
         if n_tokens == 0 {
             return None;
         }
         let heads = self.hash.num_heads();
         let mut rows = vec![self.hash.offsets[0]; n_tokens * heads];
+        let is_tree = tree_parents
+            .is_some_and(|p| p.len() == n_tokens && p.iter().enumerate().skip(1).any(|(i, &par)| par != (i as i8 - 1)));
         for (seq_idx, &(start, len)) in spans.iter().enumerate() {
             let slot = slots[seq_idx];
             let seq_tokens = &tokens_host[start..start + len];
             let hist = &states[slot].history;
-            for local in 0..len {
-                let t = start + local;
-                self.hash
-                    .rows(seq_tokens, local, hist, &mut rows[t * heads..(t + 1) * heads]);
+            if is_tree && spans.len() == 1 {
+                let parents = tree_parents.unwrap();
+                let mut path = Vec::with_capacity(len);
+                for local in 0..len {
+                    path.clear();
+                    let mut cur = local as i8;
+                    while cur >= 0 {
+                        path.push(seq_tokens[cur as usize]);
+                        cur = parents[cur as usize];
+                    }
+                    path.reverse();
+                    let t = start + local;
+                    self.hash
+                        .rows(&path, path.len() - 1, hist, &mut rows[t * heads..(t + 1) * heads]);
+                }
+            } else {
+                for local in 0..len {
+                    let t = start + local;
+                    self.hash
+                        .rows(seq_tokens, local, hist, &mut rows[t * heads..(t + 1) * heads]);
+                }
             }
         }
         self.table.start_prefetch(rows)
@@ -335,6 +418,31 @@ impl PleLayer {
         states: &mut [PleSeqState],
         stash_out: Option<&mut Option<PleVerifyStash>>,
         prefetched: Option<PlePrefetch>,
+    ) -> Result<Tensor> {
+        self.forward_tree(
+            hidden_states,
+            tokens_host,
+            spans,
+            slots,
+            states,
+            stash_out,
+            prefetched,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_tree(
+        &self,
+        hidden_states: &Tensor,
+        tokens_host: &[u32],
+        spans: &[(usize, usize)],
+        slots: &[usize],
+        states: &mut [PleSeqState],
+        stash_out: Option<&mut Option<PleVerifyStash>>,
+        prefetched: Option<PlePrefetch>,
+        #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
+        tree_parents: Option<&[i8]>,
     ) -> Result<Tensor> {
         let dims = hidden_states.dims().to_vec();
         let width = dims[dims.len() - 1];
@@ -373,7 +481,7 @@ impl PleLayer {
                 *hist = next_hist[next_hist.len() - context..].to_vec();
             }
             let gather_start = std::time::Instant::now();
-            let emb = self.table.finish_prefetch(tok, flat.device())?;
+            let emb = self.table.finish_prefetch(tok, flat.device(), flat.dtype())?;
             ple_gather_probe(gather_start.elapsed().as_nanos() as usize, n_tokens * heads);
             emb
         } else {
@@ -399,9 +507,12 @@ impl PleLayer {
             ple_gather_probe(gather_start.elapsed().as_nanos() as usize, rows.len());
             emb
         };
-        let emb = emb
-            .reshape((n_tokens, heads * self.table.head_dim))?
-            .to_dtype(flat.dtype())?;
+        let emb = emb.reshape((n_tokens, heads * self.table.head_dim))?;
+        let emb = if emb.dtype() == flat.dtype() {
+            emb
+        } else {
+            emb.to_dtype(flat.dtype())?
+        };
 
         // 2. Gated projection + grouped RMSNorm
         let (gated, normed) = self.gate(&emb, &flat)?;
@@ -419,7 +530,7 @@ impl PleLayer {
         }
 
         // 3. Dilated depthwise causal conv1d + residual add
-        let out = self.conv_step(&flat, &gated, &normed, spans, slots, states)?;
+        let out = self.conv_step(&flat, &gated, &normed, spans, slots, states, tree_parents)?;
         out.reshape(dims)
     }
 
@@ -459,6 +570,7 @@ impl PleLayer {
         Ok((gated, normed))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn conv_step(
         &self,
         flat: &Tensor,
@@ -467,6 +579,8 @@ impl PleLayer {
         spans: &[(usize, usize)],
         slots: &[usize],
         states: &mut [PleSeqState],
+        #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
+        tree_parents: Option<&[i8]>,
     ) -> Result<Tensor> {
         let kernel = self.cfg.conv_kernel_size;
         let dilation = self.cfg.conv_dilation();
@@ -485,6 +599,20 @@ impl PleLayer {
             }
             let state_pool = states[slot].conv_state.unsqueeze(0)?;
             let layout = naiwa_attn::qwen4_exp::TokenLayout::rectangular(1, spans[0].1);
+            let packed_dilation = match tree_parents {
+                Some(p)
+                    if p.len() == spans[0].1
+                        && p.len() <= 4
+                        && p.iter().enumerate().skip(1).any(|(i, &par)| par != (i as i8 - 1)) =>
+                {
+                    let mut mask = 0u32;
+                    for (i, &par) in p.iter().enumerate().skip(1) {
+                        mask |= ((par.max(0) as u32) & 3) << (2 * i);
+                    }
+                    ((dilation as u32 & 0xff) | 0x8000_0000 | (mask << 8)) as usize
+                }
+                _ => dilation,
+            };
             return naiwa_attn::qwen4_exp::ple_conv(naiwa_attn::qwen4_exp::PleConvArgs {
                 normed,
                 gated,
@@ -493,7 +621,7 @@ impl PleLayer {
                 state_pool: &state_pool,
                 slots: &self.zero_slot,
                 layout: &layout,
-                dilation,
+                dilation: packed_dilation,
             });
         }
 

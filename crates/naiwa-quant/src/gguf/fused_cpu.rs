@@ -376,25 +376,72 @@ fn down_sum<D: GgmlType>(
     let out = Out(dst.as_mut_ptr());
     let rr = run_rows();
     let chunks = hidden.div_ceil(rr);
-    par_tasks(rows * chunks, |task| {
-        let (t, c) = (task / chunks, task % chunks);
-        let r0 = c * rr;
-        let end = (r0 + rr).min(hidden);
-        let n = end - r0;
-        let mut acc: Box<[f32]> = vec![0.0; n].into_boxed_slice();
-        for &(p, w) in &slots[t] {
-            let e = pairs[p].0 as usize;
-            let xq = &hq[p * vd..(p + 1) * vd];
-            for (k, r) in (r0..end).enumerate() {
-                let at = e * expert_blocks + r * row_blocks;
-                acc[k] += w * D::vec_dot(inter, &down[at..at + row_blocks], xq);
+    if rows > 1 {
+        // Group `down` reads by expert across rows: `pairs` is sorted by expert ID, so each
+        // shared missed expert's rows are read ONCE from DDR4 into L1 cache for all verify rows!
+        let mut pair_weights = vec![0f32; pairs.len()];
+        for row_slots in slots {
+            for &(p, w) in row_slots {
+                pair_weights[p] += w;
             }
         }
-        for (k, r) in (r0..end).enumerate() {
-            // SAFETY: (t, r) is written by this task only.
-            unsafe { out.set(t * hidden + r, acc[k]) };
+        let mut groups: Vec<(usize, usize)> = Vec::with_capacity(pairs.len());
+        let mut start = 0;
+        while start < pairs.len() {
+            let ex = pairs[start].0;
+            let mut end = start + 1;
+            while end < pairs.len() && pairs[end].0 == ex {
+                end += 1;
+            }
+            groups.push((start, end));
+            start = end;
         }
-    });
+        par_tasks(chunks, |c| {
+            let r0 = c * rr;
+            let end = (r0 + rr).min(hidden);
+            let n = end - r0;
+            let mut acc = vec![0.0f32; rows * n];
+            for &(gs, ge) in &groups {
+                let ex = pairs[gs].0 as usize;
+                for (k, r) in (r0..end).enumerate() {
+                    let at = ex * expert_blocks + r * row_blocks;
+                    let w_row = &down[at..at + row_blocks];
+                    for p in gs..ge {
+                        let t = pairs[p].1;
+                        let w = pair_weights[p];
+                        let xq = &hq[p * vd..(p + 1) * vd];
+                        acc[t * n + k] += w * D::vec_dot(inter, w_row, xq);
+                    }
+                }
+            }
+            for t in 0..rows {
+                for (k, r) in (r0..end).enumerate() {
+                    // SAFETY: (t, r) is written by this chunk task only.
+                    unsafe { out.set(t * hidden + r, acc[t * n + k]) };
+                }
+            }
+        });
+    } else {
+        par_tasks(rows * chunks, |task| {
+            let (t, c) = (task / chunks, task % chunks);
+            let r0 = c * rr;
+            let end = (r0 + rr).min(hidden);
+            let n = end - r0;
+            let mut acc: Box<[f32]> = vec![0.0; n].into_boxed_slice();
+            for &(p, w) in &slots[t] {
+                let e = pairs[p].0 as usize;
+                let xq = &hq[p * vd..(p + 1) * vd];
+                for (k, r) in (r0..end).enumerate() {
+                    let at = e * expert_blocks + r * row_blocks;
+                    acc[k] += w * D::vec_dot(inter, &down[at..at + row_blocks], xq);
+                }
+            }
+            for (k, r) in (r0..end).enumerate() {
+                // SAFETY: (t, r) is written by this task only.
+                unsafe { out.set(t * hidden + r, acc[k]) };
+            }
+        });
+    }
     Ok(Some(dst))
 }
 
@@ -768,6 +815,228 @@ fn down_sum_i4nl(
     Ok(None)
 }
 
+// ---- the Q4_K down rows (AVX2 + FMA + F16C, expert-grouped unpack-once) -------------------
+#[cfg(target_arch = "x86_64")]
+mod q4k_rows {
+    use std::arch::x86_64::*;
+
+    pub const QK: usize = 256;
+    pub const BLOCK_BYTES: usize = 144; // f16 d + f16 dmin + 12B scales + 128B qs
+    pub const Q8K_BYTES: usize = 292; // f32 d + 256B qs + 32B bsums[16]
+
+    #[inline]
+    #[target_feature(enable = "avx2,f16c")]
+    unsafe fn h2f(bits: u16) -> f32 {
+        _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(bits as i32)))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn hsum_ps(v: __m256) -> f32 {
+        let h = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+        let s = _mm_add_ps(h, _mm_movehl_ps(h, h));
+        _mm_cvtss_f32(_mm_add_ss(s, _mm_movehdup_ps(s)))
+    }
+
+    /// Dot one `Q4_K` weight row (`row_blocks` super-blocks) against 1..=4 `Q8_K` activations in a
+    /// single pass over the weights (unpacking scales & nibbles ONCE for all rows sharing an expert!).
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn row_dot_multi(
+        row: *const u8,
+        row_blocks: usize,
+        q8_ptrs: &[*const u8],
+        out: &mut [f32],
+    ) {
+        let m4 = _mm256_set1_epi8(0x0f);
+        let n_act = q8_ptrs.len();
+        let mut acc = [_mm256_setzero_ps(); 8];
+        let mut sub_m = [0.0f32; 8];
+
+        for b in 0..row_blocks {
+            let blk = row.add(b * BLOCK_BYTES);
+            let d_w = h2f(u16::from_le_bytes([*blk, *blk.add(1)]));
+            let dmin_w = h2f(u16::from_le_bytes([*blk.add(2), *blk.add(3)]));
+            let sc_bytes = std::slice::from_raw_parts(blk.add(4), 12);
+            let mut sc = [0i16; 8];
+            let mut mins = [0i32; 8];
+            for j in 0..4 {
+                sc[j] = (sc_bytes[j] & 63) as i16;
+                mins[j] = (sc_bytes[j + 4] & 63) as i32;
+            }
+            for j in 4..8 {
+                sc[j] = ((sc_bytes[j + 4] & 0x0f) | ((sc_bytes[j - 4] >> 6) << 4)) as i16;
+                mins[j] = ((sc_bytes[j + 4] >> 4) | ((sc_bytes[j] >> 6) << 4)) as i32;
+            }
+            let qs = blk.add(16);
+
+            // Unpack all 4 x 64 nibbles once into registers (8 x 32-byte unsigned vectors).
+            let mut lo_v = [_mm256_setzero_si256(); 4];
+            let mut hi_v = [_mm256_setzero_si256(); 4];
+            for c in 0..4 {
+                let raw = _mm256_loadu_si256(qs.add(c * 32) as *const __m256i);
+                lo_v[c] = _mm256_and_si256(raw, m4);
+                hi_v[c] = _mm256_and_si256(_mm256_srli_epi16::<4>(raw), m4);
+            }
+
+            let sc_vec = [
+                _mm256_set1_epi16(sc[0]),
+                _mm256_set1_epi16(sc[1]),
+                _mm256_set1_epi16(sc[2]),
+                _mm256_set1_epi16(sc[3]),
+                _mm256_set1_epi16(sc[4]),
+                _mm256_set1_epi16(sc[5]),
+                _mm256_set1_epi16(sc[6]),
+                _mm256_set1_epi16(sc[7]),
+            ];
+
+            for a in 0..n_act {
+                let qb = q8_ptrs[a].add(b * Q8K_BYTES);
+                let d_x = f32::from_le_bytes([*qb, *qb.add(1), *qb.add(2), *qb.add(3)]);
+                let q8s = qb.add(4);
+                let bsums = qb.add(260) as *const i16;
+
+                let mut sumi = _mm256_setzero_si256();
+                let mut sum_m = 0i32;
+                for c in 0..4 {
+                    let q0 = _mm256_loadu_si256(q8s.add(c * 64) as *const __m256i);
+                    let q1 = _mm256_loadu_si256(q8s.add(c * 64 + 32) as *const __m256i);
+                    let p0 = _mm256_maddubs_epi16(lo_v[c], q0);
+                    let p1 = _mm256_maddubs_epi16(hi_v[c], q1);
+                    sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(p0, sc_vec[2 * c]));
+                    sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(p1, sc_vec[2 * c + 1]));
+
+                    let bs0 = *bsums.add(4 * c) as i32 + *bsums.add(4 * c + 1) as i32;
+                    let bs1 = *bsums.add(4 * c + 2) as i32 + *bsums.add(4 * c + 3) as i32;
+                    sum_m += mins[2 * c] * bs0 + mins[2 * c + 1] * bs1;
+                }
+                acc[a] = _mm256_fmadd_ps(_mm256_set1_ps(d_w * d_x), _mm256_cvtepi32_ps(sumi), acc[a]);
+                sub_m[a] += (dmin_w * d_x) * (sum_m as f32);
+            }
+        }
+        for a in 0..n_act {
+            out[a] = hsum_ps(acc[a]) - sub_m[a];
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn q4k_rows_ok() -> bool {
+    static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OK.get_or_init(|| {
+        std::env::var_os("NAIWA_NO_Q4KROWS").is_none()
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+            && std::arch::is_x86_feature_detected!("f16c")
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+fn down_sum_q4_k(
+    down: &[u8],
+    (e, hidden, inter): (usize, usize, usize),
+    h: &[f32],
+    pairs: &[(u32, usize)],
+    slots: &[Vec<(usize, f32)>],
+    ph: &mut Phases,
+) -> Result<Option<Vec<f32>>> {
+    use candle_core::quantized::k_quants::BlockQ8K;
+    if !inter.is_multiple_of(q4k_rows::QK)
+        || down.len() != e * hidden * (inter / q4k_rows::QK) * q4k_rows::BLOCK_BYTES
+        || !q4k_rows_ok()
+    {
+        return Ok(None);
+    }
+    let row_blocks = inter / q4k_rows::QK;
+    let row_bytes = row_blocks * q4k_rows::BLOCK_BYTES;
+    let expert_bytes = hidden * row_bytes;
+    let vd = inter / BlockQ8K::BLCK_SIZE;
+
+    let t0 = std::time::Instant::now();
+    let mut hq = vec![BlockQ8K::zeros(); pairs.len() * vd];
+    for p in 0..pairs.len() {
+        BlockQ8K::from_float(&h[p * inter..(p + 1) * inter], &mut hq[p * vd..(p + 1) * vd]);
+    }
+    ph.us_hq = ph.elapsed_us(t0);
+
+    let mut pair_weights = vec![0f32; pairs.len()];
+    for row_slots in slots {
+        for &(p, w) in row_slots {
+            pair_weights[p] += w;
+        }
+    }
+    let mut groups: Vec<(usize, usize)> = Vec::with_capacity(pairs.len());
+    let mut start = 0;
+    while start < pairs.len() {
+        let ex = pairs[start].0;
+        let mut end = start + 1;
+        while end < pairs.len() && pairs[end].0 == ex {
+            end += 1;
+        }
+        groups.push((start, end));
+        start = end;
+    }
+
+    let rows = slots.len();
+    let mut dst = vec![0f32; rows * hidden];
+    let out = Out(dst.as_mut_ptr());
+    let rr = run_rows();
+    let chunks = hidden.div_ceil(rr);
+    let hq_bytes = unsafe { block_bytes(&hq) };
+    let pair_stride = vd * q4k_rows::Q8K_BYTES;
+
+    par_tasks(chunks, |c| {
+        let r0 = c * rr;
+        let end = (r0 + rr).min(hidden);
+        let n = end - r0;
+        let mut acc = vec![0.0f32; rows * n];
+        let mut ptrs = [std::ptr::null::<u8>(); 8];
+        let mut dots = [0.0f32; 8];
+        for &(gs, ge) in &groups {
+            let ex = pairs[gs].0 as usize;
+            let base = ex * expert_bytes;
+            let mut p0 = gs;
+            while p0 < ge {
+                let cnt = (ge - p0).min(8);
+                for a in 0..cnt {
+                    ptrs[a] = unsafe { hq_bytes.as_ptr().add((p0 + a) * pair_stride) };
+                }
+                for (k, r) in (r0..end).enumerate() {
+                    let w_ptr = unsafe { down.as_ptr().add(base + r * row_bytes) };
+                    unsafe {
+                        q4k_rows::row_dot_multi(w_ptr, row_blocks, &ptrs[..cnt], &mut dots[..cnt]);
+                    }
+                    for a in 0..cnt {
+                        let p = p0 + a;
+                        let t = pairs[p].1;
+                        acc[t * n + k] += pair_weights[p] * dots[a];
+                    }
+                }
+                p0 += cnt;
+            }
+        }
+        for t in 0..rows {
+            for (k, r) in (r0..end).enumerate() {
+                unsafe { out.set(t * hidden + r, acc[t * n + k]) };
+            }
+        }
+    });
+    Ok(Some(dst))
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[allow(clippy::too_many_arguments)]
+fn down_sum_q4_k(
+    _down: &[u8],
+    _dims: (usize, usize, usize),
+    _h: &[f32],
+    _pairs: &[(u32, usize)],
+    _slots: &[Vec<(usize, f32)>],
+    _ph: &mut Phases,
+) -> Result<Option<Vec<f32>>> {
+    Ok(None)
+}
+
 /// Runs `$body` with `$T` bound to the block type of `$dtype`; `None` for types without a CPU
 /// vec-dot here.
 macro_rules! with_block {
@@ -868,6 +1137,7 @@ fn x2_row_pair(
         GgmlDType::IQ2_S => crate::gguf::iq2s::vec_dot_q8_k_x2,
         GgmlDType::IQ3_XXS => crate::gguf::iq3xxs::vec_dot_q8_k_x2,
         GgmlDType::IQ3_S => crate::gguf::iq3s::vec_dot_q8_k_x2,
+        GgmlDType::IQ4XS => crate::gguf::iq4xs::vec_dot_q8_k_x2,
         _ => return None,
     };
     let (g0, g1) = dot(g_row, q0, q1).ok()?;
@@ -875,12 +1145,12 @@ fn x2_row_pair(
     Some((g0, u0, g1, u1))
 }
 
-/// The three i-quant gate/up stacks that have a two-row kernel.
+/// The i-quant gate/up stacks that have a two-row kernel.
 #[cfg(target_arch = "x86_64")]
 fn has_x2(dtype: GgmlDType) -> bool {
     matches!(
         dtype,
-        GgmlDType::IQ2_S | GgmlDType::IQ3_XXS | GgmlDType::IQ3_S
+        GgmlDType::IQ2_S | GgmlDType::IQ3_XXS | GgmlDType::IQ3_S | GgmlDType::IQ4XS
     )
 }
 
@@ -980,6 +1250,7 @@ pub fn fused_moe_decode(
     let down_row_kernel: Option<&str> = match down.dtype() {
         GgmlDType::Q2_0 if q2_rows_ok() => Some("q2"),
         GgmlDType::IQ4NL if i4nl_rows_ok() => Some("i4nl"),
+        GgmlDType::Q4K if q4k_rows_ok() => Some("q4k"),
         _ => None,
     };
     let out: Option<Vec<f32>> = match down_row_kernel {
@@ -998,6 +1269,18 @@ pub fn fused_moe_decode(
         }
         Some("i4nl") => {
             down_sum_i4nl(&d, (e, hidden, inter), &h, &pairs, &slots, &mut ph)?
+                .or_else(|| {
+                    with_block!(
+                        down.dtype(),
+                        D,
+                        down_sum::<D>(&d, (e, hidden, inter), &h, &pairs, &slots, &mut ph)
+                    )
+                    .ok()
+                    .flatten()
+                })
+        }
+        Some("q4k") => {
+            down_sum_q4_k(&d, (e, hidden, inter), &h, &pairs, &slots, &mut ph)?
                 .or_else(|| {
                     with_block!(
                         down.dtype(),
@@ -1101,6 +1384,55 @@ mod tests {
                 "{gt:?}/{dt:?}: max err {err} vs scale {scale}"
             );
         }
+    }
+
+    #[test]
+    fn fused_q4k_down_sum_matches_generic_cpu_path() {
+        let (e, inter, hidden, topk, rows) = (6usize, 256usize, 256usize, 3usize, 3usize);
+        let mk = |n: usize, k: usize, seed: f32| {
+            let v: Vec<f32> = (0..e * n * k)
+                .map(|i| ((i as f32) * seed).sin() * 0.3)
+                .collect();
+            Tensor::from_vec(v, (e, n, k), &Device::Cpu).unwrap()
+        };
+        let gq = Arc::new(QTensor::quantize(&mk(inter, hidden, 0.37), GgmlDType::Q4K).unwrap());
+        let uq = Arc::new(QTensor::quantize(&mk(inter, hidden, 0.21), GgmlDType::Q4K).unwrap());
+        let dq = Arc::new(QTensor::quantize(&mk(hidden, inter, 0.13), GgmlDType::Q4K).unwrap());
+        let xs: Vec<f32> = (0..rows * hidden)
+            .map(|i| ((i as f32) * 0.011).cos())
+            .collect();
+        let ids = vec![1u32, 4, 2, 4, 0, 1, 5, 5, 3];
+        let ws = vec![0.5f32, 0.3, 0.2, 0.6, 0.4, 0.0, 0.7, 0.0, 0.3];
+        let got = fused_moe_decode(&gq, &uq, &dq, &xs, &ids, &ws, topk)
+            .unwrap()
+            .unwrap();
+
+        let fwd = super::super::cpu::qtensor_indexed_moe_forward;
+        let x = Tensor::from_vec(xs, (rows, 1, hidden), &Device::Cpu).unwrap();
+        let idt = Tensor::from_vec(ids, (rows, topk), &Device::Cpu).unwrap();
+        let g = fwd(&gq, &x, &idt).unwrap();
+        let u = fwd(&uq, &x, &idt).unwrap();
+        let h = ((&g / (g.neg().unwrap().exp().unwrap() + 1.0).unwrap()).unwrap() * u).unwrap();
+        let y = fwd(&dq, &h, &idt).unwrap();
+        let w = Tensor::from_vec(ws, (rows, topk, 1), &Device::Cpu).unwrap();
+        let want = y
+            .broadcast_mul(&w)
+            .unwrap()
+            .sum(D::Minus2)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        let scale = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let err = got
+            .iter()
+            .zip(&want)
+            .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(
+            err <= 1e-3 * scale,
+            "Q4K/Q4K down_sum_q4_k: max err {err} vs scale {scale}"
+        );
     }
 
     /// The Q2_0 down row kernel (`down_sum_q2_0`, W102) against the generic per-call path over
