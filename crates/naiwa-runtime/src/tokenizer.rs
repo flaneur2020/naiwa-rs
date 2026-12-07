@@ -145,6 +145,14 @@ impl GgufTokenizer {
         self.token_to_id("<think>")
     }
 
+    pub fn tool_call_start_token_id(&self) -> Option<u32> {
+        self.token_to_id("<tool_call>")
+    }
+
+    pub fn tool_call_end_token_id(&self) -> Option<u32> {
+        self.token_to_id("</tool_call>")
+    }
+
     /// Encode text to token IDs (`add_special_tokens` controls BOS prepending when configured).
     pub fn encode(&self, text: &str, add_bos_if_configured: bool) -> Result<Vec<u32>> {
         let enc = self
@@ -277,8 +285,12 @@ pub(crate) fn render_jinja_chat_template(
         .context("failed to compile GGUF chat_template")?;
     let tmpl = env.get_template("chat")?;
 
+    let normalized_messages = normalize_tool_call_arguments(messages);
     let mut ctx = serde_json::Map::new();
-    ctx.insert("messages".to_string(), serde_json::to_value(messages)?);
+    ctx.insert(
+        "messages".to_string(),
+        serde_json::to_value(&normalized_messages)?,
+    );
     ctx.insert(
         "add_generation_prompt".to_string(),
         serde_json::Value::Bool(add_generation_prompt),
@@ -312,6 +324,55 @@ pub(crate) fn render_jinja_chat_template(
         .render(JinjaValue::from_serialize(&serde_json::Value::Object(ctx)))
         .context("failed to render chat_template")?;
     Ok(rendered)
+}
+
+/// OpenAI clients serialize `tool_calls[].function.arguments` as a JSON string, while Qwen4/HF
+/// Jinja chat templates require a mapping/dict (`arguments is mapping`). Parse JSON-object strings
+/// into maps before passing messages to the template.
+fn normalize_tool_call_arguments(messages: &[ChatMessage]) -> Vec<ChatMessage> {
+    messages
+        .iter()
+        .map(|msg| {
+            let Some(serde_json::Value::Array(calls)) = &msg.tool_calls else {
+                return msg.clone();
+            };
+            let normalized_calls = calls
+                .iter()
+                .map(|call| {
+                    let mut call = call.clone();
+                    let target = if call.get("function").is_some_and(|f| f.is_object()) {
+                        call.get_mut("function")
+                    } else if call.is_object() {
+                        Some(&mut call)
+                    } else {
+                        None
+                    };
+                    if let Some(serde_json::Value::Object(obj)) = target {
+                        if let Some(serde_json::Value::String(raw_args)) = obj.get("arguments") {
+                            let trimmed = raw_args.trim();
+                            if trimmed.is_empty() {
+                                obj.insert(
+                                    "arguments".to_string(),
+                                    serde_json::Value::Object(serde_json::Map::new()),
+                                );
+                            } else if let Ok(serde_json::Value::Object(parsed)) =
+                                serde_json::from_str::<serde_json::Value>(trimmed)
+                            {
+                                obj.insert(
+                                    "arguments".to_string(),
+                                    serde_json::Value::Object(parsed),
+                                );
+                            }
+                        }
+                    }
+                    call
+                })
+                .collect();
+            let mut out = msg.clone();
+            out.tool_calls = Some(serde_json::Value::Array(normalized_calls));
+            out
+        })
+        .collect()
 }
 
 /// Strip HuggingFace-specific `{% generation %}` / `{% endgeneration %}` loss-mask markers,
@@ -645,5 +706,69 @@ mod tests {
              <|im_start|>user\nHello!<|im_end|>\n\
              <|im_start|>assistant\n<think>"
         );
+    }
+
+    #[test]
+    fn qwen4_chat_template_normalizes_openai_tool_call_arguments() {
+        let tmpl_path =
+            Path::new("/home/yazhou/code/strata/terminal/tests/data/qwen4/chat_template.jinja");
+        let Ok(tmpl) = std::fs::read_to_string(tmpl_path) else {
+            return;
+        };
+        let tools = serde_json::json!([{
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "description": "Run shell command",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "command": { "type": "string" } },
+                    "required": ["command"]
+                }
+            }
+        }]);
+        let msgs = vec![
+            ChatMessage {
+                role: "user".into(),
+                content: serde_json::Value::String("list files".into()),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: serde_json::Value::Null,
+                tool_calls: Some(serde_json::json!([{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {
+                        "name": "bash",
+                        "arguments": "{\"command\":\"ls -la\"}"
+                    }
+                }])),
+                tool_call_id: None,
+                reasoning_content: Some("Need to list files.".into()),
+            },
+            ChatMessage {
+                role: "tool".into(),
+                content: serde_json::Value::String("Cargo.toml".into()),
+                tool_calls: None,
+                tool_call_id: Some("call_1".into()),
+                reasoning_content: None,
+            },
+        ];
+        let rendered = render_jinja_chat_template(
+            &tmpl,
+            &msgs,
+            true,
+            Some(false),
+            Some("none"),
+            Some(&tools),
+            None,
+            Some("<|im_end|>"),
+        )
+        .unwrap();
+        assert!(rendered.contains("<tool_call>\n<function=bash>\n<parameter=command>\nls -la\n</parameter>\n</function>\n</tool_call>"));
+        assert!(rendered.contains("<|im_start|>tool\nCargo.toml\n<|im_end|>"));
     }
 }

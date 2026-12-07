@@ -8,6 +8,7 @@
 //! - `POST /v1/chat/completions`   (non-streaming + SSE streaming)
 //! - `POST /v1/messages`           (Anthropic Messages API, non-streaming + SSE streaming)
 
+use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::sync::Arc;
 
@@ -29,6 +30,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use uuid::Uuid;
+
+use crate::app::tool_call::{
+    ChatOutputParser, ParsedChunk, ParsedToolCall, ThinkSplitter, ToolSchemas,
+};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -369,33 +374,59 @@ async fn chat_completions(
     let starts_in_thinking = rendered.trim_end().ends_with("<think>");
     let think_end_id = state.engine.tokenizer().think_end_token_id();
     let think_start_id = state.engine.tokenizer().think_start_token_id();
+    let tool_call_start_id = state.engine.tokenizer().tool_call_start_token_id();
+    let tool_call_end_id = state.engine.tokenizer().tool_call_end_token_id();
+    let (schemas, tools_enabled) = ToolSchemas::from_request_tools(req.tools.as_ref());
+    let parser = ChatOutputParser::new(
+        ThinkSplitter::new(starts_in_thinking, think_start_id, think_end_id),
+        tool_call_start_id,
+        tool_call_end_id,
+        tools_enabled,
+        schemas,
+    );
 
     if req.stream {
         let include_usage = req.stream_options.as_ref().is_some_and(|o| o.include_usage);
-        return sse_chat_stream(
-            rx,
-            id,
-            created,
-            model,
-            include_usage,
-            ThinkSplitter::new(starts_in_thinking, think_start_id, think_end_id),
-        );
+        return sse_chat_stream(rx, id, created, model, include_usage, parser);
     }
 
-    match collect_all_with_think(
-        rx,
-        ThinkSplitter::new(starts_in_thinking, think_start_id, think_end_id),
-    )
-    .await
-    {
+    match collect_all_with_parser(rx, parser).await {
         Ok(done) => {
+            let has_tools = !done.tool_calls.is_empty();
+            let content_val = if done.text.is_empty() && has_tools {
+                Value::Null
+            } else {
+                json!(done.text)
+            };
             let mut message = json!({
                 "role": "assistant",
-                "content": done.text,
+                "content": content_val,
             });
             if let Some(reasoning) = done.reasoning {
                 message["reasoning_content"] = json!(reasoning);
             }
+            if has_tools {
+                let tc_json: Vec<Value> = done
+                    .tool_calls
+                    .iter()
+                    .map(|tc| {
+                        json!({
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.name,
+                                "arguments": tc.arguments,
+                            }
+                        })
+                    })
+                    .collect();
+                message["tool_calls"] = Value::Array(tc_json);
+            }
+            let finish_reason = if has_tools && done.finish_reason == FinishReason::Stop {
+                "tool_calls"
+            } else {
+                done.finish_reason.as_openai_str()
+            };
             Json(json!({
                 "id": id,
                 "object": "chat.completion",
@@ -404,7 +435,7 @@ async fn chat_completions(
                 "choices": [{
                     "index": 0,
                     "message": message,
-                    "finish_reason": done.finish_reason.as_openai_str(),
+                    "finish_reason": finish_reason,
                 }],
                 "usage": {
                     "prompt_tokens": done.prompt_tokens,
@@ -424,7 +455,7 @@ fn sse_chat_stream(
     created: u64,
     model: String,
     include_usage: bool,
-    splitter: ThinkSplitter,
+    parser: ChatOutputParser,
 ) -> Response {
     struct Ctx {
         rx: mpsc::UnboundedReceiver<StreamEvent>,
@@ -432,10 +463,78 @@ fn sse_chat_stream(
         created: u64,
         model: String,
         include_usage: bool,
-        splitter: ThinkSplitter,
+        parser: ChatOutputParser,
         sent_role: bool,
+        next_tool_index: usize,
+        pending: VecDeque<String>,
         finished: bool,
         sent_done_marker: bool,
+    }
+    impl Ctx {
+        fn enqueue_chunk(&mut self, parsed: ParsedChunk) {
+            if !parsed.reasoning.is_empty() || !parsed.content.is_empty() {
+                let mut delta = serde_json::Map::new();
+                if !self.sent_role {
+                    self.sent_role = true;
+                    delta.insert("role".to_string(), json!("assistant"));
+                }
+                if !parsed.reasoning.is_empty() {
+                    delta.insert("reasoning_content".to_string(), json!(parsed.reasoning));
+                }
+                if !parsed.content.is_empty() {
+                    delta.insert("content".to_string(), json!(parsed.content));
+                }
+                let payload = json!({
+                    "id": self.id,
+                    "object": "chat.completion.chunk",
+                    "created": self.created,
+                    "model": self.model,
+                    "choices": [{
+                        "index": 0,
+                        "delta": Value::Object(delta),
+                        "finish_reason": Value::Null,
+                    }]
+                });
+                self.pending.push_back(payload.to_string());
+            }
+            if !parsed.tool_calls.is_empty() {
+                let mut delta = serde_json::Map::new();
+                if !self.sent_role {
+                    self.sent_role = true;
+                    delta.insert("role".to_string(), json!("assistant"));
+                }
+                let tc_deltas: Vec<Value> = parsed
+                    .tool_calls
+                    .into_iter()
+                    .map(|tc| {
+                        let idx = self.next_tool_index;
+                        self.next_tool_index += 1;
+                        json!({
+                            "index": idx,
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.name,
+                                "arguments": tc.arguments,
+                            }
+                        })
+                    })
+                    .collect();
+                delta.insert("tool_calls".to_string(), Value::Array(tc_deltas));
+                let payload = json!({
+                    "id": self.id,
+                    "object": "chat.completion.chunk",
+                    "created": self.created,
+                    "model": self.model,
+                    "choices": [{
+                        "index": 0,
+                        "delta": Value::Object(delta),
+                        "finish_reason": Value::Null,
+                    }]
+                });
+                self.pending.push_back(payload.to_string());
+            }
+        }
     }
     let ctx = Ctx {
         rx,
@@ -443,49 +542,35 @@ fn sse_chat_stream(
         created,
         model,
         include_usage,
-        splitter,
+        parser,
         sent_role: false,
+        next_tool_index: 0,
+        pending: VecDeque::new(),
         finished: false,
         sent_done_marker: false,
     };
     let s = stream::unfold(ctx, |mut c| async move {
+        if let Some(data) = c.pending.pop_front() {
+            return Some((Ok::<Event, Infallible>(Event::default().data(data)), c));
+        }
         if c.sent_done_marker {
             return None;
         }
         if c.finished {
             c.sent_done_marker = true;
-            return Some((Ok::<Event, Infallible>(Event::default().data("[DONE]")), c));
+            return Some((Ok(Event::default().data("[DONE]")), c));
         }
         loop {
             match c.rx.recv().await {
                 Some(StreamEvent::Token { id, text }) => {
-                    let (reasoning, content) = c.splitter.push(id, &text);
-                    if reasoning.is_empty() && content.is_empty() {
+                    let parsed = c.parser.push(id, &text);
+                    if parsed.is_empty() {
                         continue;
                     }
-                    let mut delta = serde_json::Map::new();
-                    if !c.sent_role {
-                        c.sent_role = true;
-                        delta.insert("role".to_string(), json!("assistant"));
+                    c.enqueue_chunk(parsed);
+                    if let Some(data) = c.pending.pop_front() {
+                        return Some((Ok(Event::default().data(data)), c));
                     }
-                    if !reasoning.is_empty() {
-                        delta.insert("reasoning_content".to_string(), json!(reasoning));
-                    }
-                    if !content.is_empty() {
-                        delta.insert("content".to_string(), json!(content));
-                    }
-                    let payload = json!({
-                        "id": c.id,
-                        "object": "chat.completion.chunk",
-                        "created": c.created,
-                        "model": c.model,
-                        "choices": [{
-                            "index": 0,
-                            "delta": Value::Object(delta),
-                            "finish_reason": Value::Null,
-                        }]
-                    });
-                    return Some((Ok(Event::default().data(payload.to_string())), c));
                 }
                 Some(StreamEvent::Done {
                     finish_reason,
@@ -493,7 +578,14 @@ fn sse_chat_stream(
                     completion_tokens,
                     ..
                 }) => {
-                    c.finished = true;
+                    let tail = c.parser.finish(finish_reason == FinishReason::Stop);
+                    c.enqueue_chunk(tail);
+                    let oa_finish =
+                        if c.next_tool_index > 0 && finish_reason == FinishReason::Stop {
+                            "tool_calls"
+                        } else {
+                            finish_reason.as_openai_str()
+                        };
                     let mut payload = json!({
                         "id": c.id,
                         "object": "chat.completion.chunk",
@@ -502,7 +594,7 @@ fn sse_chat_stream(
                         "choices": [{
                             "index": 0,
                             "delta": {},
-                            "finish_reason": finish_reason.as_openai_str(),
+                            "finish_reason": oa_finish,
                         }]
                     });
                     if c.include_usage {
@@ -512,7 +604,10 @@ fn sse_chat_stream(
                             "total_tokens": prompt_tokens + completion_tokens,
                         });
                     }
-                    return Some((Ok(Event::default().data(payload.to_string())), c));
+                    c.pending.push_back(payload.to_string());
+                    c.finished = true;
+                    let data = c.pending.pop_front().unwrap();
+                    return Some((Ok(Event::default().data(data)), c));
                 }
                 Some(StreamEvent::Error(e)) => {
                     c.sent_done_marker = true;
@@ -768,71 +863,40 @@ fn sse_anthropic_stream(
 struct Collected {
     text: String,
     reasoning: Option<String>,
+    tool_calls: Vec<ParsedToolCall>,
     finish_reason: FinishReason,
     prompt_tokens: usize,
     completion_tokens: usize,
 }
 
-/// Splits `<think>...</think>` reasoning spans from assistant content by token ID or tag text.
-struct ThinkSplitter {
-    in_thinking: bool,
-    think_start_id: Option<u32>,
-    think_end_id: Option<u32>,
-}
-
-impl ThinkSplitter {
-    fn new(in_thinking: bool, think_start_id: Option<u32>, think_end_id: Option<u32>) -> Self {
-        Self {
-            in_thinking,
-            think_start_id,
-            think_end_id,
-        }
-    }
-
-    fn push(&mut self, token_id: u32, text: &str) -> (String, String) {
-        if self.think_start_id == Some(token_id) {
-            self.in_thinking = true;
-            return (String::new(), String::new());
-        }
-        if self.think_end_id == Some(token_id) {
-            self.in_thinking = false;
-            return (String::new(), String::new());
-        }
-        if self.in_thinking {
-            if let Some((before, after)) = text.split_once("</think>") {
-                self.in_thinking = false;
-                return (before.to_string(), after.to_string());
-            }
-            return (text.to_string(), String::new());
-        }
-        if let Some((before, after)) = text.split_once("<think>") {
-            self.in_thinking = true;
-            if let Some((r, c)) = after.split_once("</think>") {
-                self.in_thinking = false;
-                return (r.to_string(), format!("{before}{c}"));
-            }
-            return (after.to_string(), before.to_string());
-        }
-        (String::new(), text.to_string())
-    }
-}
-
 async fn collect_all(rx: mpsc::UnboundedReceiver<StreamEvent>) -> Result<Collected, String> {
-    collect_all_with_think(rx, ThinkSplitter::new(false, None, None)).await
+    collect_all_with_parser(
+        rx,
+        ChatOutputParser::new(
+            ThinkSplitter::new(false, None, None),
+            None,
+            None,
+            false,
+            ToolSchemas::default(),
+        ),
+    )
+    .await
 }
 
-async fn collect_all_with_think(
+async fn collect_all_with_parser(
     mut rx: mpsc::UnboundedReceiver<StreamEvent>,
-    mut splitter: ThinkSplitter,
+    mut parser: ChatOutputParser,
 ) -> Result<Collected, String> {
     let mut text = String::new();
     let mut reasoning = String::new();
+    let mut tool_calls = Vec::new();
     while let Some(ev) = rx.recv().await {
         match ev {
             StreamEvent::Token { id, text: t } => {
-                let (r, c) = splitter.push(id, &t);
-                reasoning.push_str(&r);
-                text.push_str(&c);
+                let chunk = parser.push(id, &t);
+                reasoning.push_str(&chunk.reasoning);
+                text.push_str(&chunk.content);
+                tool_calls.extend(chunk.tool_calls);
             }
             StreamEvent::Done {
                 finish_reason,
@@ -840,10 +904,15 @@ async fn collect_all_with_think(
                 completion_tokens,
                 ..
             } => {
+                let tail = parser.finish(finish_reason == FinishReason::Stop);
+                reasoning.push_str(&tail.reasoning);
+                text.push_str(&tail.content);
+                tool_calls.extend(tail.tool_calls);
                 let reasoning = (!reasoning.is_empty()).then_some(reasoning);
                 return Ok(Collected {
                     text,
                     reasoning,
+                    tool_calls,
                     finish_reason,
                     prompt_tokens,
                     completion_tokens,
@@ -907,4 +976,172 @@ fn error_response(status: StatusCode, message: &str) -> Response {
 
 fn unix_now() -> u64 {
     chrono::Utc::now().timestamp().max(0) as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn sse_chat_stream_emits_openai_tool_calls_and_finish_reason() {
+        let tools_val = json!([{
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "command": { "type": "string" } }
+                }
+            }
+        }]);
+        let (schemas, enabled) = ToolSchemas::from_request_tools(Some(&tools_val));
+        let parser = ChatOutputParser::new(
+            ThinkSplitter::new(true, Some(100), Some(101)),
+            Some(200),
+            Some(201),
+            enabled,
+            schemas,
+        );
+        let (tx, rx) = mpsc::unbounded_channel();
+        for ev in [
+            StreamEvent::Token {
+                id: 1,
+                text: "Thinking".to_string(),
+            },
+            StreamEvent::Token {
+                id: 101,
+                text: String::new(),
+            },
+            StreamEvent::Token {
+                id: 2,
+                text: "Let me check.".to_string(),
+            },
+            StreamEvent::Token {
+                id: 200,
+                text: String::new(),
+            },
+            StreamEvent::Token {
+                id: 3,
+                text: "\n<function=bash>\n<parameter=command>\nls -la\n</parameter>\n</function>\n"
+                    .to_string(),
+            },
+            StreamEvent::Token {
+                id: 201,
+                text: String::new(),
+            },
+            StreamEvent::Done {
+                finish_reason: FinishReason::Stop,
+                prompt_tokens: 10,
+                completion_tokens: 20,
+                ttft_ms: 1.0,
+                total_ms: 2.0,
+            },
+        ] {
+            tx.send(ev).unwrap();
+        }
+        drop(tx);
+
+        let resp = sse_chat_stream(
+            rx,
+            "chatcmpl-test".to_string(),
+            0,
+            "naiwa".to_string(),
+            true,
+            parser,
+        );
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body = String::from_utf8(bytes.to_vec()).unwrap();
+        let data_lines: Vec<&str> = body
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .collect();
+        assert_eq!(data_lines.last().copied(), Some("[DONE]"));
+
+        let mut chunks = Vec::new();
+        for line in &data_lines[..data_lines.len() - 1] {
+            chunks.push(serde_json::from_str::<Value>(line).unwrap());
+        }
+        assert!(chunks.iter().any(|c| {
+            c["choices"][0]["delta"]["reasoning_content"] == "Thinking"
+        }));
+        assert!(chunks.iter().any(|c| {
+            c["choices"][0]["delta"]["content"] == "Let me check."
+        }));
+        let tc_chunk = chunks
+            .iter()
+            .find(|c| c["choices"][0]["delta"]["tool_calls"].is_array())
+            .expect("expected tool_calls delta chunk");
+        assert_eq!(tc_chunk["choices"][0]["delta"]["tool_calls"][0]["index"], 0);
+        assert_eq!(
+            tc_chunk["choices"][0]["delta"]["tool_calls"][0]["function"]["name"],
+            "bash"
+        );
+        let args: Value = serde_json::from_str(
+            tc_chunk["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(args, json!({ "command": "ls -la" }));
+
+        let final_chunk = chunks.last().unwrap();
+        assert_eq!(final_chunk["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(final_chunk["usage"]["total_tokens"], 30);
+    }
+
+    #[tokio::test]
+    async fn collect_all_with_parser_captures_tool_calls() {
+        let tools_val = json!([{
+            "type": "function",
+            "function": {
+                "name": "read",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "path": { "type": "string" } }
+                }
+            }
+        }]);
+        let (schemas, enabled) = ToolSchemas::from_request_tools(Some(&tools_val));
+        let parser = ChatOutputParser::new(
+            ThinkSplitter::new(false, None, None),
+            Some(200),
+            Some(201),
+            enabled,
+            schemas,
+        );
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(StreamEvent::Token {
+            id: 200,
+            text: String::new(),
+        })
+        .unwrap();
+        tx.send(StreamEvent::Token {
+            id: 1,
+            text: "\n<function=read>\n<parameter=path>\nCargo.toml\n</parameter>\n</function>\n"
+                .to_string(),
+        })
+        .unwrap();
+        tx.send(StreamEvent::Token {
+            id: 201,
+            text: String::new(),
+        })
+        .unwrap();
+        tx.send(StreamEvent::Done {
+            finish_reason: FinishReason::Stop,
+            prompt_tokens: 5,
+            completion_tokens: 8,
+            ttft_ms: 1.0,
+            total_ms: 2.0,
+        })
+        .unwrap();
+        drop(tx);
+
+        let collected = collect_all_with_parser(rx, parser).await.unwrap();
+        assert!(collected.text.is_empty());
+        assert_eq!(collected.tool_calls.len(), 1);
+        assert_eq!(collected.tool_calls[0].name, "read");
+        assert_eq!(collected.tool_calls[0].arguments, "{\"path\":\"Cargo.toml\"}");
+    }
 }
